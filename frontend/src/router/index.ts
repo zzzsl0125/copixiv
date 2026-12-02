@@ -24,6 +24,11 @@ export const routes = [
     component: () => import('../views/Sources.vue'),
   },
   {
+    path: '/settings',
+    name: 'settings',
+    component: () => import('../views/Settings.vue'),
+  },
+  {
     path: '/tokens',
     redirect: '/sources',
   },

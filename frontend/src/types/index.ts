@@ -24,7 +24,14 @@ export type {
   SourceFetchRequest,
   SourceFetchResponse,
 } from './sources'
-export type { SystemConfig, SearchHistory } from './system'
+export type {
+  SystemConfig,
+  SystemConfigUpdate,
+  SystemRuntimeInfo,
+  TelegramTestRequest,
+  TelegramTestResponse,
+  SearchHistory,
+} from './system'
 export type { FailedNovel, FailedNovelListResponse } from './failedNovels'
 export type {
   UploadItemStatus, UploadItemResult, UploadResponse,

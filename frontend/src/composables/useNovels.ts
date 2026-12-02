@@ -1,11 +1,12 @@
 import { computed, toValue, type MaybeRefOrGetter } from 'vue'
 import { type InfiniteData, useInfiniteQuery, useQueryClient } from '@tanstack/vue-query'
 import { getApiErrorMessage, novelApi, queryKeys } from '../api'
-import { DEFAULT_PAGE_SIZE, excludeBlockedOverride } from '../config'
+import { excludeBlockedOverride } from '../config'
 import type { Novel, NovelFilters, NovelListResult } from '../types'
 import { useNovelQueryState } from './useNovelQueryState'
 import { useNovelShellState } from './useNovelShellState'
 import { useSources } from './useSources'
+import { useSystem } from './useSystem'
 
 export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> }) {
   const queryClient = useQueryClient()
@@ -13,6 +14,8 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
     useNovelQueryState()
   const { refreshNonce } = useNovelShellState()
   const { shelves } = useSources()
+  const { browseDefaults } = useSystem()
+  const pageSize = computed(() => browseDefaults.value.page_size)
 
   const onlyBlocked = computed(() => Boolean(toValue(options?.onlyBlocked)))
   const extraShelves = computed(() => shelves.value.map((entry) => entry.shelf))
@@ -34,14 +37,17 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
   }))
 
   const query = useInfiniteQuery({
-    queryKey: computed(() => queryKeys.novelsList(listParams.value, refreshNonce.value)),
+    queryKey: computed(() => [
+      ...queryKeys.novelsList(listParams.value, refreshNonce.value),
+      pageSize.value,
+    ]),
     queryFn: async ({ pageParam, signal }) => {
       const hasUserKeyword = Boolean(filters.value.keyword.trim())
       const result = await novelApi.getNovels(
         {
           ...listParams.value,
           cursor: pageParam,
-          per_page: DEFAULT_PAGE_SIZE,
+          per_page: pageSize.value,
         },
         signal,
       )

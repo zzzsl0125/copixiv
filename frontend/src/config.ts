@@ -12,6 +12,26 @@ import type { SourceShelfDef } from './types/sources'
 export const DEFAULT_MIN_LIKE = 500
 export const DEFAULT_MIN_TEXT = 3000
 
+/** 分页页大小：浏览列表（useNovels per_page）与批量模式「查看已选」视图
+ * （useBatchMode 每页切片）共用，改页大小只改这一处。 */
+export const DEFAULT_PAGE_SIZE = 30
+
+export type BrowseOrderBy = 'random' | 'like' | 'id'
+
+export interface BrowseDefaults {
+  min_like: number
+  min_text: number
+  order_by: BrowseOrderBy
+  page_size: number
+}
+
+export const DEFAULT_BROWSE_DEFAULTS: BrowseDefaults = {
+  min_like: DEFAULT_MIN_LIKE,
+  min_text: DEFAULT_MIN_TEXT,
+  order_by: 'random',
+  page_size: DEFAULT_PAGE_SIZE,
+}
+
 /**
  * 书架「section」单源表（docs/LIBRARY_DESIGN.md §5）。
  *
@@ -149,7 +169,3 @@ export function excludeBlockedOverride(
   if (findMatchingShelf(trimmed, extraShelves) || isSingleSourceFilter(trimmed)) return false
   return undefined
 }
-
-/** 分页页大小：浏览列表（useNovels per_page）与批量模式「查看已选」视图
- * （useBatchMode 每页切片）共用，改页大小只改这一处。 */
-export const DEFAULT_PAGE_SIZE = 30

@@ -153,6 +153,8 @@ export function useSources() {
           : [updated],
       )
       void queryClient.invalidateQueries({ queryKey: queryKeys.sources() })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.novelsAll() })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.systemConfig() })
     },
   })
 

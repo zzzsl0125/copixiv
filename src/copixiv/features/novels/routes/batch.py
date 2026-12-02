@@ -9,6 +9,7 @@ from copixiv.deps import (
     AppConfigDep,
     FileStorageDep,
     PixivClientDep,
+    SourceServiceDep,
     TaskManagerDep,
     UowDep,
     require_api_key,
@@ -33,6 +34,7 @@ from copixiv.features.novels.use_cases.batch_operations import (
     delete_novel_paths,
     resolve_batch_scope,
 )
+from copixiv.features.system.service import resolve_effective_batch_naming
 from copixiv.storage.zip import zip_entry_path
 
 router = APIRouter(dependencies=[Depends(require_api_key)])
@@ -44,11 +46,13 @@ def batch_operation(
     background_tasks: BackgroundTasks,
     file_storage: FileStorageDep,
     uow: UowDep,
+    source_service: SourceServiceDep,
 ):
     ids = resolve_batch_scope(body.scope.novel_ids)
     if body.expand_series:
         with uow.begin(read_only=True):
-            ids = SQLAlchemyNovelRepository(uow.session).expand_series_ids(ids)
+            folded = source_service.folded_sources(uow.session)
+            ids = SQLAlchemyNovelRepository(uow.session).expand_series_ids(ids, folded_sources=folded)
     if body.operation == "delete":
         affected = batch_delete(
             ids,
@@ -70,6 +74,7 @@ async def batch_metadata_operation(
     body: BatchMetadataRequest,
     uow: UowDep,
     client: PixivClientDep,
+    source_service: SourceServiceDep,
 ):
     """批量编辑本地书的「作者」/「系列」—— 预演（``apply=false``，默认）或落库。
 
@@ -91,7 +96,10 @@ async def batch_metadata_operation(
     if body.expand_series:
         ids = await read_transaction(
             uow,
-            lambda tx: SQLAlchemyNovelRepository(tx.session).expand_series_ids(ids),
+            lambda tx: SQLAlchemyNovelRepository(tx.session).expand_series_ids(
+                ids,
+                folded_sources=source_service.folded_sources(tx.session),
+            ),
         )
 
     changes = body.model_dump(exclude_unset=True)
@@ -112,9 +120,16 @@ async def batch_export_preview(
     body: BatchExportPreviewRequest,
     app_config: AppConfigDep,
     uow: UowDep,
+    source_service: SourceServiceDep,
 ):
     """Preview the ZIP entry path for the highest-ID selected novel."""
-    naming = body.naming_template or app_config.batch_download.naming
+    if body.naming_template:
+        naming = body.naming_template
+    else:
+        naming = await read_transaction(
+            uow,
+            lambda tx: resolve_effective_batch_naming(tx.session, app_config),
+        )
     try:
         template = NovelNamingTemplate(naming)
     except ValueError as exc:
@@ -130,9 +145,12 @@ async def batch_export_preview(
         if latest is None:
             return None
         if body.merge_series and latest.series_id is not None:
-            card = repo.get_folded_series_card(latest.series_id)
-            if card is not None:
-                return card.model_copy(update={"series_name": None, "series_index": None})
+            folded = source_service.folded_sources(tx.session)
+            series_src = repo.get_series_sources([latest.series_id]).get(latest.series_id) or latest.source
+            if series_src in folded:
+                card = repo.get_folded_series_card(latest.series_id)
+                if card is not None:
+                    return card.model_copy(update={"series_name": None, "series_index": None})
         return latest
 
     novel = await read_transaction(uow, _read_preview)
@@ -147,6 +165,7 @@ async def batch_export_preview(
 def batch_export_task(
     body: BatchExportRequest,
     app_config: AppConfigDep,
+    uow: UowDep,
     task_manager: TaskManagerDep,
 ):
     """Enqueue a batch export into the background task system.
@@ -156,7 +175,11 @@ def batch_export_task(
     while it runs.
     """
     ids = resolve_batch_scope(body.novel_ids, empty_message="请先勾选要导出的小说")
-    naming = body.naming_template or app_config.batch_download.naming
+    if body.naming_template:
+        naming = body.naming_template
+    else:
+        with uow.begin(read_only=True):
+            naming = resolve_effective_batch_naming(uow.session, app_config)
     try:
         NovelNamingTemplate(naming)
     except ValueError as exc:

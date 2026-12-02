@@ -360,6 +360,9 @@ def test_task_cancellation_and_uniform_204_deletes(db_session_factory, tmp_path:
         assert methods_by_name["source_fetch"]["source"] is None
         assert methods_by_name["novel_follow"]["source"] == "pixiv"
         assert methods_by_name["check_epub"]["arguments"] == []
+        assert methods_by_name["source_fetch"]["default_notify"] is True
+        assert methods_by_name["novel_follow"]["default_notify"] is True
+        assert methods_by_name["fix_series_index"]["default_notify"] is False
 
         cancelled = client.post(f"/api/tasks/history/{pending_id}/cancel")
         assert cancelled.status_code == 200
@@ -604,3 +607,74 @@ def test_batch_scope_ids_only_and_export_contracts(
         assert exp_res.status_code == 200
         assert exp_res.json()["matched"] == 2
         assert isinstance(exp_res.json()["task_id"], int)
+
+
+def test_scheduled_task_notify_crud_and_methods_default_notify(
+    db_session_factory,
+    tmp_path: Path,
+):
+    app = _build_test_app(db_session_factory, tmp_path)
+    with TestClient(app, base_url="http://localhost") as client:
+        methods_res = client.get("/api/tasks/methods")
+        assert methods_res.status_code == 200
+        methods = methods_res.json()
+        assert all(isinstance(m["default_notify"], bool) for m in methods)
+        methods_by_name = {m["name"]: m for m in methods}
+        assert methods_by_name["fix_series_index"]["default_notify"] is False
+        assert methods_by_name["novel_follow"]["default_notify"] is True
+        assert methods_by_name["check_epub"]["default_notify"] is True
+
+        # Create with notify=False -> persisted and returned on GET
+        created = client.post(
+            "/api/tasks/scheduled",
+            json={
+                "name": "notify_override_test",
+                "task": "check_epub",
+                "cron": "0 3 * * *",
+                "is_enabled": False,
+                "notify": False,
+            },
+        )
+        assert created.status_code == 200
+        assert created.json()["notify"] is False
+        tid = created.json()["id"]
+
+        listed = client.get("/api/tasks/scheduled")
+        assert listed.status_code == 200
+        by_id = {row["id"]: row for row in listed.json()}
+        assert by_id[tid]["notify"] is False
+
+        # Partial PUT without notify preserves False
+        partial_keep_false = client.put(
+            f"/api/tasks/scheduled/{tid}",
+            json={"name": "notify_override_renamed"},
+        )
+        assert partial_keep_false.status_code == 200
+        assert partial_keep_false.json()["name"] == "notify_override_renamed"
+        assert partial_keep_false.json()["notify"] is False
+
+        listed_after_false = {row["id"]: row for row in client.get("/api/tasks/scheduled").json()}
+        assert listed_after_false[tid]["notify"] is False
+
+        # PUT notify=True updates and persists
+        updated_true = client.put(
+            f"/api/tasks/scheduled/{tid}",
+            json={"notify": True},
+        )
+        assert updated_true.status_code == 200
+        assert updated_true.json()["notify"] is True
+
+        listed_after_true = {row["id"]: row for row in client.get("/api/tasks/scheduled").json()}
+        assert listed_after_true[tid]["notify"] is True
+
+        # Partial PUT without notify preserves True
+        partial_keep_true = client.put(
+            f"/api/tasks/scheduled/{tid}",
+            json={"cron": "15 4 * * *"},
+        )
+        assert partial_keep_true.status_code == 200
+        assert partial_keep_true.json()["cron"] == "15 4 * * *"
+        assert partial_keep_true.json()["notify"] is True
+
+        listed_final = {row["id"]: row for row in client.get("/api/tasks/scheduled").json()}
+        assert listed_final[tid]["notify"] is True

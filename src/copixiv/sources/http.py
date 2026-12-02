@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -53,8 +54,45 @@ class SourceHttpManager:
     def __init__(self, global_proxy_url: str | None = None, *, timeout: float = 30.0) -> None:
         self._global_proxy_url = normalize_proxy_url(global_proxy_url)
         self._timeout = timeout
+        self._lock = threading.Lock()
+        self._global_client: httpx.AsyncClient | None = None
         self._entries: dict[str, _SourceHttpEntry] = {}
         self._retired: list[httpx.AsyncClient] = []
+
+    @property
+    def global_proxy_url(self) -> str | None:
+        """Return the current effective global proxy URL, or ``None`` for direct."""
+        with self._lock:
+            return self._global_proxy_url
+
+    def _new_global_client_locked(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            proxy=self._global_proxy_url,
+            timeout=self._timeout,
+            limits=_DEFAULT_LIMITS,
+        )
+
+    def get_global_client(self) -> httpx.AsyncClient:
+        """Return the shared global ``httpx.AsyncClient``, initializing lazily if needed."""
+        with self._lock:
+            if self._global_client is None or self._global_client.is_closed:
+                self._global_client = self._new_global_client_locked()
+            return self._global_client
+
+    def set_global_proxy(self, proxy_url: str | None) -> bool:
+        """Hot-update the global proxy URL, rotating the shared client if initialized.
+
+        Returns ``True`` when the effective global proxy URL changed.
+        """
+        normalized = normalize_proxy_url(proxy_url)
+        with self._lock:
+            if normalized == self._global_proxy_url:
+                return False
+            self._global_proxy_url = normalized
+            if self._global_client is not None:
+                self._retired.append(self._global_client)
+                self._global_client = self._new_global_client_locked()
+            return True
 
     def resolve_proxy(self, proxy_mode: ProxyMode, proxy_url: str | None) -> str | None:
         """Resolve effective proxy URL for a source's proxy mode."""
@@ -62,7 +100,8 @@ class SourceHttpManager:
             return None
         if proxy_mode == "custom":
             return normalize_proxy_url(proxy_url)
-        return self._global_proxy_url
+        with self._lock:
+            return self._global_proxy_url
 
     def configure_source(
         self,
@@ -110,7 +149,8 @@ class SourceHttpManager:
             image_downloader=downloader,
         )
         if existing is not None:
-            self._retired.append(existing.client)
+            with self._lock:
+                self._retired.append(existing.client)
         return client
 
     def get_client(self, source: str) -> httpx.AsyncClient:
@@ -136,9 +176,10 @@ class SourceHttpManager:
             entry.client.cookies.clear()
 
     async def aclose_retired(self) -> None:
-        """Close any clients retired during prior ``configure_source`` calls."""
-        retired = self._retired
-        self._retired = []
+        """Close any clients retired during prior ``configure_source`` or ``set_global_proxy`` calls."""
+        with self._lock:
+            retired = self._retired
+            self._retired = []
         for client in retired:
             with contextlib.suppress(Exception):
                 await client.aclose()
@@ -146,6 +187,12 @@ class SourceHttpManager:
     async def aclose(self) -> None:
         """Close all active and retired HTTP clients."""
         await self.aclose_retired()
+        with self._lock:
+            global_client = self._global_client
+            self._global_client = None
+        if global_client is not None:
+            with contextlib.suppress(Exception):
+                await global_client.aclose()
         entries = list(self._entries.values())
         self._entries.clear()
         for entry in entries:

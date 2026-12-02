@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import html
+import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -17,6 +20,7 @@ from tenacity import (
 )
 
 from copixiv.core.models import TaskResult
+from copixiv.core.settings import is_masked_secret
 from copixiv.log import logger
 
 TELEGRAM_MAX_MESSAGE_LEN = 4096
@@ -304,8 +308,134 @@ class TelegramNotifier:
                 str(exc).replace(self._token, "***") if self._token else str(exc),
             )
 
+    def _redact(self, message: str) -> str:
+        return message.replace(self._token, "***") if self._token else message
+
+    async def send_test_message(self) -> tuple[bool, str, int]:
+        """Send a single unretried test notification and return ``(ok, message, latency_ms)``."""
+        started = time.monotonic()
+        try:
+            resp = await self._client.post(
+                self._message_url,
+                json={
+                    "chat_id": self._chat_id,
+                    "text": "✅ <b>Copixiv 通知测试</b>\nTelegram 通知配置正常。",
+                    "parse_mode": "HTML",
+                },
+                timeout=10.0,
+            )
+        except httpx.HTTPError as exc:
+            latency_ms = max(0, round((time.monotonic() - started) * 1000))
+            return False, f"网络错误：{self._redact(str(exc) or type(exc).__name__)}", latency_ms
+
+        latency_ms = max(0, round((time.monotonic() - started) * 1000))
+        payload: dict[str, Any] | None = None
+        try:
+            parsed = resp.json()
+            if isinstance(parsed, dict):
+                payload = parsed
+        except ValueError:
+            payload = None
+
+        if resp.status_code == 200 and payload is not None and payload.get("ok") is True:
+            return True, "Telegram 测试通知发送成功", latency_ms
+
+        detail = ""
+        if payload is not None and isinstance(payload.get("description"), str):
+            detail = payload["description"].strip()
+        if not detail:
+            body_text = resp.text.strip()
+            detail = f"Telegram HTTP {resp.status_code}" + (f": {body_text[:200]}" if body_text else "")
+        return False, f"发送失败：{self._redact(detail)}", latency_ms
+
+
+class RuntimeTelegramNotifier:
+    """Thread-safe hot-reconfigurable Telegram notifier delegating HTTP client lookup."""
+
+    def __init__(
+        self,
+        *,
+        http_client_getter: Callable[[], httpx.AsyncClient],
+        enabled: bool = False,
+        token: str = "",
+        chat_id: str = "",
+    ) -> None:
+        self._http_client_getter = http_client_getter
+        self._lock = threading.Lock()
+        self._enabled = bool(enabled)
+        self._token = token.strip()
+        self._chat_id = str(chat_id).strip() if chat_id is not None else ""
+
+    def reconfigure(self, *, enabled: bool, token: str, chat_id: str) -> None:
+        """Atomically update active notification credentials and enabled state."""
+        cleaned_token = token.strip()
+        cleaned_chat_id = str(chat_id).strip() if chat_id is not None else ""
+        with self._lock:
+            self._enabled = bool(enabled)
+            self._token = cleaned_token
+            self._chat_id = cleaned_chat_id
+
+    def snapshot(self) -> tuple[bool, str, str]:
+        """Return the current ``(enabled, token, chat_id)`` snapshot."""
+        with self._lock:
+            return self._enabled, self._token, self._chat_id
+
+    async def send_task_result(
+        self,
+        task_name: str,
+        status: str,
+        duration: float | None = None,
+        error: str | None = None,
+        result: TaskResult | None = None,
+    ) -> None:
+        """Send task completion notification if Telegram is enabled and configured."""
+        enabled, token, chat_id = self.snapshot()
+        if not enabled or not token or not chat_id:
+            logger.debug("Telegram disabled or unconfigured — skipping notification.")
+            return
+        notifier = TelegramNotifier(
+            token=token,
+            chat_id=chat_id,
+            http_client=self._http_client_getter(),
+        )
+        await notifier.send_task_result(
+            task_name=task_name,
+            status=status,
+            duration=duration,
+            error=error,
+            result=result,
+        )
+
+    async def send_test_message(
+        self,
+        *,
+        token: str | None = None,
+        chat_id: str | None = None,
+    ) -> tuple[bool, str, int | None]:
+        """Send a live test message using explicit inputs (if non-masked) or stored snapshot."""
+        _, stored_token, stored_chat_id = self.snapshot()
+        cleaned_token = token.strip() if isinstance(token, str) else ""
+        eff_token = (
+            cleaned_token if cleaned_token and not is_masked_secret(cleaned_token) else stored_token
+        )
+        cleaned_chat_id = str(chat_id).strip() if chat_id is not None else ""
+        eff_chat_id = cleaned_chat_id if cleaned_chat_id else stored_chat_id
+
+        if not eff_token:
+            return False, "请先填写 Telegram Bot Token", None
+        if not eff_chat_id:
+            return False, "请先填写 Telegram Chat ID", None
+
+        notifier = TelegramNotifier(
+            token=eff_token,
+            chat_id=eff_chat_id,
+            http_client=self._http_client_getter(),
+        )
+        return await notifier.send_test_message()
+
 
 __all__ = [
+    "RuntimeTelegramNotifier",
     "TELEGRAM_MAX_CAPTION_LEN",
     "TELEGRAM_MAX_MESSAGE_LEN",
     "TelegramMessagePayload",

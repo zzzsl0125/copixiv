@@ -10,6 +10,7 @@ import {
   Heart,
   ListChecks,
   Settings,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Upload,
@@ -59,6 +60,15 @@ const handleDynamicShelfClick = (shelf: SourceShelfDef) => {
 const updateFilter = <K extends keyof NovelFilters>(key: K, value: NovelFilters[K]) => {
   void updateFilters({ [key]: value })
 }
+
+const MIN_TEXT_PRESETS = new Set([0, 3000, 10000, 30000])
+const MIN_LIKE_PRESETS = new Set([0, 500, 2500, 5000])
+const hasCustomMinText = computed(
+  () => filters.value.min_text !== undefined && !MIN_TEXT_PRESETS.has(filters.value.min_text),
+)
+const hasCustomMinLike = computed(
+  () => filters.value.min_like !== undefined && !MIN_LIKE_PRESETS.has(filters.value.min_like),
+)
 
 /**
  * 批量操作：与「阅览」一栏按钮一致——不在小说页时先跳回 '/'。
@@ -169,6 +179,14 @@ const navIconClass = 'mr-3 h-5 w-5 text-gray-400 group-hover:text-gray-500'
         >
           <Database :class="navIconClass" /> 数据源管理
         </router-link>
+        <router-link
+          to="/settings"
+          :class="navItemClass(route.path === '/settings')"
+          data-testid="nav-settings"
+          @click="$emit('close')"
+        >
+          <SlidersHorizontal :class="navIconClass" /> 系统设置
+        </router-link>
 
         <!-- 其他 -->
         <h3 class="pt-4 text-sm font-semibold text-gray-500 uppercase tracking-wider mb-1">其他</h3>
@@ -212,7 +230,16 @@ const navIconClass = 'mr-3 h-5 w-5 text-gray-400 group-hover:text-gray-500'
         <h3 class="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-3">筛选</h3>
         <div class="space-y-4">
           <div>
-            <label class="block text-sm text-gray-700 mb-2">最低字数</label>
+            <label class="flex items-center justify-between text-sm text-gray-700 mb-2">
+              <span>最低字数</span>
+              <span
+                v-if="hasCustomMinText"
+                data-testid="custom-min-text-badge"
+                class="text-xs font-normal text-blue-600"
+              >
+                当前：{{ filters.min_text }}
+              </span>
+            </label>
             <div class="grid grid-cols-4 gap-2">
               <button type="button" @click="updateFilter('min_text', 0)" :class="btnClass(filters.min_text === undefined || filters.min_text === 0, 'px-1')">不限</button>
               <button type="button" @click="updateFilter('min_text', 3000)" :class="btnClass(filters.min_text === 3000, 'px-1')">3.0k</button>
@@ -221,7 +248,16 @@ const navIconClass = 'mr-3 h-5 w-5 text-gray-400 group-hover:text-gray-500'
             </div>
           </div>
           <div>
-            <label class="block text-sm text-gray-700 mb-2">最低点赞</label>
+            <label class="flex items-center justify-between text-sm text-gray-700 mb-2">
+              <span>最低点赞</span>
+              <span
+                v-if="hasCustomMinLike"
+                data-testid="custom-min-like-badge"
+                class="text-xs font-normal text-blue-600"
+              >
+                当前：{{ filters.min_like }}
+              </span>
+            </label>
             <div class="grid grid-cols-4 gap-2">
               <button type="button" @click="updateFilter('min_like', 0)" :class="btnClass(filters.min_like === undefined || filters.min_like === 0, 'px-1')">不限</button>
               <button type="button" @click="updateFilter('min_like', 500)" :class="btnClass(filters.min_like === 500, 'px-1')">500</button>

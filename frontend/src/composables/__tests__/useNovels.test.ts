@@ -105,6 +105,48 @@ describe('useNovelQueryState & useNovels', () => {
     // Non-empty keyword defaults align between parseNovelQuery and computeSearchFilters
     expect(buildNovelQuery(computeSearchFilters('百合'))).toEqual({ keyword: '百合' })
     expect(parseNovelQuery({ keyword: '百合' })).toEqual(computeSearchFilters('百合'))
+
+    // Custom BrowseDefaults override discovery defaults without altering shelf/search 0/0 semantics
+    const customBrowse = {
+      min_like: 1000,
+      min_text: 8000,
+      order_by: 'like' as const,
+      page_size: 50,
+    }
+    expect(computeSearchFilters('', [], customBrowse)).toEqual({
+      keyword: '',
+      order_by: 'like',
+      order_direction: 'DESC',
+      min_like: 1000,
+      min_text: 8000,
+    })
+    expect(parseNovelQuery({}, [], customBrowse)).toEqual({
+      keyword: '',
+      order_by: 'like',
+      order_direction: 'DESC',
+      min_like: 1000,
+      min_text: 8000,
+    })
+    expect(
+      buildNovelQuery(
+        {
+          keyword: '',
+          order_by: 'like',
+          order_direction: 'DESC',
+          min_like: 1000,
+          min_text: 8000,
+        },
+        [],
+        customBrowse,
+      ),
+    ).toEqual({})
+    expect(computeSearchFilters('is_favourite:true;', [], customBrowse)).toEqual({
+      keyword: 'is_favourite:true;',
+      order_by: 'id',
+      order_direction: 'DESC',
+      min_like: 0,
+      min_text: 0,
+    })
   })
 
   it('computes search ordering across shelf, id, series, author, source, and free search', () => {

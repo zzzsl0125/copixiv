@@ -860,11 +860,37 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get System Config */
+        /**
+         * Get System Config
+         * @description Return merged runtime settings (DB overrides > config.yaml > defaults).
+         */
         get: operations["get_system_config_api_system_config_get"];
-        /** Update System Config */
-        put: operations["update_system_config_api_system_config_put"];
+        /**
+         * Update System Config Endpoint
+         * @description Persist partial system setting updates and hot-reload affected runtimes.
+         */
+        put: operations["update_system_config_endpoint_api_system_config_put"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/notifications/telegram/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send Telegram Test Endpoint
+         * @description Send a one-shot test notification via Telegram using supplied or stored config.
+         */
+        post: operations["send_telegram_test_endpoint_api_system_notifications_telegram_test_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1753,6 +1779,11 @@ export interface components {
             is_enabled: boolean;
             /** Name */
             name: string;
+            /**
+             * Notify
+             * @default true
+             */
+            notify: boolean;
             /** Params */
             params?: {
                 [key: string]: unknown;
@@ -1778,6 +1809,11 @@ export interface components {
             is_enabled: boolean;
             /** Name */
             name: string;
+            /**
+             * Notify
+             * @default true
+             */
+            notify: boolean;
             /** Params */
             params?: {
                 [key: string]: unknown;
@@ -1798,6 +1834,8 @@ export interface components {
             is_enabled?: boolean | null;
             /** Name */
             name?: string | null;
+            /** Notify */
+            notify?: boolean | null;
             /** Params */
             params?: {
                 [key: string]: unknown;
@@ -2179,20 +2217,109 @@ export interface components {
             /** Ok */
             ok: boolean;
         };
-        /** SystemConfigResponse */
+        /**
+         * SystemConfigResponse
+         * @description Merged runtime configuration returned by ``GET/PUT /api/system/config``.
+         */
         SystemConfigResponse: {
             /** Batch Download Naming */
             batch_download_naming: string;
+            /**
+             * Default Min Like
+             * @default 500
+             */
+            default_min_like: number;
+            /**
+             * Default Min Text
+             * @default 3000
+             */
+            default_min_text: number;
+            /**
+             * Default Order By
+             * @default random
+             * @enum {string}
+             */
+            default_order_by: "random" | "like" | "id";
+            /**
+             * Default Page Size
+             * @default 30
+             */
+            default_page_size: number;
             /**
              * Exclude Blocked Tag Novels
              * @default true
              */
             exclude_blocked_tag_novels: boolean;
+            /**
+             * Global Proxy Url
+             * @default
+             */
+            global_proxy_url: string;
+            runtime_info: components["schemas"]["SystemRuntimeInfo"];
+            /**
+             * Telegram Bot Token
+             * @default
+             */
+            telegram_bot_token: string;
+            /**
+             * Telegram Bot Token Configured
+             * @default false
+             */
+            telegram_bot_token_configured: boolean;
+            /**
+             * Telegram Chat Id
+             * @default
+             */
+            telegram_chat_id: string;
+            /**
+             * Telegram Enabled
+             * @default false
+             */
+            telegram_enabled: boolean;
         };
-        /** SystemConfigUpdate */
+        /**
+         * SystemConfigUpdate
+         * @description Partial update payload for ``PUT /api/system/config``.
+         */
         SystemConfigUpdate: {
+            /** Batch Download Naming */
+            batch_download_naming?: string | null;
+            /** Clear Telegram Bot Token */
+            clear_telegram_bot_token?: boolean | null;
+            /** Default Min Like */
+            default_min_like?: number | null;
+            /** Default Min Text */
+            default_min_text?: number | null;
+            /** Default Order By */
+            default_order_by?: ("random" | "like" | "id") | null;
+            /** Default Page Size */
+            default_page_size?: number | null;
             /** Exclude Blocked Tag Novels */
             exclude_blocked_tag_novels?: boolean | null;
+            /** Global Proxy Url */
+            global_proxy_url?: string | null;
+            /** Telegram Bot Token */
+            telegram_bot_token?: string | null;
+            /** Telegram Chat Id */
+            telegram_chat_id?: string | null;
+            /** Telegram Enabled */
+            telegram_enabled?: boolean | null;
+        };
+        /**
+         * SystemRuntimeInfo
+         * @description Read-only process and deployment environment facts shown in UI.
+         */
+        SystemRuntimeInfo: {
+            /** Api Key Enabled */
+            api_key_enabled: boolean;
+            /** Backup Dir */
+            backup_dir: string;
+            /** Cron Timezone */
+            cron_timezone: string;
+            /** Download Dir */
+            download_dir: string;
+            /** Inheriting Proxy Sources */
+            inheriting_proxy_sources?: string[];
         };
         /** TagAliasBatchCreate */
         TagAliasBatchCreate: {
@@ -2360,12 +2487,39 @@ export interface components {
              * @default []
              */
             arguments: components["schemas"]["TaskArgumentField"][];
+            /**
+             * Default Notify
+             * @default true
+             */
+            default_notify: boolean;
             /** Description */
             description?: string | null;
             /** Name */
             name: string;
             /** Source */
             source?: string | null;
+        };
+        /**
+         * TelegramTestRequest
+         * @description Optional override inputs for ``POST /api/system/notifications/telegram/test``.
+         */
+        TelegramTestRequest: {
+            /** Bot Token */
+            bot_token?: string | null;
+            /** Chat Id */
+            chat_id?: string | null;
+        };
+        /**
+         * TelegramTestResponse
+         * @description Diagnostic result from sending a one-shot Telegram test notification.
+         */
+        TelegramTestResponse: {
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Message */
+            message: string;
+            /** Ok */
+            ok: boolean;
         };
         /** UploadResponse */
         UploadResponse: {
@@ -3840,7 +3994,7 @@ export interface operations {
             };
         };
     };
-    update_system_config_api_system_config_put: {
+    update_system_config_endpoint_api_system_config_put: {
         parameters: {
             query?: never;
             header?: never;
@@ -3860,6 +4014,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SystemConfigResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    send_telegram_test_endpoint_api_system_notifications_telegram_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TelegramTestRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TelegramTestResponse"];
                 };
             };
             /** @description Validation Error */

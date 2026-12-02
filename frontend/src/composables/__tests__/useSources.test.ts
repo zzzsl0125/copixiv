@@ -275,6 +275,8 @@ describe('useSources & useSourceCredentials', () => {
 
     expect(mocks.updateConfig).toHaveBeenCalledWith('esj', { enabled: true })
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.sources() })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.novelsAll() })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.systemConfig() })
     expect(result.enabledSources.value.map((s) => s.source)).toEqual(['pixiv', 'esj'])
     expect(result.shelves.value.map((s) => s.source)).toEqual(['pixiv', 'esj'])
 

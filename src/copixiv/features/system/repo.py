@@ -5,6 +5,8 @@ Values are stored as plain strings; callers interpret them (booleans as
 caller decides the default.
 """
 
+from collections.abc import Sequence
+
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
@@ -25,6 +27,16 @@ class SQLAlchemySettingRepository:
             select(models.Setting).where(models.Setting.key == key)
         ).scalar_one_or_none()
         return row.value if row else None
+
+    def get_values(self, keys: Sequence[str]) -> dict[str, str]:
+        """Batch-load existing runtime settings for *keys* as ``{key: value}``."""
+        unique_keys = tuple(dict.fromkeys(keys))
+        if not unique_keys:
+            return {}
+        rows = self.session.execute(
+            select(models.Setting.key, models.Setting.value).where(models.Setting.key.in_(unique_keys))
+        ).all()
+        return {key: value for key, value in rows}
 
     def set_value(self, key: str, value: str) -> str:
         """Upsert a setting value and return it."""

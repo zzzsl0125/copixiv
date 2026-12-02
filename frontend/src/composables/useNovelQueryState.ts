@@ -1,16 +1,19 @@
 import { computed } from 'vue'
 import { useRoute, useRouter, type LocationQuery, type LocationQueryRaw } from 'vue-router'
 import {
+  DEFAULT_BROWSE_DEFAULTS,
   isSingleSourceFilter,
   resolveSection,
   SECTIONS,
   shelfToSectionDef,
+  type BrowseDefaults,
   type SectionId,
 } from '../config'
 import { isOrderBy, isOrderDirection, type NovelFilters } from '../types'
 import type { SourceShelfDef } from '../types/sources'
 import { useNovelShellState } from './useNovelShellState'
 import { useSources } from './useSources'
+import { useSystem } from './useSystem'
 
 function readQueryString(value: LocationQuery[string]): string | null {
   if (typeof value === 'string') return value
@@ -33,15 +36,17 @@ function parseNonNegInt(raw: string | null): number | undefined {
 export function computeSearchFilters(
   keyword: string,
   extraShelves?: readonly SourceShelfDef[],
+  browseDefaults?: BrowseDefaults,
 ): NovelFilters {
+  const effectiveBrowse = browseDefaults ?? DEFAULT_BROWSE_DEFAULTS
   const trimmed = keyword.trim()
   if (!trimmed) {
     return {
       keyword: '',
-      order_by: SECTIONS.novels.order_by,
+      order_by: effectiveBrowse.order_by,
       order_direction: SECTIONS.novels.order_direction,
-      min_like: SECTIONS.novels.min_like,
-      min_text: SECTIONS.novels.min_text,
+      min_like: effectiveBrowse.min_like,
+      min_text: effectiveBrowse.min_text,
     }
   }
 
@@ -109,8 +114,9 @@ export function computeSearchFilters(
 export function buildNovelQuery(
   filters: NovelFilters,
   extraShelves?: readonly SourceShelfDef[],
+  browseDefaults?: BrowseDefaults,
 ): LocationQueryRaw {
-  const defaults = computeSearchFilters(filters.keyword, extraShelves)
+  const defaults = computeSearchFilters(filters.keyword, extraShelves, browseDefaults)
   const query: LocationQueryRaw = {}
 
   if (filters.keyword) query.keyword = filters.keyword
@@ -131,9 +137,10 @@ export function buildNovelQuery(
 export function parseNovelQuery(
   query: LocationQuery,
   extraShelves?: readonly SourceShelfDef[],
+  browseDefaults?: BrowseDefaults,
 ): NovelFilters {
   const keyword = readQueryString(query.keyword) ?? ''
-  const defaults = computeSearchFilters(keyword, extraShelves)
+  const defaults = computeSearchFilters(keyword, extraShelves, browseDefaults)
 
   const rawOrderBy = readQueryString(query.order_by)
   const rawOrderDir = readQueryString(query.order_direction)
@@ -168,13 +175,16 @@ export function useNovelQueryState() {
   const router = useRouter()
   const shell = useNovelShellState()
   const { shelves } = useSources()
+  const { browseDefaults } = useSystem()
 
   const extraShelves = computed(() => shelves.value.map((entry) => entry.shelf))
-  const filters = computed<NovelFilters>(() => parseNovelQuery(route.query, extraShelves.value))
+  const filters = computed<NovelFilters>(() =>
+    parseNovelQuery(route.query, extraShelves.value, browseDefaults.value),
+  )
   const activeSection = computed<SectionId | null>(() => resolveSection(filters.value.keyword))
 
   async function commitFilters(next: NovelFilters) {
-    const query = buildNovelQuery(next, extraShelves.value)
+    const query = buildNovelQuery(next, extraShelves.value, browseDefaults.value)
     if (route.path === '/' && queriesEqual(route.query, query)) {
       shell.bumpRefreshNonce()
       return
@@ -183,6 +193,10 @@ export function useNovelQueryState() {
   }
 
   async function navigateToSection(sectionId: SectionId) {
+    if (sectionId === 'novels') {
+      await commitFilters(computeSearchFilters('', extraShelves.value, browseDefaults.value))
+      return
+    }
     const def = SECTIONS[sectionId]
     await commitFilters({
       keyword: def.keyword,
@@ -205,7 +219,7 @@ export function useNovelQueryState() {
   }
 
   async function navigateSearch(keyword: string) {
-    await commitFilters(computeSearchFilters(keyword, extraShelves.value))
+    await commitFilters(computeSearchFilters(keyword, extraShelves.value, browseDefaults.value))
   }
 
   async function updateFilters(patch: Partial<NovelFilters>) {

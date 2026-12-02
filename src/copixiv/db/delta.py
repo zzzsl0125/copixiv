@@ -15,6 +15,7 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session, sessionmaker
 
 from copixiv.core.search import EXCLUDE_BLOCKED_SETTING_KEY
+from copixiv.core.sources import default_fold_series_for, resolve_fold_series
 from copixiv.db import models
 
 SESSION_ENGINE_KEY = "query_engine"
@@ -37,6 +38,7 @@ class PendingEngineDelta:
     aliases_dirty: bool = False
     blocked_tags_dirty: bool = False
     exclude_setting_dirty: bool = False
+    rebuild_required: bool = False
 
     def is_empty(self) -> bool:
         return (
@@ -46,6 +48,7 @@ class PendingEngineDelta:
             and not self.aliases_dirty
             and not self.blocked_tags_dirty
             and not self.exclude_setting_dirty
+            and not self.rebuild_required
         )
 
 
@@ -184,6 +187,19 @@ def _collect_flushed_orm_deltas(session: Session) -> None:
                     pending.blocked_tags_dirty = True
             elif isinstance(obj, models.Setting) and obj.key == EXCLUDE_BLOCKED_SETTING_KEY:
                 pending.exclude_setting_dirty = True
+            elif isinstance(obj, models.SourceConfig) and _source_config_affects_folding(obj, bucket_name):
+                pending.rebuild_required = True
+
+
+def _source_config_affects_folding(obj: models.SourceConfig, bucket_name: str) -> bool:
+    if bucket_name in ("new", "deleted"):
+        return resolve_fold_series(obj.source, obj.config) != default_fold_series_for(obj.source)
+    hist = sa_inspect(obj).attrs.config.history
+    if not hist.has_changes():
+        return False
+    if not hist.deleted:
+        return True
+    return resolve_fold_series(obj.source, hist.deleted[0]) != resolve_fold_series(obj.source, obj.config)
 
 
 def _tag_preference_affects_blocked(obj: models.TagPreference, bucket_name: str) -> bool:
@@ -232,6 +248,12 @@ def record_exclude_setting_dirty(session: Session | None) -> None:
         pending.exclude_setting_dirty = True
 
 
+def record_rebuild_required(session: Session | None) -> None:
+    pending = get_or_create_pending_delta(session)
+    if pending is not None:
+        pending.rebuild_required = True
+
+
 def sync_engine_if_needed(session: Session | None, engine: Any | None = None) -> None:
     """Trigger the registered rebuild hook if *engine* is marked ``needs_rebuild``."""
     if session is None:
@@ -261,6 +283,7 @@ __all__ = [
     "record_exclude_setting_dirty",
     "record_novel_deletes",
     "record_novel_upserts",
+    "record_rebuild_required",
     "record_series_dirty",
     "sync_engine_if_needed",
 ]

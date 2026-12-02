@@ -5,7 +5,7 @@ import { RadioGroupIndicator, RadioGroupItem, RadioGroupRoot } from 'reka-ui'
 import BaseModal from '../ui/BaseModal.vue'
 import { getApiErrorMessage, isAbortError, novelApi } from '../../api'
 import type { FormatMode } from '../../types'
-import { useSystem } from '../../composables'
+import { useSystem, useToast } from '../../composables'
 
 const props = defineProps<{
   isOpen: boolean
@@ -21,10 +21,40 @@ const emit = defineEmits<{
 
 const loading = ref(false)
 const formatMode = ref<FormatMode>('txt')
-const { systemConfig } = useSystem()
+const system = useSystem()
+const systemConfig = system.systemConfig
+const toast = useToast()
 
 const zipName = ref('')
 const namingTemplate = ref('')
+
+const canSaveDefaultNaming = computed(
+  () =>
+    typeof system.updateConfig === 'function' &&
+    namingTemplate.value.trim() !== '' &&
+    namingTemplate.value.trim() !== (systemConfig.value?.batch_download_naming ?? ''),
+)
+const isSavingDefaultNaming = computed(() => Boolean(system.isUpdatingConfig?.value))
+
+async function handleSaveAsDefaultNaming() {
+  if (!system.updateConfig || isSavingDefaultNaming.value) return
+  const cleaned = namingTemplate.value.trim()
+  if (!cleaned) {
+    toast.error('命名规则不能为空')
+    return
+  }
+  if (!cleaned.includes('{id}')) {
+    toast.error('命名规则必须包含 {id}')
+    return
+  }
+  try {
+    await system.updateConfig({ batch_download_naming: cleaned })
+    namingTemplate.value = cleaned
+    toast.success('已保存为默认批量导出命名规则')
+  } catch (err: unknown) {
+    toast.error(getApiErrorMessage(err, '保存默认命名规则失败'))
+  }
+}
 
 const previewPath = ref<string | null>(null)
 const previewLoading = ref(false)
@@ -148,7 +178,7 @@ async function handleConfirm() {
     </div>
     <p class="text-xs bg-blue-50 border border-blue-200 text-blue-700 rounded-md px-3 py-2">
       将作为后台任务打包——提交后可关闭页面，进度与下载入口在「任务管理」页。
-      <template v-if="mergeSeries">系列作品将按整本合并导出。</template>
+      <template v-if="mergeSeries">折叠显示的系列作品将按整本合并导出。</template>
     </p>
     <div v-if="totalCount > 0" class="space-y-3">
       <div>
@@ -194,7 +224,19 @@ async function handleConfirm() {
         </div>
       </div>
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1">命名规则</label>
+        <div class="flex items-center justify-between gap-2 mb-1">
+          <label class="block text-sm font-medium text-gray-700">命名规则</label>
+          <button
+            v-if="canSaveDefaultNaming"
+            type="button"
+            data-testid="save-default-naming-btn"
+            :disabled="isSavingDefaultNaming"
+            class="text-xs font-medium text-blue-600 hover:text-blue-700 hover:underline disabled:opacity-50 cursor-pointer"
+            @click="void handleSaveAsDefaultNaming()"
+          >
+            {{ isSavingDefaultNaming ? '保存中…' : '设为默认' }}
+          </button>
+        </div>
         <input
           v-model="namingTemplate"
           type="text"

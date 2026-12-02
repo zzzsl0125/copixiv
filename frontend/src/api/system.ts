@@ -1,5 +1,11 @@
 import { apiClient, unwrap, unwrapVoid } from './client'
-import type { SearchHistory, SystemConfig } from '../types'
+import type {
+  SearchHistory,
+  SystemConfig,
+  SystemConfigUpdate,
+  TelegramTestRequest,
+  TelegramTestResponse,
+} from '../types'
 
 export const systemApi = {
   async getConfig(signal?: AbortSignal): Promise<SystemConfig> {
@@ -7,9 +13,14 @@ export const systemApi = {
     return unwrap(res, '获取系统配置失败')
   },
 
-  async updateConfig(patch: { exclude_blocked_tag_novels: boolean }): Promise<SystemConfig> {
+  async updateConfig(patch: SystemConfigUpdate): Promise<SystemConfig> {
     const res = await apiClient.PUT('/api/system/config', { body: patch })
     return unwrap(res, '保存系统配置失败')
+  },
+
+  async testTelegram(body: TelegramTestRequest = {}): Promise<TelegramTestResponse> {
+    const res = await apiClient.POST('/api/system/notifications/telegram/test', { body })
+    return unwrap(res, '发送测试通知失败')
   },
 }
 

@@ -1,10 +1,11 @@
 import { computed, nextTick, ref, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
 import { getApiErrorMessage, novelApi, queryKeys } from '../api'
-import { DEFAULT_PAGE_SIZE, excludeBlockedOverride } from '../config'
+import { excludeBlockedOverride } from '../config'
 import type { BatchScope, Novel, NovelFilters, OrderBy } from '../types'
 import { useNovelShellState } from './useNovelShellState'
 import { useSources } from './useSources'
+import { useSystem } from './useSystem'
 import { useToast } from './useToast'
 
 export interface UseBatchModeOptions {
@@ -23,6 +24,8 @@ export function useBatchMode(
   const shell = useNovelShellState()
   const toast = useToast()
   const { shelves } = useSources()
+  const { browseDefaults } = useSystem()
+  const pageSize = computed(() => browseDefaults.value.page_size)
 
   const filters = computed(() => toValue(filtersInput))
   const isBatchMode = shell.isBatchMode
@@ -116,7 +119,7 @@ export function useBatchMode(
 
   async function fetchSelectedPage(seq: number) {
     while (viewOffset.value < viewIds.value.length) {
-      const pageIds = viewIds.value.slice(viewOffset.value, viewOffset.value + DEFAULT_PAGE_SIZE)
+      const pageIds = viewIds.value.slice(viewOffset.value, viewOffset.value + pageSize.value)
       if (pageIds.length === 0) return
       const result = await novelApi.getNovelsByIds(pageIds)
       if (seq !== viewSeq) return

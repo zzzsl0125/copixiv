@@ -7,9 +7,6 @@ import {
   KeyRound,
   Plus,
   RefreshCw,
-  RotateCcw,
-  Save,
-  Trash2,
   Wifi,
   XCircle,
 } from '@lucide/vue'
@@ -19,12 +16,12 @@ import {
   useConfirm,
   useSourceCredentials,
   useSources,
+  useSystem,
   useToast,
 } from '../composables'
 import type {
   CredentialFieldSpec,
   CredentialKindSpec,
-  SettingFieldSpec,
   SourceCredential,
   SourceItem,
   SourceTestResult,
@@ -32,6 +29,7 @@ import type {
 import DraggableTable, { type TableColumn } from '../components/features/DraggableTable.vue'
 import PageHeader from '../components/features/PageHeader.vue'
 import SectionHeader from '../components/features/SectionHeader.vue'
+import SourceSettingsCard from '../components/features/SourceSettingsCard.vue'
 import AppInput from '../components/ui/AppInput.vue'
 import AppSwitch from '../components/ui/AppSwitch.vue'
 import BaseModal from '../components/ui/BaseModal.vue'
@@ -51,12 +49,6 @@ const CAPABILITY_LABELS: Record<string, string> = {
   author_feed: '作者追更',
   lookup_entity: '实体查询',
   test_connection: '连接测试',
-}
-
-interface KeyValueRow {
-  rowId: number
-  key: string
-  value: string
 }
 
 interface CredentialFormState {
@@ -81,57 +73,19 @@ const {
   testConnection,
   getBadge,
 } = useSources()
+const { systemConfig } = useSystem()
+const globalProxySummary = computed(
+  () => systemConfig.value?.global_proxy_url || '未设置（直连）',
+)
 
 const activeSourceKey = ref('')
 const togglingEnabled = ref(false)
-const savingConfig = ref(false)
 const testingSource = ref<string | null>(null)
 const testResults = reactive<Record<string, SourceTestResult>>({})
-
-let nextKvRowId = 1
-const configDraft = ref<Record<string, unknown>>({})
-const kvRowsByField = ref<Record<string, KeyValueRow[]>>({})
 
 const activeSource = computed<SourceItem | undefined>(() =>
   sources.value.find((item) => item.source === activeSourceKey.value),
 )
-
-function syncDraftFromSource(item: SourceItem | undefined) {
-  if (!item) {
-    configDraft.value = {}
-    kvRowsByField.value = {}
-    return
-  }
-  const nextDraft: Record<string, unknown> = {}
-  const nextKvRows: Record<string, KeyValueRow[]> = {}
-  const schema = item.manifest.settings_schema ?? []
-
-  for (const field of schema) {
-    const rawVal = field.key in item.config ? item.config[field.key] : field.default
-    if (field.field_type === 'key_value') {
-      const record =
-        rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)
-          ? (rawVal as Record<string, unknown>)
-          : {}
-      const rows = Object.entries(record).map(([k, v]) => ({
-        rowId: nextKvRowId++,
-        key: k,
-        value: typeof v === 'string' ? v : String(v ?? ''),
-      }))
-      nextKvRows[field.key] = rows
-      nextDraft[field.key] = Object.fromEntries(rows.map((r) => [r.key, r.value]))
-    } else if (field.field_type === 'boolean') {
-      nextDraft[field.key] = Boolean(rawVal)
-    } else if (field.field_type === 'number') {
-      nextDraft[field.key] = typeof rawVal === 'number' ? rawVal : (rawVal ?? '')
-    } else {
-      nextDraft[field.key] = typeof rawVal === 'string' ? rawVal : String(rawVal ?? '')
-    }
-  }
-
-  configDraft.value = nextDraft
-  kvRowsByField.value = nextKvRows
-}
 
 watch(
   sources,
@@ -147,20 +101,6 @@ watch(
     }
     if (!list.some((s) => s.source === activeSourceKey.value)) {
       activeSourceKey.value = list[0]!.source
-    }
-  },
-  { immediate: true },
-)
-
-watch(
-  () => [activeSource.value?.source, activeSource.value?.config] as const,
-  ([nextSource, nextConfig], prev) => {
-    const [prevSource, prevConfig] = prev ?? [undefined, undefined]
-    if (
-      nextSource !== prevSource ||
-      JSON.stringify(nextConfig) !== JSON.stringify(prevConfig)
-    ) {
-      syncDraftFromSource(activeSource.value)
     }
   },
   { immediate: true },
@@ -184,145 +124,6 @@ const activeTestResult = computed<SourceTestResult | undefined>(() =>
 function capabilityLabel(cap: string): string {
   return CAPABILITY_LABELS[cap] ?? cap
 }
-
-function isFieldVisible(field: SettingFieldSpec, draft: Record<string, unknown>): boolean {
-  if (!field.visible_when) return true
-  return Object.entries(field.visible_when).every(([depKey, expected]) => {
-    const actual = draft[depKey]
-    return Array.isArray(expected) ? expected.includes(actual) : actual === expected
-  })
-}
-
-const settingsSchema = computed<SettingFieldSpec[]>(
-  () => activeSource.value?.manifest.settings_schema ?? [],
-)
-const visibleSettingsFields = computed<SettingFieldSpec[]>(() =>
-  settingsSchema.value.filter((field) => isFieldVisible(field, configDraft.value)),
-)
-
-function setConfigValue(key: string, value: unknown) {
-  configDraft.value = { ...configDraft.value, [key]: value }
-}
-
-function setNumberConfigValue(key: string, raw: string) {
-  if (raw === '') {
-    setConfigValue(key, '')
-    return
-  }
-  const parsed = Number(raw)
-  setConfigValue(key, Number.isFinite(parsed) ? parsed : raw)
-}
-
-function addKvRow(fieldKey: string) {
-  const existing = kvRowsByField.value[fieldKey] ?? []
-  kvRowsByField.value = {
-    ...kvRowsByField.value,
-    [fieldKey]: [...existing, { rowId: nextKvRowId++, key: '', value: '' }],
-  }
-}
-
-function removeKvRow(fieldKey: string, rowId: number) {
-  const existing = kvRowsByField.value[fieldKey] ?? []
-  kvRowsByField.value = {
-    ...kvRowsByField.value,
-    [fieldKey]: existing.filter((row) => row.rowId !== rowId),
-  }
-}
-
-function updateKvRow(fieldKey: string, rowId: number, part: 'key' | 'value', val: string) {
-  const existing = kvRowsByField.value[fieldKey] ?? []
-  kvRowsByField.value = {
-    ...kvRowsByField.value,
-    [fieldKey]: existing.map((row) =>
-      row.rowId === rowId ? { ...row, [part]: val } : row,
-    ),
-  }
-}
-
-function numberFieldHint(field: SettingFieldSpec): string | undefined {
-  const parts: string[] = []
-  if (field.description) parts.push(field.description)
-  if (field.min_value != null && field.max_value != null) {
-    parts.push(`取值范围：${field.min_value} ~ ${field.max_value}`)
-  } else if (field.min_value != null) {
-    parts.push(`最小值：${field.min_value}`)
-  } else if (field.max_value != null) {
-    parts.push(`最大值：${field.max_value}`)
-  }
-  return parts.length > 0 ? parts.join(' · ') : undefined
-}
-
-function buildValidatedConfigPayload(): { payload: Record<string, unknown> } | { error: string } {
-  const payload: Record<string, unknown> = {}
-  for (const field of settingsSchema.value) {
-    if (field.field_type === 'key_value') {
-      const rows = kvRowsByField.value[field.key] ?? []
-      const map: Record<string, string> = {}
-      for (const row of rows) {
-        const cleanedKey = row.key.trim()
-        if (!cleanedKey && !row.value) continue
-        if (!cleanedKey) {
-          return { error: `${field.label} 中存在空键名` }
-        }
-        map[cleanedKey] = row.value
-      }
-      payload[field.key] = map
-      continue
-    }
-
-    const val = configDraft.value[field.key]
-    if (field.field_type === 'number') {
-      const num = typeof val === 'number' ? val : Number(String(val ?? '').trim())
-      if (val === '' || val == null || !Number.isFinite(num)) {
-        return { error: `${field.label} 必须是有效数字` }
-      }
-      if (field.min_value != null && num < field.min_value) {
-        return { error: `${field.label} 不能小于 ${field.min_value}` }
-      }
-      if (field.max_value != null && num > field.max_value) {
-        return { error: `${field.label} 不能大于 ${field.max_value}` }
-      }
-      payload[field.key] = num
-      continue
-    }
-
-    if (field.field_type === 'boolean') {
-      payload[field.key] = Boolean(val)
-      continue
-    }
-
-    payload[field.key] = typeof val === 'string' ? val : String(val ?? '')
-  }
-  return { payload }
-}
-
-const hasConfigChanges = computed(() => {
-  const item = activeSource.value
-  if (!item || settingsSchema.value.length === 0) return false
-  for (const field of settingsSchema.value) {
-    const serverVal = field.key in item.config ? item.config[field.key] : field.default
-    if (field.field_type === 'key_value') {
-      const rows = kvRowsByField.value[field.key] ?? []
-      const draftObj = Object.fromEntries(
-        rows
-          .filter((r) => r.key.trim() !== '' || r.value !== '')
-          .map((r) => [r.key.trim(), r.value]),
-      )
-      const serverObj =
-        serverVal && typeof serverVal === 'object' && !Array.isArray(serverVal)
-          ? serverVal
-          : {}
-      if (JSON.stringify(draftObj) !== JSON.stringify(serverObj)) return true
-    } else if (field.field_type === 'boolean') {
-      if (Boolean(configDraft.value[field.key]) !== Boolean(serverVal)) return true
-    } else if (field.field_type === 'number') {
-      if (configDraft.value[field.key] !== serverVal) return true
-    } else {
-      if (String(configDraft.value[field.key] ?? '') !== String(serverVal ?? '')) return true
-    }
-  }
-  return false
-})
 
 async function handleToggleEnabled(nextEnabled: boolean) {
   const item = activeSource.value
@@ -359,28 +160,11 @@ async function handleTestConnection() {
   }
 }
 
-async function handleSaveConfig() {
-  const item = activeSource.value
-  if (!item || savingConfig.value) return
-  const built = buildValidatedConfigPayload()
-  if ('error' in built) {
-    toast.error(built.error)
-    return
-  }
-  savingConfig.value = true
-  try {
-    const updated = await updateConfig(item.source, { config: built.payload })
-    syncDraftFromSource(updated)
-    toast.success(`${updated.manifest.display_name} 配置已保存`)
-  } catch (err: unknown) {
-    toast.error(getApiErrorMessage(err, '保存配置失败'))
-  } finally {
-    savingConfig.value = false
-  }
-}
-
-function resetConfigDraft() {
-  syncDraftFromSource(activeSource.value)
+function handleSaveSourceConfigPatch(
+  source: string,
+  configPatch: Record<string, unknown>,
+): Promise<SourceItem> {
+  return updateConfig(source, { config: configPatch })
 }
 
 // ---------------------------------------------------------------------------
@@ -878,166 +662,12 @@ async function handleSaveCredential() {
         </section>
 
         <!-- 2. Schema-driven Settings Form -->
-        <section
-          v-if="settingsSchema.length > 0"
-          class="bg-white rounded-lg shadow border border-gray-200 p-6"
-          data-testid="source-settings-section"
-        >
-          <div class="flex items-center justify-between mb-4">
-            <h3 class="text-base font-semibold text-gray-900">参数配置</h3>
-          </div>
-
-          <form class="space-y-4" @submit.prevent="handleSaveConfig">
-            <div v-for="field in visibleSettingsFields" :key="field.key">
-              <!-- boolean -->
-              <div
-                v-if="field.field_type === 'boolean'"
-                class="flex items-center justify-between gap-4 py-1"
-              >
-                <div class="min-w-0">
-                  <div class="text-sm font-medium text-gray-700">{{ field.label }}</div>
-                  <p v-if="field.description" class="mt-0.5 text-xs text-gray-400">
-                    {{ field.description }}
-                  </p>
-                </div>
-                <AppSwitch
-                  :model-value="Boolean(configDraft[field.key])"
-                  :aria-label="field.label"
-                  @update:model-value="setConfigValue(field.key, $event)"
-                />
-              </div>
-
-              <!-- select -->
-              <FormField
-                v-else-if="field.field_type === 'select'"
-                :label="field.label"
-                :hint="field.description || undefined"
-                v-slot="{ id }"
-              >
-                <select
-                  :id="id"
-                  :value="String(configDraft[field.key] ?? '')"
-                  class="mt-1 block w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                  @change="setConfigValue(field.key, ($event.target as HTMLSelectElement).value)"
-                >
-                  <option
-                    v-for="opt in field.options ?? []"
-                    :key="opt.value"
-                    :value="opt.value"
-                  >
-                    {{ opt.label }}
-                  </option>
-                </select>
-              </FormField>
-
-              <!-- number -->
-              <FormField
-                v-else-if="field.field_type === 'number'"
-                :label="field.label"
-                :hint="numberFieldHint(field)"
-                v-slot="{ id }"
-              >
-                <input
-                  :id="id"
-                  type="number"
-                  step="any"
-                  :min="field.min_value ?? undefined"
-                  :max="field.max_value ?? undefined"
-                  :value="configDraft[field.key] ?? ''"
-                  class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 text-sm shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                  @input="setNumberConfigValue(field.key, ($event.target as HTMLInputElement).value)"
-                />
-              </FormField>
-
-              <!-- key_value -->
-              <FormField
-                v-else-if="field.field_type === 'key_value'"
-                :label="field.label"
-                :hint="field.description || undefined"
-              >
-                <div class="mt-2 space-y-2">
-                  <div
-                    v-for="row in kvRowsByField[field.key] ?? []"
-                    :key="row.rowId"
-                    class="flex items-center gap-2"
-                  >
-                    <input
-                      type="text"
-                      :value="row.key"
-                      placeholder="键（如 book_id/chapter_id 或 *）"
-                      aria-label="键"
-                      class="flex-1 min-w-0 rounded-md border border-gray-300 px-3 py-1.5 text-sm font-mono shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                      @input="updateKvRow(field.key, row.rowId, 'key', ($event.target as HTMLInputElement).value)"
-                    />
-                    <input
-                      type="text"
-                      :value="row.value"
-                      placeholder="值"
-                      aria-label="值"
-                      class="flex-1 min-w-0 rounded-md border border-gray-300 px-3 py-1.5 text-sm shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                      @input="updateKvRow(field.key, row.rowId, 'value', ($event.target as HTMLInputElement).value)"
-                    />
-                    <button
-                      type="button"
-                      class="p-1.5 text-gray-400 hover:text-red-600 rounded hover:bg-red-50 transition-colors cursor-pointer"
-                      aria-label="删除条目"
-                      title="删除条目"
-                      @click="removeKvRow(field.key, row.rowId)"
-                    >
-                      <Trash2 class="w-4 h-4" />
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    class="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-dashed border-gray-300 text-xs font-medium text-gray-600 hover:border-blue-400 hover:text-blue-600 transition-colors cursor-pointer"
-                    @click="addKvRow(field.key)"
-                  >
-                    <Plus class="w-3.5 h-3.5" />
-                    添加条目
-                  </button>
-                </div>
-              </FormField>
-
-              <!-- string -->
-              <FormField
-                v-else
-                :label="field.label"
-                :hint="field.description || undefined"
-                v-slot="{ id }"
-              >
-                <input
-                  :id="id"
-                  type="text"
-                  :value="String(configDraft[field.key] ?? '')"
-                  class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 text-sm shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                  @input="setConfigValue(field.key, ($event.target as HTMLInputElement).value)"
-                />
-              </FormField>
-            </div>
-
-            <div class="pt-3 border-t border-gray-100 flex items-center justify-end gap-3">
-              <button
-                v-if="hasConfigChanges"
-                type="button"
-                :disabled="savingConfig"
-                class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-gray-300 bg-white text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 transition-colors cursor-pointer"
-                @click="resetConfigDraft"
-              >
-                <RotateCcw class="w-4 h-4" />
-                恢复
-              </button>
-              <button
-                type="submit"
-                :disabled="savingConfig"
-                data-testid="source-save-config-btn"
-                class="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-blue-600 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer shadow-sm"
-              >
-                <Save class="w-4 h-4" />
-                {{ savingConfig ? '保存中…' : '保存配置' }}
-              </button>
-            </div>
-          </form>
-        </section>
+        <SourceSettingsCard
+          v-if="(activeSource.manifest.settings_schema ?? []).length > 0"
+          :source="activeSource"
+          :global-proxy-summary="globalProxySummary"
+          :save-config="handleSaveSourceConfigPatch"
+        />
 
         <!-- 3. Credentials Pool Section -->
         <section

@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from copixiv.config import AppConfig
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.sources.service import SourceService
+from copixiv.notify.telegram import RuntimeTelegramNotifier
 from copixiv.pixiv.accounts import AccountPool
 from copixiv.pixiv.client import PixivClient
 from copixiv.sources.http import SourceHttpManager
@@ -96,6 +97,11 @@ def get_image_downloader(request: Request) -> Any:
     return request.app.state.image_downloader
 
 
+def get_notifier(request: Request) -> RuntimeTelegramNotifier:
+    """The runtime hot-reconfigurable Telegram notifier (app.state)."""
+    return request.app.state.notifier
+
+
 SessionFactoryDep = Annotated[sessionmaker[Session], Depends(get_session_factory)]
 AppConfigDep = Annotated[AppConfig, Depends(get_app_config)]
 AccountPoolDep = Annotated[AccountPool, Depends(get_account_pool)]
@@ -106,6 +112,7 @@ SourceRegistryDep = Annotated[SourceRegistry, Depends(get_source_registry)]
 SourceServiceDep = Annotated[SourceService, Depends(get_source_service)]
 SourceHttpManagerDep = Annotated[SourceHttpManager, Depends(get_source_http_manager)]
 ImageDownloaderDep = Annotated[Any, Depends(get_image_downloader)]
+NotifierDep = Annotated[RuntimeTelegramNotifier, Depends(get_notifier)]
 
 
 def get_uow(session_factory: SessionFactoryDep) -> SqlUnitOfWork:

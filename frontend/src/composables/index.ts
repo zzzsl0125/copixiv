@@ -12,6 +12,14 @@ export {
 } from './useNovelShellState'
 export { useSystem } from './useSystem'
 export {
+  useAutoSaveFields,
+  blurOnEnter,
+  parseNumericDraft,
+  settingInputClass,
+  type AutoSaveResult,
+  type AutoSaveToastLike,
+} from './useAutoSaveFields'
+export {
   useSources,
   useSourceCredentials,
   sourceBadgeFor,

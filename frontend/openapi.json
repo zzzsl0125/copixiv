@@ -1126,6 +1126,11 @@
             "title": "Name",
             "type": "string"
           },
+          "notify": {
+            "default": true,
+            "title": "Notify",
+            "type": "boolean"
+          },
           "params": {
             "anyOf": [
               {
@@ -1174,6 +1179,11 @@
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "notify": {
+            "default": true,
+            "title": "Notify",
+            "type": "boolean"
           },
           "params": {
             "anyOf": [
@@ -1240,6 +1250,17 @@
               }
             ],
             "title": "Name"
+          },
+          "notify": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notify"
           },
           "params": {
             "anyOf": [
@@ -2049,25 +2070,152 @@
         "type": "object"
       },
       "SystemConfigResponse": {
+        "description": "Merged runtime configuration returned by ``GET/PUT /api/system/config``.",
         "properties": {
           "batch_download_naming": {
             "title": "Batch Download Naming",
             "type": "string"
           },
+          "default_min_like": {
+            "default": 500,
+            "title": "Default Min Like",
+            "type": "integer"
+          },
+          "default_min_text": {
+            "default": 3000,
+            "title": "Default Min Text",
+            "type": "integer"
+          },
+          "default_order_by": {
+            "default": "random",
+            "enum": [
+              "random",
+              "like",
+              "id"
+            ],
+            "title": "Default Order By",
+            "type": "string"
+          },
+          "default_page_size": {
+            "default": 30,
+            "title": "Default Page Size",
+            "type": "integer"
+          },
           "exclude_blocked_tag_novels": {
             "default": true,
             "title": "Exclude Blocked Tag Novels",
             "type": "boolean"
+          },
+          "global_proxy_url": {
+            "default": "",
+            "title": "Global Proxy Url",
+            "type": "string"
+          },
+          "runtime_info": {
+            "$ref": "#/components/schemas/SystemRuntimeInfo"
+          },
+          "telegram_bot_token": {
+            "default": "",
+            "title": "Telegram Bot Token",
+            "type": "string"
+          },
+          "telegram_bot_token_configured": {
+            "default": false,
+            "title": "Telegram Bot Token Configured",
+            "type": "boolean"
+          },
+          "telegram_chat_id": {
+            "default": "",
+            "title": "Telegram Chat Id",
+            "type": "string"
+          },
+          "telegram_enabled": {
+            "default": false,
+            "title": "Telegram Enabled",
+            "type": "boolean"
           }
         },
         "required": [
-          "batch_download_naming"
+          "batch_download_naming",
+          "runtime_info"
         ],
         "title": "SystemConfigResponse",
         "type": "object"
       },
       "SystemConfigUpdate": {
+        "description": "Partial update payload for ``PUT /api/system/config``.",
         "properties": {
+          "batch_download_naming": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Download Naming"
+          },
+          "clear_telegram_bot_token": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clear Telegram Bot Token"
+          },
+          "default_min_like": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Min Like"
+          },
+          "default_min_text": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Min Text"
+          },
+          "default_order_by": {
+            "anyOf": [
+              {
+                "enum": [
+                  "random",
+                  "like",
+                  "id"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Order By"
+          },
+          "default_page_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Page Size"
+          },
           "exclude_blocked_tag_novels": {
             "anyOf": [
               {
@@ -2078,9 +2226,89 @@
               }
             ],
             "title": "Exclude Blocked Tag Novels"
+          },
+          "global_proxy_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Global Proxy Url"
+          },
+          "telegram_bot_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Telegram Bot Token"
+          },
+          "telegram_chat_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Telegram Chat Id"
+          },
+          "telegram_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Telegram Enabled"
           }
         },
         "title": "SystemConfigUpdate",
+        "type": "object"
+      },
+      "SystemRuntimeInfo": {
+        "description": "Read-only process and deployment environment facts shown in UI.",
+        "properties": {
+          "api_key_enabled": {
+            "title": "Api Key Enabled",
+            "type": "boolean"
+          },
+          "backup_dir": {
+            "title": "Backup Dir",
+            "type": "string"
+          },
+          "cron_timezone": {
+            "title": "Cron Timezone",
+            "type": "string"
+          },
+          "download_dir": {
+            "title": "Download Dir",
+            "type": "string"
+          },
+          "inheriting_proxy_sources": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Inheriting Proxy Sources",
+            "type": "array"
+          }
+        },
+        "required": [
+          "download_dir",
+          "backup_dir",
+          "cron_timezone",
+          "api_key_enabled"
+        ],
+        "title": "SystemRuntimeInfo",
         "type": "object"
       },
       "TagAliasBatchCreate": {
@@ -2507,6 +2735,11 @@
             "title": "Arguments",
             "type": "array"
           },
+          "default_notify": {
+            "default": true,
+            "title": "Default Notify",
+            "type": "boolean"
+          },
           "description": {
             "anyOf": [
               {
@@ -2538,6 +2771,65 @@
           "name"
         ],
         "title": "TaskMethod",
+        "type": "object"
+      },
+      "TelegramTestRequest": {
+        "description": "Optional override inputs for ``POST /api/system/notifications/telegram/test``.",
+        "properties": {
+          "bot_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bot Token"
+          },
+          "chat_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chat Id"
+          }
+        },
+        "title": "TelegramTestRequest",
+        "type": "object"
+      },
+      "TelegramTestResponse": {
+        "description": "Diagnostic result from sending a one-shot Telegram test notification.",
+        "properties": {
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "message"
+        ],
+        "title": "TelegramTestResponse",
         "type": "object"
       },
       "UploadResponse": {
@@ -5103,6 +5395,7 @@
     },
     "/api/system/config": {
       "get": {
+        "description": "Return merged runtime settings (DB overrides > config.yaml > defaults).",
         "operationId": "get_system_config_api_system_config_get",
         "responses": {
           "200": {
@@ -5127,7 +5420,8 @@
         ]
       },
       "put": {
-        "operationId": "update_system_config_api_system_config_put",
+        "description": "Persist partial system setting updates and hot-reload affected runtimes.",
+        "operationId": "update_system_config_endpoint_api_system_config_put",
         "requestBody": {
           "content": {
             "application/json": {
@@ -5165,7 +5459,61 @@
             "APIKeyHeader": []
           }
         ],
-        "summary": "Update System Config",
+        "summary": "Update System Config Endpoint",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/system/notifications/telegram/test": {
+      "post": {
+        "description": "Send a one-shot test notification via Telegram using supplied or stored config.",
+        "operationId": "send_telegram_test_endpoint_api_system_notifications_telegram_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TelegramTestRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Data"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TelegramTestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "summary": "Send Telegram Test Endpoint",
         "tags": [
           "system"
         ]

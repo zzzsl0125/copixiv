@@ -6,7 +6,6 @@ import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import TYPE_CHECKING
 
-import httpx
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -18,11 +17,16 @@ from copixiv.db.engine import (
     init_database,
 )
 from copixiv.db.novel_snapshot import PgSnapshotStore
+from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.novels import field_policy
 from copixiv.features.novels.ingest.asset_pipeline import NovelAssetPipeline
 from copixiv.features.sources.service import SourceService
+from copixiv.features.system.service import (
+    resolve_effective_global_proxy,
+    resolve_effective_telegram,
+)
 from copixiv.log import logger
-from copixiv.notify.telegram import TelegramNotifier
+from copixiv.notify.telegram import RuntimeTelegramNotifier
 from copixiv.pixiv.accounts import AccountPool
 from copixiv.pixiv.client import PixivClient
 from copixiv.query_engine import attach_and_start_engine
@@ -76,19 +80,19 @@ def create_lifespan(
                     )
                     logger.info("Database initialized (Alembic migrations applied).")
 
-            proxy_url = config.proxy.normalized_url()
+            def _load_startup_runtime() -> tuple[str | None, tuple[bool, str, str]]:
+                uow = SqlUnitOfWork(sf)
+                with uow.begin(read_only=True):
+                    proxy = resolve_effective_global_proxy(uow.session, config) or None
+                    telegram = resolve_effective_telegram(uow.session, config)
+                    return proxy, telegram
+
+            proxy_url, (tg_enabled, tg_token, tg_chat_id) = await asyncio.to_thread(_load_startup_runtime)
+
             http_manager = SourceHttpManager(proxy_url)
             stack.push_async_callback(http_manager.aclose)
 
-            shared_http_client = httpx.AsyncClient(
-                proxy=proxy_url,
-                timeout=30.0,
-                limits=httpx.Limits(
-                    max_connections=32,
-                    max_keepalive_connections=16,
-                ),
-            )
-            stack.push_async_callback(shared_http_client.aclose)
+            shared_http_client = http_manager.get_global_client()
 
             account_pool = AccountPool(
                 http_client=http_manager.get_client(SOURCE_PIXIV),
@@ -132,9 +136,17 @@ def create_lifespan(
             )
             stack.push_async_callback(image_downloader.aclose)
 
-            notifier = TelegramNotifier.from_config(config, shared_http_client)
+            notifier = RuntimeTelegramNotifier(
+                http_client_getter=http_manager.get_global_client,
+                enabled=tg_enabled,
+                token=tg_token,
+                chat_id=tg_chat_id,
+            )
 
-            snapshot_store = PgSnapshotStore(sf)
+            snapshot_store = PgSnapshotStore(
+                sf,
+                default_fold_sources=source_service.default_fold_sources(),
+            )
             query_engine = await asyncio.to_thread(
                 attach_and_start_engine,
                 snapshot_store,
@@ -168,6 +180,7 @@ def create_lifespan(
             app.state.source_registry = source_registry
             app.state.source_service = source_service
             app.state.http_manager = http_manager
+            app.state.notifier = notifier
             logger.info("Container built successfully.")
 
             if run_background_tasks:
