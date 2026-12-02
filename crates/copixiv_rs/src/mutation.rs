@@ -1036,7 +1036,9 @@ mod tests {
 
         let pixiv_rows = engine.get_novel_rows_by_ids(&[201, 202]);
         assert_eq!(pixiv_rows.len(), 2);
-        assert!(pixiv_rows.iter().all(|r| !r.is_series && r.chapter_count == 1));
+        assert!(pixiv_rows
+            .iter()
+            .all(|r| !r.is_series && r.chapter_count == 1));
 
         // Delete entire series via delete_series_ids.
         engine.apply_delta(&[], &[-100], vec![], None, None, &[], None);
