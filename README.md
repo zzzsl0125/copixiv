@@ -25,7 +25,11 @@
 - 标准 PostgreSQL 16（无需安装任何额外扩展；本地开发推荐用 `scripts/pg_dev.py` 管理的自带 `pgserver` 实例，端口 `5433`）
 - Pixiv 账号（需获取 `refresh_token`）
 
-### 1. 初始化配置
+### 1. 初始化配置（可选）
+
+使用本机自带 PostgreSQL（`5433` 端口）和默认路径时**可直接跳过创建 `config.yaml` 零配置启动**；启动后打开 Web UI 的 **侧边栏 - 系统设置（`/settings`）** 与 **数据源管理（`/sources`）** 即可在线完成全局代理、Telegram 通知、批量导出默认命名、浏览偏好以及各数据源凭据/速率/代理的配置与热更新（UI 配置写入数据库并持久化，优先级高于 `config.yaml`）。
+
+如需定制数据库连接、存储目录或部署级安全项，可复制示例配置：
 
 ```bash
 git clone https://github.com/zzzsl0125/copixiv.git
@@ -33,12 +37,12 @@ cd copixiv
 cp config.example.yaml config.yaml
 ```
 
-配置加载顺序：**Pydantic 默认值 → `config.yaml` → 环境变量（前缀 `COPIXIV_`，嵌套键使用 `__` 分隔，如 `COPIXIV_PROXY__URL`、顶级键如 `COPIXIV_DATABASE_URL`）**。主要配置节：
+配置加载与覆盖优先级：**Pydantic 默认值 → `config.yaml` → 环境变量（前缀 `COPIXIV_`，嵌套键使用 `__` 分隔，如 `COPIXIV_PROXY__URL`、顶级键如 `COPIXIV_DATABASE_URL`）→ 数据库 UI 运行时配置**。主要配置节：
 
 - `database_url`：PostgreSQL 连接串（默认 `127.0.0.1:5433`）
-- `notifications`：通知后端列表（如 `type: telegram` + `token` / `chat_id`，空列表 `[]` 关闭通知）
-- `proxy.url`：单键同时用于 HTTP/HTTPS
-- 其余配置节：`path`、`pixiv_client`、`batch_download`、`backup`、`security`（见 `config.example.yaml` 与 `src/copixiv/config.py`）
+- `proxy.url` / `notifications` / `batch_download.naming`：仅作未在 Web UI 保存前的初始默认值，推荐直接在 **系统设置（`/settings`）** 配置与测试
+- `pixiv_client`：兼容种子字段，实际运行参数由 **数据源管理（`/sources`）→ Pixiv** 管理并热重载
+- `path` / `backup` / `security`：部署级目录与 API 鉴权/Host 白名单配置（见 `config.example.yaml` 与 `src/copixiv/config.py`，仅需在服务进程启动前设定）
 
 ### 2. 构建 Rust 扩展、启动 PostgreSQL 与后端
 
@@ -82,9 +86,10 @@ sudo systemctl enable --now copixiv-pg.service copixiv.service
 1. 在 **侧边栏 - 数据源管理**（`/sources`）启用数据源（如 Pixiv、ESJ Zone）并配置凭据 / 镜像域名。
 2. 在 **侧边栏 - 任务管理** 内运行抓取任务或通过数据源书架抓取页按 ID / URL 抓书；本地 TXT / EPUB 可在本地书架的 **上传** 入口直接入库。
 3. **系列折叠与章节钻取**：
-   - 默认检索视图中，同一系列（`series_id IS NOT NULL`）只展示 1 张书卡（标题优先显示系列名、喜爱/浏览取峰值、字数累加、标签取并集、`has_epub` 按已完成状态聚合）。
+   - 「是否将系列折叠显示」（`fold_series`）为每个数据源的独立配置项，可在 **数据源管理**（`/sources`）中按数据源切换（ESJ Zone 默认开启，Pixiv 与本地上传默认关闭，切换后即时生效）。
+   - 开启折叠的数据源在检索视图中，同一系列（`series_id IS NOT NULL`）合并展示为 1 张系列卡片（标题优先显示系列名、喜爱/浏览取峰值、字数累加、标签取并集、`has_epub` 按已完成状态聚合）；关闭折叠的数据源则逐章独立展示。
    - 点击卡片内的 `系列：{系列名}` 可跳转至 `series_id:<id>;` 章节视图，按 `series_index` 升序查看与单独管理该系列全部章节。
-   - 对系列书卡点击下载或批量导出开启 `merge_series` 时，服务端会在下载/导出阶段按需即时合成整本 `.txt` 或带目录/封面/插图的 EPUB3；**磁盘上各章节仍保持独立的原子文件**，互不覆盖。
+   - 对系列书卡点击下载或批量导出开启 `merge_series`（仅对启用折叠的数据源生效）时，服务端会在下载/导出阶段按需即时合成整本 `.txt` 或带目录/封面/插图的 EPUB3；**磁盘上各章节仍保持独立的原子文件**，互不覆盖。
 4. **多数据源磁盘目录规则**（`download/` 下按数据源平等分目录）：
    - Pixiv 散篇（`series_id IS NULL`）：`download/pixiv/{4位分片}/{安全标题}_{novel_id}.{txt,epub}`
    - 非 Pixiv 散篇（如 `local`）：`download/{source}/{安全标题}_{novel_id}.{txt,epub}`
@@ -100,7 +105,7 @@ sudo systemctl enable --now copixiv-pg.service copixiv.service
 | `/api/sources` | `features/sources/api.py` | 多数据源清单、配置热更新、凭据 CRUD、连接测试与按书ID/URL即时抓取 |
 | `/api/library` | `features/library/api.py` | 本地 TXT / EPUB 上传与入库 |
 | `/api/tasks` | `tasks/api.py` | 任务方法、定时任务管理、立即运行、任务取消与执行历史 |
-| `/api/system` | `features/system/api.py` | 系统配置（含 `exclude_blocked_tag_novels` / `batch_download_naming`） |
+| `/api/system` | `features/system/api.py` | 系统配置读取与热更新（全局代理 / Telegram 通知及测试发送 / 批量导出命名 / 厌恶标签过滤 / 浏览默认偏好 / 只读运行环境） |
 | `/api/tag-preferences` | `features/tags/preferences.py` | 标签偏好（喜爱 / 厌恶）与排序 |
 | `/api/tag-aliases` | `features/tags/aliases.py` | 标签别名映射与基于 Rust 惰性 `TagIndex` 的相似标签建议 |
 | `/api/search-history` | `features/search_history.py` | 搜索历史 |
