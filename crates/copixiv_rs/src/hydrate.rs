@@ -38,6 +38,7 @@ impl EngineState {
             .map(|&tid| self.tag_interner.get_str(tid).to_owned())
             .collect();
         let chapter_count = self.chapter_counts[idx];
+        let is_series = self.series_card_bitmap.contains(doc);
         NovelRecord {
             id,
             title,
@@ -56,6 +57,7 @@ impl EngineState {
             is_special_follow,
             tags,
             chapter_count,
+            is_series,
         }
     }
 

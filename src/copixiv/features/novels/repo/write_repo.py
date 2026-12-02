@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any, cast
 
 from sqlalchemy import and_, any_, func, or_, select, tuple_, update
@@ -15,6 +15,7 @@ from copixiv.core.models import SOURCE_PIXIV, EpubStatus
 from copixiv.core.time import parse_pixiv_time
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
+from copixiv.db.novel_snapshot import fetch_folded_sources
 from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.features.tags.resolver import TagAliasResolver
 from copixiv.log import logger
@@ -279,6 +280,7 @@ class SQLAlchemyNovelWriteRepository:
         self.session.execute(
             update(models.Novel).where(models.Novel.series_id == series_id).values(is_favourite=target)
         )
+        engine_delta.record_novel_upserts(self.session, [int(nid) for nid, _ in rows])
         engine_delta.record_series_dirty(self.session, [series_id])
         self.session.flush()
         return target
@@ -306,18 +308,32 @@ class SQLAlchemyNovelWriteRepository:
         paths = [row.path for row in rows if row.path]
         return len(deleted_ids), paths
 
-    def expand_series_ids(self, novel_ids: Sequence[int]) -> list[int]:
-        """Expand *novel_ids* to include all sibling chapters of any represented series."""
+    def expand_series_ids(
+        self,
+        novel_ids: Sequence[int],
+        *,
+        folded_sources: Collection[str] | None = None,
+    ) -> list[int]:
+        """Expand *novel_ids* to sibling chapters for series whose source has folding enabled."""
         unique_ids = sorted({int(nid) for nid in novel_ids})
         if not unique_ids:
             return []
+        effective_folded = (
+            fetch_folded_sources(self.session)
+            if folded_sources is None
+            else frozenset(folded_sources)
+        )
+        if not effective_folded:
+            return unique_ids
         series_ids = [
             int(sid)
             for sid in self.session.execute(
                 select(models.Novel.series_id)
+                .outerjoin(models.Series, models.Series.series_id == models.Novel.series_id)
                 .where(
                     models.Novel.id == any_(cast(Any, unique_ids)),
                     models.Novel.series_id.isnot(None),
+                    func.coalesce(models.Series.source, models.Novel.source).in_(sorted(effective_folded)),
                 )
                 .distinct()
             )

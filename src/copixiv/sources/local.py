@@ -13,6 +13,7 @@ from copixiv.core.sources import (
     SourceCapability,
     SourceManifest,
     SourceShelfDef,
+    make_fold_series_setting_spec,
 )
 from copixiv.core.text import sha256_text
 from copixiv.sources.base import BaseSourcePlugin
@@ -231,6 +232,7 @@ class LocalSourcePlugin(BaseSourcePlugin):
                 default=UNKNOWN_AUTHOR,
                 description="当无法从文件或文件名解析作者时使用的显示名",
             ),
+            make_fold_series_setting_spec(default=False),
         ),
         credential_kinds=(),
     )

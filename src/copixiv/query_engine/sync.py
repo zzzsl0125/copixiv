@@ -68,7 +68,7 @@ def make_post_commit_hook(
             if delta.is_empty() and not engine.needs_rebuild():
                 return
             try:
-                if engine.needs_rebuild():
+                if engine.needs_rebuild() or getattr(delta, "rebuild_required", False):
                     build_engine_from_store(store, engine=engine)
                     return
 

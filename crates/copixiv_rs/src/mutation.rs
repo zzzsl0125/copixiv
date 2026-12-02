@@ -84,6 +84,7 @@ impl EngineState {
         self.fav_bitmap.remove(doc);
         self.sf_bitmap.remove(doc);
         self.local_bitmap.remove(doc);
+        self.series_card_bitmap.remove(doc);
         self.blocked_bitmap.remove(doc);
 
         self.null_create_time.remove(doc);
@@ -152,6 +153,9 @@ impl EngineState {
         self.texts[idx] = Self::clamp_i32(row.text);
         self.has_epub[idx] = Self::clamp_u8(row.has_epub);
         self.chapter_counts[idx] = row.chapter_count.max(1);
+        if row.is_series {
+            insert_bm(&mut self.series_card_bitmap, doc, sequential_push);
+        }
 
         match row.create_time_us {
             Some(us) => self.create_time_us[idx] = us,
@@ -513,6 +517,7 @@ mod tests {
             is_special_follow: false,
             tags: tags.into_iter().map(str::to_string).collect(),
             chapter_count: 1,
+            is_series: false,
         }
     }
 
@@ -553,6 +558,7 @@ mod tests {
         assert_eq!(actual.is_special_follow, expected.is_special_follow);
         assert_eq!(actual.tags, expected.tags);
         assert_eq!(actual.chapter_count, expected.chapter_count);
+        assert_eq!(actual.is_series, expected.is_series);
     }
 
     fn collect_abs_id_pages(
@@ -979,20 +985,42 @@ mod tests {
     fn series_rep_replacement_and_delete_series_ids_clean_up_stale_docs() {
         let mut s1_initial = sourced_novel(-10, "esj", Some(-1), Some(-100), vec!["magic"]);
         s1_initial.chapter_count = 2;
+        s1_initial.is_series = true;
+        let unfolded_ch = sourced_novel(201, "pixiv", Some(2), Some(500), vec!["solo"]);
         let mut b = StagingBuilder::new(4);
-        b.push_batch(vec![s1_initial]);
+        b.push_batch(vec![s1_initial, unfolded_ch]);
         let engine = NovelIndex::new();
         engine.swap_state(b.finalize(vec![], true, vec![]));
+
+        // Verify unfolded chapter carries series_id=Some(500) with is_series=false.
+        let ch_rows = engine.get_novel_rows_by_ids(&[201]);
+        assert_eq!(ch_rows.len(), 1);
+        assert_eq!(ch_rows[0].series_id, Some(500));
+        assert!(!ch_rows[0].is_series);
 
         // Replace representative ID (-10 -> -11) for series -100 while incrementing chapter_count.
         let mut s1_new_rep =
             sourced_novel(-11, "esj", Some(-1), Some(-100), vec!["magic", "action"]);
         s1_new_rep.chapter_count = 3;
-        engine.apply_delta(&[], &[-100], vec![s1_new_rep], None, None, &[], None);
+        s1_new_rep.is_series = true;
+        let mut unfolded_ch2 = sourced_novel(202, "pixiv", Some(2), Some(500), vec!["solo"]);
+        unfolded_ch2.is_series = false;
+        engine.apply_delta(
+            &[],
+            &[-100],
+            vec![s1_new_rep, unfolded_ch2],
+            None,
+            None,
+            &[],
+            None,
+        );
 
         let rows = engine
             .query_novel_rows(
-                &QueryFilter::default(),
+                &QueryFilter {
+                    str_filters: vec![(StrFilterField::Source, "esj".into())],
+                    ..Default::default()
+                },
                 SortAxis::Numeric(NumericField::AbsId),
                 true,
                 10,
@@ -1003,14 +1031,26 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, -11);
         assert_eq!(rows[0].chapter_count, 3);
+        assert!(rows[0].is_series);
         assert!(engine.get_novel_rows_by_ids(&[-10]).is_empty());
+
+        let pixiv_rows = engine.get_novel_rows_by_ids(&[201, 202]);
+        assert_eq!(pixiv_rows.len(), 2);
+        assert!(pixiv_rows.iter().all(|r| !r.is_series && r.chapter_count == 1));
 
         // Delete entire series via delete_series_ids.
         engine.apply_delta(&[], &[-100], vec![], None, None, &[], None);
         assert_eq!(
-            engine.count_novels(&QueryFilter::default(), 100),
+            engine.count_novels(
+                &QueryFilter {
+                    str_filters: vec![(StrFilterField::Source, "esj".into())],
+                    ..Default::default()
+                },
+                100
+            ),
             (0, false)
         );
         assert!(engine.get_novel_rows_by_ids(&[-11]).is_empty());
+        assert_eq!(engine.get_novel_rows_by_ids(&[201, 202]).len(), 2);
     }
 }

@@ -16,7 +16,7 @@ from tests.conftest import FakePixivClient
 from tests.factories import make_local_novel, make_test_app
 
 from copixiv.core.draft import build_novel
-from copixiv.core.models import SOURCE_LOCAL, SOURCE_PIXIV, EpubStatus
+from copixiv.core.models import SOURCE_ESJ, SOURCE_LOCAL, SOURCE_PIXIV, EpubStatus
 from copixiv.core.naming import build_path
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
@@ -32,6 +32,7 @@ from copixiv.pixiv.models import (
     PixivUser,
     WebviewNovel,
 )
+from copixiv.query_engine import sync as qe_sync
 from copixiv.storage.epub.builder import EpubBuilder
 from copixiv.tasks.batch import BatchExportArgs, batch_export
 from copixiv.tasks.executor import TaskContext
@@ -246,9 +247,80 @@ def _seed_series_fixture(committed_session_factory, download_dir: Path) -> dict[
         uow.session.flush()
         engine_delta.record_novel_upserts(uow.session, [-11, -12])
 
+        esj_aid = resolver.resolve_author(SOURCE_ESJ, "uid:500", name="ESJ作者")
+        esj_sid = resolver.resolve_series(SOURCE_ESJ, "500", name="ESJ奇幻录", author_id=esj_aid)
+        p_e1 = Path(
+            build_path(
+                -21,
+                "ESJ第一章",
+                str(download_dir),
+                source=SOURCE_ESJ,
+                series_id=esj_sid,
+                series_name="ESJ奇幻录",
+                series_key="500",
+                series_index=1,
+            )
+        )
+        p_e2 = Path(
+            build_path(
+                -22,
+                "ESJ第二章",
+                str(download_dir),
+                source=SOURCE_ESJ,
+                series_id=esj_sid,
+                series_name="ESJ奇幻录",
+                series_key="500",
+                series_index=2,
+            )
+        )
+        p_e1.parent.mkdir(parents=True, exist_ok=True)
+        p_e1.write_text("ESJ第一章正文。", encoding="utf-8")
+        p_e2.write_text("ESJ第二章正文。", encoding="utf-8")
+        uow.session.add_all(
+            [
+                models.Novel(
+                    id=-21,
+                    title="ESJ第一章",
+                    author_id=esj_aid,
+                    author_name="ESJ作者",
+                    series_id=esj_sid,
+                    series_name="ESJ奇幻录",
+                    series_index=1,
+                    path=str(p_e1),
+                    like=40,
+                    view=400,
+                    text=600,
+                    has_epub=EpubStatus.NO_IMAGES,
+                    tags=["异世界"],
+                    source=SOURCE_ESJ,
+                    source_key="500/21",
+                ),
+                models.Novel(
+                    id=-22,
+                    title="ESJ第二章",
+                    author_id=esj_aid,
+                    author_name="ESJ作者",
+                    series_id=esj_sid,
+                    series_name="ESJ奇幻录",
+                    series_index=2,
+                    path=str(p_e2),
+                    like=80,
+                    view=900,
+                    text=900,
+                    has_epub=EpubStatus.NO_IMAGES,
+                    tags=["魔法"],
+                    source=SOURCE_ESJ,
+                    source_key="500/22",
+                ),
+            ]
+        )
+        uow.session.flush()
+        engine_delta.record_novel_upserts(uow.session, [-21, -22])
+
     return {
         "local_sid": local_sid,
         "local_aid": local_aid,
+        "esj_sid": esj_sid,
         "pixiv_dir": p_ch1.parent,
         "ch_paths": [p_ch1, p_ch2, p_ch3],
     }
@@ -257,6 +329,7 @@ def _seed_series_fixture(committed_session_factory, download_dir: Path) -> dict[
 def test_series_folding_drilldown_id_redirect_and_actions(
     committed_session_factory,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     download_dir = tmp_path / "download"
     seeded = _seed_series_fixture(committed_session_factory, download_dir)
@@ -264,15 +337,83 @@ def test_series_folding_drilldown_id_redirect_and_actions(
 
     app = make_test_app(committed_session_factory, tmp_path)
     with TestClient(app, base_url="http://localhost") as client:
-        # 1. Default folded listing + count: 3 logical books (Pixiv series rep=903, solo=100, local rep=-12)
+        # 1a. Default per-source folding: ESJ folded (1), Pixiv unfolded (3+1=4), Local unfolded (2) -> 7 total
+        assert client.get("/api/novels/count").json()["total"] == 7
+        default_list = client.get("/api/novels", params={"order_by": "id", "order_direction": "DESC"})
+        assert default_list.status_code == 200
+        default_by_id = {n["id"]: n for n in default_list.json()["novels"]}
+        assert set(default_by_id) == {903, 902, 901, 100, -11, -12, -22}
+
+        esj_card = default_by_id[-22]
+        assert esj_card["is_series"] is True
+        assert esj_card["chapter_count"] == 2
+        assert esj_card["title"] == "ESJ奇幻录"
+        assert esj_card["external_url"] == "https://www.esjzone.cc/detail/500.html"
+
+        for pid in (901, 902, 903):
+            assert default_by_id[pid]["is_series"] is False
+            assert default_by_id[pid]["chapter_count"] == 1
+            assert default_by_id[pid]["external_url"] == f"https://www.pixiv.net/novel/show.php?id={pid}"
+        for lid in (-11, -12):
+            assert default_by_id[lid]["is_series"] is False
+            assert default_by_id[lid]["chapter_count"] == 1
+            assert default_by_id[lid]["external_url"] is None
+
+        # Searching id:901 returns unfolded chapter directly; id:-21 redirects to folded ESJ card -22
+        direct_901 = client.get("/api/novels", params={"keyword": "id:901;"})
+        assert [n["id"] for n in direct_901.json()["novels"]] == [901]
+        assert direct_901.json()["novels"][0]["is_series"] is False
+        esj_redirect = client.get("/api/novels", params={"keyword": "id:-21;"})
+        assert [n["id"] for n in esj_redirect.json()["novels"]] == [-22]
+        assert esj_redirect.json()["novels"][0]["is_series"] is True
+
+        # 1b. Non-folding config change must NOT rebuild the Rust query engine
+        rebuild_calls: list[str] = []
+        engine_instance = app.state.query_engine
+        orig_build = qe_sync.build_engine_from_store
+        orig_swap = engine_instance.swap_from_staging
+
+        def _spy_build(*args, **kwargs):
+            rebuild_calls.append("build_engine_from_store")
+            return orig_build(*args, **kwargs)
+
+        def _spy_swap(*args, **kwargs):
+            rebuild_calls.append("swap_from_staging")
+            return orig_swap(*args, **kwargs)
+
+        monkeypatch.setattr(qe_sync, "build_engine_from_store", _spy_build)
+        monkeypatch.setattr(engine_instance, "swap_from_staging", _spy_swap)
+
+        no_rebuild = client.put("/api/sources/pixiv/config", json={"config": {"min_interval": 2.5}})
+        assert no_rebuild.status_code == 200
+        assert rebuild_calls == []
+
+        # Toggle ESJ fold_series=False -> unfolds ESJ immediately, then restore fold_series=True
+        esj_unfold = client.put("/api/sources/esj/config", json={"config": {"fold_series": False}})
+        assert esj_unfold.status_code == 200
+        assert esj_unfold.json()["config"]["fold_series"] is False
+        assert len(rebuild_calls) >= 1
+        esj_chapters = client.get(
+            "/api/novels",
+            params={"keyword": "source:esj;", "order_by": "id", "order_direction": "ASC"},
+        ).json()["novels"]
+        assert [c["id"] for c in esj_chapters] == [-21, -22]
+        assert all(c["is_series"] is False and c["chapter_count"] == 1 for c in esj_chapters)
+        assert esj_chapters[0]["external_url"] == "https://www.esjzone.cc/forum/500/21.html"
+        assert client.put("/api/sources/esj/config", json={"config": {"fold_series": True}}).status_code == 200
+
+        # 1c. Enable fold_series=True on pixiv & local -> 4 folded books (903, 100, -12, -22)
+        assert client.put("/api/sources/pixiv/config", json={"config": {"fold_series": True}}).status_code == 200
+        assert client.put("/api/sources/local/config", json={"config": {"fold_series": True}}).status_code == 200
+
         count_res = client.get("/api/novels/count")
         assert count_res.status_code == 200
-        assert count_res.json()["total"] == 3
+        assert count_res.json()["total"] == 4
 
         list_res = client.get("/api/novels", params={"order_by": "id", "order_direction": "DESC"})
         assert list_res.status_code == 200
         by_id = {n["id"]: n for n in list_res.json()["novels"]}
-        assert set(by_id) == {903, 100, -12}
+        assert set(by_id) == {903, 100, -12, -22}
 
         pixiv_card = by_id[903]
         assert pixiv_card["title"] == "魔法物语"
@@ -411,6 +552,15 @@ def test_series_folding_drilldown_id_redirect_and_actions(
             assert s.get(models.Series, 900) is None
         assert not seeded["pixiv_dir"].exists()
 
+        # 9. Toggle local fold_series back to False -> local chapters unfold into individual cards
+        assert client.put("/api/sources/local/config", json={"config": {"fold_series": False}}).status_code == 200
+        local_unfolded = client.get(
+            "/api/novels",
+            params={"keyword": "source:local;", "order_by": "id", "order_direction": "ASC"},
+        ).json()["novels"]
+        assert [c["id"] for c in local_unfolded] == [-11, -12]
+        assert all(c["is_series"] is False and c["chapter_count"] == 1 for c in local_unfolded)
+
 
 def test_batch_expand_series_and_merge_export_zip(
     committed_session_factory,
@@ -421,15 +571,115 @@ def test_batch_expand_series_and_merge_export_zip(
 
     app = make_test_app(committed_session_factory, tmp_path)
     with TestClient(app, base_url="http://localhost") as client:
+        # 1. Default mixed-source mode (pixiv=False, local=False, esj=True):
+        #    expand_series=True expands ONLY folded ESJ (-22 -> -21,-22), NOT unfolded Pixiv (901 -> 901 only)
+        mixed_tag_res = client.post(
+            "/api/novels/batch",
+            json={
+                "operation": "add_tags",
+                "scope": {"novel_ids": [901, -22]},
+                "tags": ["混源批量标签"],
+                "expand_series": True,
+            },
+        )
+        assert mixed_tag_res.status_code == 200
+        assert mixed_tag_res.json() == {"matched": 3, "affected": 3}
+        with committed_session_factory() as s:
+            tags_by_id = {
+                int(nid): list(tags or [])
+                for nid, tags in s.execute(
+                    select(models.Novel.id, models.Novel.tags).where(
+                        models.Novel.id.in_([901, 902, 903, -21, -22])
+                    )
+                ).all()
+            }
+            assert "混源批量标签" in tags_by_id[901]
+            assert "混源批量标签" not in tags_by_id[902]
+            assert "混源批量标签" not in tags_by_id[903]
+            assert "混源批量标签" in tags_by_id[-21]
+            assert "混源批量标签" in tags_by_id[-22]
+
+        # Local is unfolded by default -> batch-metadata expand_series=True only counts selected -11
+        local_meta_preview = client.post(
+            "/api/novels/batch-metadata",
+            json={
+                "scope": {"novel_ids": [-11]},
+                "author_id": None,
+                "apply": False,
+                "expand_series": True,
+            },
+        )
+        assert local_meta_preview.status_code == 200
+        assert local_meta_preview.json()["matched"] == 1
+        assert local_meta_preview.json()["applicable"] == 1
+
+        # Preview with merge_series=True keeps unfolded Pixiv chapter path, merges folded ESJ book path
+        prev_unfolded = client.post(
+            "/api/novels/batch-export/preview",
+            json={"novel_ids": [901], "format_mode": "prefer_epub", "merge_series": True},
+        )
+        assert prev_unfolded.status_code == 200
+        assert prev_unfolded.json()["path"] == "魔法作者/魔法物语/#1_序章_901.epub"
+
+        prev_esj = client.post(
+            "/api/novels/batch-export/preview",
+            json={"novel_ids": [-22], "format_mode": "prefer_epub", "merge_series": True},
+        )
+        assert prev_esj.status_code == 200
+        assert prev_esj.json()["path"] == "ESJ作者/ESJ奇幻录_-22.txt"
+
+        # Mixed-source batch_export merges ESJ (-22) while exporting unfolded Pixiv chapter (901) individually
+        mixed_ctx = TaskContext(
+            uow=SqlUnitOfWork(committed_session_factory),
+            file_storage=app.state.file_storage,
+            source_service=app.state.source_service,
+            task_id=54,
+        )
+        mixed_export = asyncio.run(
+            batch_export(
+                BatchExportArgs(
+                    novel_ids=[901, -22],
+                    format_mode="prefer_epub",
+                    merge_series=True,
+                ),
+                mixed_ctx,
+            )
+        )
+        assert "共 2 篇" in mixed_export.summary
+        mixed_zip = download_dir / "batch_export_54.zip"
+        assert mixed_zip.is_file()
+        with zipfile.ZipFile(mixed_zip) as zf:
+            names = set(zf.namelist())
+            assert "魔法作者/魔法物语/#1_序章_901.epub" in names
+            assert "ESJ作者/ESJ奇幻录_-22.txt" in names
+            esj_text = zf.read("ESJ作者/ESJ奇幻录_-22.txt").decode("utf-8")
+            assert "ESJ第一章正文。" in esj_text
+            assert "ESJ第二章正文。" in esj_text
+
+        # Expand series delete under default mode deletes ONLY 901 (siblings 902/903 survive!) + all ESJ (-21,-22)
+        mixed_del = client.post(
+            "/api/novels/batch",
+            json={
+                "operation": "delete",
+                "scope": {"novel_ids": [901, -22]},
+                "expand_series": True,
+            },
+        )
+        assert mixed_del.status_code == 200
+        assert mixed_del.json() == {"matched": 3, "affected": 3}
+
+        # 2. Enable fold_series=True on pixiv -> expand_series / merge_series now merge remaining Pixiv chapters
+        assert client.put("/api/sources/pixiv/config", json={"config": {"fold_series": True}}).status_code == 200
+
         # Preview with merge_series=True omits nested series folder in ZIP
         prev = client.post(
             "/api/novels/batch-export/preview",
             json={"novel_ids": [903], "format_mode": "prefer_epub", "merge_series": True},
         )
         assert prev.status_code == 200
-        assert prev.json()["path"] == "魔法作者/魔法物语_903.epub"
+        assert prev.json()["path"] == "魔法作者/魔法物语_903.txt"
 
-        # Expand series on batch add_tags updates all 3 chapters (even though only rep 903 was passed)
+        # Expand series on batch add_tags updates remaining 2 chapters (902, 903)
         tag_res = client.post(
             "/api/novels/batch",
             json={
@@ -440,12 +690,13 @@ def test_batch_expand_series_and_merge_export_zip(
             },
         )
         assert tag_res.status_code == 200
-        assert tag_res.json() == {"matched": 3, "affected": 3}
+        assert tag_res.json() == {"matched": 2, "affected": 2}
 
         # Enqueue & run batch_export with merge_series=True
         ctx = TaskContext(
             uow=SqlUnitOfWork(committed_session_factory),
             file_storage=app.state.file_storage,
+            source_service=app.state.source_service,
             task_id=55,
         )
         export_res = asyncio.run(
@@ -464,9 +715,9 @@ def test_batch_expand_series_and_merge_export_zip(
         with zipfile.ZipFile(out_zip) as zf:
             names = set(zf.namelist())
             assert "短篇作者/独立短篇_100.txt" in names
-            assert "魔法作者/魔法物语_903.epub" in names
+            assert "魔法作者/魔法物语_903.txt" in names
 
-        # Expand series delete removes all 3 chapters of series 900 when only rep 903 is selected
+        # Expand series delete removes remaining chapters (902, 903) of series 900 when only rep 903 is selected
         del_res = client.post(
             "/api/novels/batch",
             json={
@@ -476,5 +727,5 @@ def test_batch_expand_series_and_merge_export_zip(
             },
         )
         assert del_res.status_code == 200
-        assert del_res.json() == {"matched": 3, "affected": 3}
-        assert client.get("/api/novels/count").json()["total"] == 2  # solo 100 + local -12
+        assert del_res.json() == {"matched": 2, "affected": 2}
+        assert client.get("/api/novels/count").json()["total"] == 3  # solo 100 + unfolded local (-11, -12)

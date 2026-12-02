@@ -152,11 +152,13 @@ def test_list_sources_returns_seeded_manifests_and_credential_counts(
 
         esj = by_source[SOURCE_ESJ]
         assert esj["enabled"] is False
+        assert esj["config"]["fold_series"] is True
         assert esj["manifest"]["epub_policy"] == "best_effort_external"
         assert esj["manifest"]["badge_label"] == "ESJ"
 
         pixiv = by_source[SOURCE_PIXIV]
         assert pixiv["enabled"] is True
+        assert pixiv["config"]["fold_series"] is False
         assert pixiv["credential_count"] == 0
         assert pixiv["valid_credential_count"] == 0
         pixiv_manifest = pixiv["manifest"]
@@ -170,6 +172,7 @@ def test_list_sources_returns_seeded_manifests_and_credential_counts(
             "cooling_duration",
             "max_concurrency",
             "task_timeout_sec",
+            "fold_series",
         }
         assert len(pixiv_manifest["credential_kinds"]) == 1
         assert pixiv_manifest["credential_kinds"][0]["kind"] == "refresh_token"
@@ -177,6 +180,7 @@ def test_list_sources_returns_seeded_manifests_and_credential_counts(
 
         local = by_source[SOURCE_LOCAL]
         assert local["enabled"] is True
+        assert local["config"]["fold_series"] is False
         assert local["credential_count"] == 0
         assert local["valid_credential_count"] == 0
         local_manifest = local["manifest"]
@@ -194,6 +198,7 @@ def test_list_sources_returns_seeded_manifests_and_credential_counts(
         assert {f["key"] for f in local_manifest["settings_schema"]} == {
             "parse_filename_metadata",
             "default_unknown_author",
+            "fold_series",
         }
 
         # Add 1 valid + 1 invalid credential -> counts update accordingly
@@ -421,14 +426,17 @@ def test_disable_pixiv_source_allows_offline_ops_and_blocks_network_sync_and_tas
         assert dis.status_code == 200
         assert dis.json()["enabled"] is False
 
-        # Offline browsing works: list returns folded series rep 1002; series_id drilldown shows both chapters
+        # Offline browsing works: Pixiv defaults to fold_series=False so list returns unfolded chapters;
+        # series_id drilldown also returns both chapters
         list_res = client.get("/api/novels")
         assert list_res.status_code == 200
-        folded_novels = list_res.json()["novels"]
-        assert {n["id"] for n in folded_novels} >= {1002}
-        rep = next(n for n in folded_novels if n["id"] == 1002)
-        assert rep["is_series"] is True
-        assert rep["chapter_count"] == 2
+        unfolded_novels = list_res.json()["novels"]
+        assert {n["id"] for n in unfolded_novels} >= {1001, 1002}
+        by_id = {n["id"]: n for n in unfolded_novels}
+        assert by_id[1001]["is_series"] is False
+        assert by_id[1001]["chapter_count"] == 1
+        assert by_id[1002]["is_series"] is False
+        assert by_id[1002]["chapter_count"] == 1
 
         drill_res = client.get("/api/novels", params={"keyword": "series_id:3001;", "order_by": "id"})
         assert drill_res.status_code == 200

@@ -89,6 +89,7 @@ describe('Phase 1 UI fixes', () => {
       cron: '*/5 * * * *',
       params: { author_id: 987654 },
       is_enabled: true,
+      notify: true,
       sort_index: 0,
     }
 
@@ -117,6 +118,7 @@ describe('Phase 1 UI fixes', () => {
         name: 'author_fetch',
         description: '抓取指定作者的全部作品',
         source: 'pixiv',
+        default_notify: true,
         arguments: [
           {
             name: 'author_id',

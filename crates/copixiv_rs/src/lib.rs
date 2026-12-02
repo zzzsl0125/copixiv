@@ -31,16 +31,21 @@ fn extract_rows(rows: &Bound<'_, PyAny>) -> PyResult<Vec<NovelRecord>> {
     for item in rows.try_iter()? {
         let obj = item?;
         let tup = obj.downcast_into::<PyTuple>()?;
-        if tup.len() != 16 && tup.len() != 17 {
+        if tup.len() < 16 || tup.len() > 18 {
             return Err(PyValueError::new_err(format!(
-                "Expected 16- or 17-tuple novel row, got len={}",
+                "Expected 16-, 17-, or 18-tuple novel row, got len={}",
                 tup.len()
             )));
         }
-        let chapter_count = if tup.len() == 17 {
+        let chapter_count = if tup.len() >= 17 {
             tup.get_borrowed_item(16)?.extract()?
         } else {
             1
+        };
+        let is_series = if tup.len() == 18 {
+            tup.get_borrowed_item(17)?.extract()?
+        } else {
+            false
         };
         out.push(NovelRecord {
             id: tup.get_borrowed_item(0)?.extract()?,
@@ -60,6 +65,7 @@ fn extract_rows(rows: &Bound<'_, PyAny>) -> PyResult<Vec<NovelRecord>> {
             is_special_follow: tup.get_borrowed_item(14)?.extract()?,
             tags: tup.get_borrowed_item(15)?.extract()?,
             chapter_count,
+            is_series,
         });
     }
     Ok(out)

@@ -10,9 +10,10 @@ from pydantic import ValidationError as PydanticValidationError
 from tests.factories import make_simple_epub
 
 from copixiv.core.exceptions import ValidationError as DomainValidationError
-from copixiv.core.models import SOURCE_LOCAL, SOURCE_PIXIV, UNKNOWN_AUTHOR
+from copixiv.core.models import SOURCE_ESJ, SOURCE_LOCAL, SOURCE_PIXIV, UNKNOWN_AUTHOR
 from copixiv.core.sources import (
     FALLBACK_EDITABLE_FIELDS,
+    FOLD_SERIES_SETTING_KEY,
     EpubPolicy,
     FallbackSourcePolicy,
     ParsedSourceRef,
@@ -23,7 +24,9 @@ from copixiv.core.sources import (
     SourceCredentialRecord,
     SourceManifest,
     SourceRuntimeConfig,
+    default_fold_series_for,
     make_fallback_manifest,
+    resolve_fold_series,
 )
 from copixiv.pixiv.accounts import AccountPool
 from copixiv.pixiv.client import PixivClient
@@ -867,12 +870,18 @@ def test_local_source_plugin_validate_config_and_manifest():
     assert plugin.validate_config({}) == {
         "parse_filename_metadata": True,
         "default_unknown_author": UNKNOWN_AUTHOR,
+        "fold_series": False,
     }
     assert plugin.validate_config(
-        {"parse_filename_metadata": "false", "default_unknown_author": "  无名氏  "}
+        {
+            "parse_filename_metadata": "false",
+            "default_unknown_author": "  无名氏  ",
+            "fold_series": "true",
+        }
     ) == {
         "parse_filename_metadata": False,
         "default_unknown_author": "无名氏",
+        "fold_series": True,
     }
 
     for blank in ("", "   ", None):
@@ -881,3 +890,20 @@ def test_local_source_plugin_validate_config_and_manifest():
 
     with pytest.raises(DomainValidationError):
         plugin.validate_config({"parse_filename_metadata": "not-a-bool"})
+
+
+def test_fold_series_defaults_and_resolution():
+    assert default_fold_series_for(SOURCE_ESJ) is True
+    assert default_fold_series_for(SOURCE_PIXIV) is False
+    assert default_fold_series_for(SOURCE_LOCAL) is False
+    assert default_fold_series_for("custom") is False
+
+    assert resolve_fold_series(SOURCE_ESJ, None) is True
+    assert resolve_fold_series(SOURCE_PIXIV, None) is False
+    assert resolve_fold_series(SOURCE_ESJ, {FOLD_SERIES_SETTING_KEY: False}) is False
+    assert resolve_fold_series(SOURCE_PIXIV, {FOLD_SERIES_SETTING_KEY: True}) is True
+    assert resolve_fold_series("custom", {FOLD_SERIES_SETTING_KEY: "bad"}, default=True) is True
+
+    pixiv_plugin = PixivSourcePlugin()
+    assert pixiv_plugin.validate_config({})[FOLD_SERIES_SETTING_KEY] is False
+    assert pixiv_plugin.validate_config({FOLD_SERIES_SETTING_KEY: "true"})[FOLD_SERIES_SETTING_KEY] is True

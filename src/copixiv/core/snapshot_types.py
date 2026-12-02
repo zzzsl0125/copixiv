@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 
 class SlimNovelRecord(NamedTuple):
-    """17-column slim projection tuple consumed directly by ``copixiv_rs``."""
+    """18-column slim projection tuple consumed directly by ``copixiv_rs``."""
 
     id: int
     title: str
@@ -25,6 +25,7 @@ class SlimNovelRecord(NamedTuple):
     is_special_follow: bool
     tags: list[str]
     chapter_count: int = 1
+    is_series: bool = False
 
 
 __all__ = [

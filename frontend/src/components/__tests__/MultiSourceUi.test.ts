@@ -331,6 +331,7 @@ describe('Multi-source UI components', () => {
         { path: '/tasks', component: { template: '<div />' } },
         { path: '/tag-management', component: { template: '<div />' } },
         { path: '/sources', component: { template: '<div />' } },
+        { path: '/settings', component: { template: '<div />' } },
         { path: '/failed-novels', component: { template: '<div />' } },
       ],
     })
@@ -346,12 +347,14 @@ describe('Multi-source UI components', () => {
     expect(wrapper.text()).toContain('随机发现')
     expect(wrapper.text()).toContain('来源书架')
     expect(wrapper.text()).toContain('数据源管理')
+    expect(wrapper.text()).toContain('系统设置')
     expect(wrapper.text()).not.toContain('账号管理')
 
     expect(wrapper.get('[data-testid="nav-shelf-pixiv"]').text()).toContain('Pixiv')
     expect(wrapper.get('[data-testid="nav-shelf-esj"]').text()).toContain('ESJ')
     expect(wrapper.get('[data-testid="nav-shelf-local"]').text()).toContain('我的上传')
     expect(wrapper.get('[data-testid="nav-sources"]').attributes('href')).toBe('/sources')
+    expect(wrapper.get('[data-testid="nav-settings"]').attributes('href')).toBe('/settings')
 
     // On '/', 随机发现 is active while Pixiv shelf is NOT active
     expect(wrapper.get('[data-testid="nav-novels"]').classes()).toContain('bg-gray-100')
@@ -371,6 +374,13 @@ describe('Multi-source UI components', () => {
     await nextTick()
     expect(router.currentRoute.value.query).toEqual({ keyword: 'source:esj;' })
     expect(wrapper.get('[data-testid="nav-shelf-esj"]').classes()).toContain('bg-gray-100')
+
+    // Non-preset min_like / min_text values show current value badges in Sidebar
+    await router.push('/?min_like=1234&min_text=8888')
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.get('[data-testid="custom-min-like-badge"]').text()).toContain('1234')
+    expect(wrapper.get('[data-testid="custom-min-text-badge"]').text()).toContain('8888')
   })
 
   it('FailedNovels renders multi-source rows keyed by id with source badge, source_key, and conditional external_url', async () => {

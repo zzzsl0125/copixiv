@@ -33,6 +33,8 @@ def _row(
     is_favourite: bool = False,
     is_special_follow: bool = False,
     tags: list[str] | None = None,
+    chapter_count: int = 1,
+    is_series: bool = False,
 ) -> SlimNovelRecord:
     return SlimNovelRecord(
         novel_id,
@@ -51,6 +53,8 @@ def _row(
         is_favourite,
         is_special_follow,
         tags or [],
+        chapter_count,
+        is_series,
     )
 
 
@@ -268,3 +272,45 @@ def test_lazy_rust_import_allows_pure_python_boot(monkeypatch: pytest.MonkeyPatc
 
     with pytest.raises(ModuleNotFoundError, match="maturin develop"):
         reloaded_adapter.RustNovelQueryEngine()
+
+
+def test_is_series_flag_roundtrips_through_staging_and_delta():
+    unfolded_ch = _row(101, series_id=10, series_name="Unfolded", chapter_count=1, is_series=False)
+    folded_book = _row(
+        -202,
+        source="esj",
+        series_id=-20,
+        series_name="Folded",
+        chapter_count=1,
+        is_series=True,
+    )
+    eng = _build_engine([unfolded_ch, folded_book])
+
+    initial = {r.id: r for r in eng.get_novel_rows_by_ids([101, -202])}
+    assert initial[101].series_id == 10
+    assert initial[101].is_series is False
+    assert initial[101].chapter_count == 1
+    assert initial[-202].series_id == -20
+    assert initial[-202].is_series is True
+    assert initial[-202].chapter_count == 1
+
+    eng.apply_delta(
+        upsert_rows=[
+            _row(102, series_id=10, series_name="Unfolded", chapter_count=1, is_series=False),
+            _row(
+                -203,
+                source="esj",
+                series_id=-20,
+                series_name="Folded",
+                chapter_count=2,
+                is_series=True,
+            ),
+        ],
+        delete_series_ids=[-20],
+    )
+    updated = {r.id: r for r in eng.get_novel_rows_by_ids([101, 102, -202, -203])}
+    assert set(updated) == {101, 102, -203}
+    assert updated[101].is_series is False
+    assert updated[102].is_series is False
+    assert updated[-203].is_series is True
+    assert updated[-203].chapter_count == 2

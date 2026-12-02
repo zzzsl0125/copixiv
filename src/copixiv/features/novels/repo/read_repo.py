@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import secrets
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
@@ -234,7 +234,7 @@ def _novel_from_record(rec: copixiv_rs.NovelRecord | SlimNovelRecord) -> NovelBa
         source=str(rec.source),
         external_url=None,
         can_sync=False,
-        is_series=(rec.series_id is not None),
+        is_series=bool(getattr(rec, "is_series", False)),
         chapter_count=int(getattr(rec, "chapter_count", 1)),
     )
 
@@ -977,6 +977,18 @@ class SQLAlchemyNovelReadRepository:
             }
         chapters = self.get_series_chapters(series_id)
         return series_meta, chapters
+
+    def get_series_sources(self, series_ids: Iterable[int]) -> dict[int, str]:
+        """Return ``{series_id: source}`` for each existing series in *series_ids*."""
+        unique_sids = sorted({int(sid) for sid in series_ids})
+        if not unique_sids:
+            return {}
+        rows = self.session.execute(
+            select(models.Series.series_id, models.Series.source).where(
+                models.Series.series_id == any_(cast(Any, unique_sids))
+            )
+        ).all()
+        return {int(sid): str(src) for sid, src in rows}
 
     def get_folded_series_card(self, series_id: int) -> NovelBase | None:
         """Return the folded ``NovelBase`` card for *series_id* directly from PostgreSQL."""

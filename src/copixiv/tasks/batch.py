@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from copixiv.core.exceptions import NotFoundError, ValidationError
 from copixiv.core.models import SOURCE_PIXIV, EpubStatus, TaskResult
+from copixiv.db.novel_snapshot import fetch_folded_sources
 from copixiv.db.tx import read_transaction
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
 from copixiv.features.novels.use_cases.batch_operations import BATCH_ID_CHUNK_SIZE
@@ -85,10 +86,25 @@ async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
 
     export_items: list[StoredNovel | SeriesExportEntry] = []
     if args.merge_series:
+
+        def _read_folded_and_series_sources(uw):
+            folded = (
+                ctx.source_service.folded_sources(uw.session)
+                if ctx.source_service is not None
+                else fetch_folded_sources(uw.session)
+            )
+            sids = {n.series_id for n in novels if n.series_id is not None}
+            smap = SQLAlchemyNovelRepository(uw.session).get_series_sources(sids) if (folded and sids) else {}
+            return folded, smap
+
+        folded_sources, series_sources = await read_transaction(ctx.uow, _read_folded_and_series_sources)
         seen_series: set[int] = set()
         ordered_series_ids: list[int] = []
         for novel in novels:
-            if novel.series_id is None:
+            if (
+                novel.series_id is None
+                or (series_sources.get(novel.series_id) or novel.source) not in folded_sources
+            ):
                 export_items.append(novel)
             elif novel.series_id not in seen_series:
                 seen_series.add(novel.series_id)

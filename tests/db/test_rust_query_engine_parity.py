@@ -24,7 +24,7 @@ from copixiv.core.snapshot_types import SlimNovelRecord
 from copixiv.core.time import datetime_to_us, us_to_datetime
 from copixiv.db import models
 from copixiv.db.delta import SESSION_ENGINE_KEY, detach_engine_runtime, get_attached_engine
-from copixiv.db.novel_snapshot import PgSnapshotStore, fold_series_rows
+from copixiv.db.novel_snapshot import PgSnapshotStore, fetch_folded_sources, fold_series_rows
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
@@ -140,6 +140,7 @@ def _slim_to_oracle_dict(rec: SlimNovelRecord, *, is_series: bool) -> dict[str, 
 
 
 def _load_db_truth(session) -> tuple[list[dict[str, Any]], set[str], bool]:
+    folded_sources = fetch_folded_sources(session)
     author_rows = session.execute(
         select(models.Author.author_id, models.Author.author_name, models.Author.is_special_follow)
     ).all()
@@ -147,9 +148,14 @@ def _load_db_truth(session) -> tuple[list[dict[str, Any]], set[str], bool]:
     author_names = {int(aid): aname for aid, aname, _ in author_rows}
 
     series_rows = session.execute(
-        select(models.Series.series_id, models.Series.series_name, models.Series.author_id)
+        select(
+            models.Series.series_id,
+            models.Series.series_name,
+            models.Series.author_id,
+            models.Series.source,
+        )
     ).all()
-    series_meta = {int(sid): (sname, aid) for sid, sname, aid in series_rows}
+    series_meta = {int(sid): (sname, aid, str(src)) for sid, sname, aid, src in series_rows}
 
     blocked = set(
         session.execute(
@@ -187,15 +193,18 @@ def _load_db_truth(session) -> tuple[list[dict[str, Any]], set[str], bool]:
             (n.author_id in sf_authors) if n.author_id is not None else False,
             list(n.tags or []),
             1,
+            False,
         )
-        if n.series_id is None:
+        sid = int(n.series_id) if n.series_id is not None else None
+        series_source = series_meta[sid][2] if sid is not None and sid in series_meta else str(n.source)
+        if sid is None or series_source not in folded_sources:
             standalone_rows.append(_slim_to_oracle_dict(rec, is_series=False))
         else:
-            grouped.setdefault(int(n.series_id), []).append(rec)
+            grouped.setdefault(sid, []).append(rec)
 
     folded_rows: list[dict[str, Any]] = list(standalone_rows)
     for sid, chapters in sorted(grouped.items()):
-        sname, s_aid = series_meta.get(sid, (None, None))
+        sname, s_aid, _ = series_meta.get(sid, (None, None, ""))
         s_aname = author_names.get(s_aid) if s_aid is not None else None
         s_sf = (s_aid in sf_authors) if s_aid is not None else None
         folded = fold_series_rows(
@@ -409,6 +418,24 @@ def test_parity_across_filters_sorts_and_nulls(db_session_factory):
         QuerySpec(min_like=300, min_text=2000, exclude_blocked_tags=False),
         QuerySpec(exclude_ids=[102]),
     ]
+    # Default config: Pixiv has fold_series=False, so chapters 101 & 102 stay unfolded.
+    _assert_db_oracle_parity(db_session_factory, engine, specs)
+    with db_session_factory() as session:
+        repo = SQLAlchemyNovelRepository(session, query_engine=engine)
+        unfolded_all = repo.get_novels(
+            QuerySpec(order_by="id", order_direction="ASC", exclude_blocked_tags=False)
+        )["novels"]
+        assert [n.id for n in unfolded_all] == [101, 102, -150, 200]
+        assert all(n.is_series is False and n.chapter_count == 1 for n in unfolded_all)
+        direct_101 = repo.get_novels(QuerySpec(conditions=[("id", "101")], exclude_blocked_tags=False))
+        assert [n.id for n in direct_101["novels"]] == [101]
+        assert direct_101["novels"][0].is_series is False
+
+    # Enable Pixiv fold_series=True -> engine rebuilds automatically and folds series 1.
+    uow = SqlUnitOfWork(db_session_factory)
+    with uow.begin():
+        uow.session.add(models.SourceConfig(source="pixiv", enabled=True, config={"fold_series": True}))
+
     _assert_db_oracle_parity(db_session_factory, engine, specs)
 
     # Explicit series_id query drills down to PostgreSQL chapter rows ordered by series_index
@@ -451,12 +478,13 @@ def test_delta_sync_all_write_paths_and_rollback_isolation(db_session_factory):
         QuerySpec(exclude_blocked_tags=None),
     ]
 
-    # 1. toggle_favourite + toggle_special_follow + update_has_epub_status
+    # 1. toggle_favourite + toggle_series_favourite (unfolded sync) + toggle_special_follow + update_has_epub_status
     uow = SqlUnitOfWork(db_session_factory)
     with uow.begin():
         nrepo = SQLAlchemyNovelRepository(uow.session)
         assert uow.session.info.get(SESSION_ENGINE_KEY) is engine
         nrepo.toggle_favourite(101)
+        nrepo.toggle_series_favourite(1)
         SQLAlchemyAuthorRepository(uow.session).toggle_special_follow(10)
         nrepo.update_has_epub_status([101], EpubStatus.DONE)
     _assert_db_oracle_parity(db_session_factory, engine, probe_specs)
@@ -518,13 +546,14 @@ def test_delta_sync_all_write_paths_and_rollback_isolation(db_session_factory):
         )
     _assert_db_oracle_parity(db_session_factory, engine, probe_specs)
 
-    # 6. Rollback isolation: mutate ORM & Core inside failed transaction
+    # 6. Rollback isolation: mutate ORM, Core & SourceConfig fold_series inside failed transaction
     with db_session_factory() as s:
         empty_q = SQLAlchemyNovelRepository(s)._compile_engine_query(QuerySpec())
     before_count = engine.count_novels(empty_q, cap=5000).count
     try:
         uow = SqlUnitOfWork(db_session_factory)
         with uow.begin():
+            uow.session.add(models.SourceConfig(source="pixiv", enabled=True, config={"fold_series": True}))
             SQLAlchemyNovelRepository(uow.session).upsert_novels(
                 [NovelDraft(id=999, title="RolledBack", path="p/999.txt", author_id=10)],
             )
@@ -535,11 +564,13 @@ def test_delta_sync_all_write_paths_and_rollback_isolation(db_session_factory):
     assert engine.count_novels(empty_q, cap=5000).count == before_count
     _assert_db_oracle_parity(db_session_factory, engine, probe_specs)
 
-    # 7. delete (ORM) + delete_many (Core SQL) + delete_author_and_data
+    # 7. delete (ORM) on unfolded chapter 101 keeps sibling 102 intact + delete_author_and_data
     uow = SqlUnitOfWork(db_session_factory)
     with uow.begin():
         SQLAlchemyNovelRepository(uow.session).delete(101)
         SQLAlchemyAuthorRepository(uow.session).delete_author_and_data(20)
+    assert [r.id for r in engine.get_novel_rows_by_ids([101, 102])] == [102]
+    _assert_db_oracle_parity(db_session_factory, engine, probe_specs)
     uow = SqlUnitOfWork(db_session_factory)
     with uow.begin():
         SQLAlchemyNovelRepository(uow.session).delete_many([102])

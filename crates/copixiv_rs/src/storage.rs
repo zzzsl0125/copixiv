@@ -39,6 +39,7 @@ pub struct EngineState {
     pub fav_bitmap: RoaringBitmap,
     pub sf_bitmap: RoaringBitmap,
     pub local_bitmap: RoaringBitmap,
+    pub series_card_bitmap: RoaringBitmap,
 
     // Block / default settings
     pub blocked_tag_names: FxHashSet<String>,
@@ -109,6 +110,7 @@ impl EngineState {
             fav_bitmap: RoaringBitmap::new(),
             sf_bitmap: RoaringBitmap::new(),
             local_bitmap: RoaringBitmap::new(),
+            series_card_bitmap: RoaringBitmap::new(),
             blocked_tag_names: FxHashSet::default(),
             blocked_bitmap: RoaringBitmap::new(),
             exclude_blocked_default: true,
@@ -263,6 +265,7 @@ impl EngineState {
             + self.fav_bitmap.serialized_size()
             + self.sf_bitmap.serialized_size()
             + self.local_bitmap.serialized_size()
+            + self.series_card_bitmap.serialized_size()
             + self.blocked_bitmap.serialized_size();
 
         vec![

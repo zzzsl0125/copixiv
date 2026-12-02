@@ -3,12 +3,36 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from copixiv.core.models import SOURCE_ESJ
+
+FOLD_SERIES_SETTING_KEY = "fold_series"
+DEFAULT_FOLD_SERIES_SOURCES: frozenset[str] = frozenset({SOURCE_ESJ})
+
+
+def default_fold_series_for(source: str) -> bool:
+    """Return whether *source* folds series by default."""
+    return source in DEFAULT_FOLD_SERIES_SOURCES
+
+
+def resolve_fold_series(
+    source: str,
+    config: Mapping[str, Any] | None,
+    *,
+    default: bool | None = None,
+) -> bool:
+    """Resolve whether *source* folds series under *config*, falling back to its default."""
+    if isinstance(config, Mapping) and FOLD_SERIES_SETTING_KEY in config:
+        val = config[FOLD_SERIES_SETTING_KEY]
+        if isinstance(val, bool):
+            return val
+    return default if default is not None else default_fold_series_for(source)
 
 
 def normalize_proxy_url(proxy_url: str | None) -> str | None:
@@ -73,6 +97,17 @@ class SettingFieldSpec(BaseModel):
     min_value: float | None = None
     max_value: float | None = None
     visible_when: dict[str, Any] | None = None
+
+
+def make_fold_series_setting_spec(*, default: bool) -> SettingFieldSpec:
+    """Create the shared per-source ``fold_series`` boolean setting schema entry."""
+    return SettingFieldSpec(
+        key=FOLD_SERIES_SETTING_KEY,
+        label="将系列折叠显示",
+        field_type="boolean",
+        default=default,
+        description="开启后同系列章节在列表中合并为单张系列卡片，点击系列名可展开查看各章节；关闭后各章节独立展示",
+    )
 
 
 class CredentialFieldSpec(BaseModel):
@@ -392,6 +427,7 @@ __all__ = [
     "CredentialFieldSpec",
     "CredentialFieldType",
     "CredentialKindSpec",
+    "DEFAULT_FOLD_SERIES_SOURCES",
     "EpubPolicy",
     "ExternalAuthor",
     "ExternalBookOutline",
@@ -399,6 +435,7 @@ __all__ = [
     "ExternalChapterEntry",
     "ExternalSeries",
     "FALLBACK_EDITABLE_FIELDS",
+    "FOLD_SERIES_SETTING_KEY",
     "FallbackSourcePolicy",
     "IntakeAction",
     "ParsedSourceRef",
@@ -413,6 +450,9 @@ __all__ = [
     "SourceRuntimeConfig",
     "SourceShelfDef",
     "SourceTestResult",
+    "default_fold_series_for",
     "make_fallback_manifest",
+    "make_fold_series_setting_spec",
     "normalize_proxy_url",
+    "resolve_fold_series",
 ]

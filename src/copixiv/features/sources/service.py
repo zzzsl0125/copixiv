@@ -12,14 +12,17 @@ from sqlalchemy.orm import Session, sessionmaker
 from copixiv.core.exceptions import NotFoundError, ValidationError
 from copixiv.core.models import SOURCE_PIXIV
 from copixiv.core.sources import (
+    FOLD_SERIES_SETTING_KEY,
     CredentialKindSpec,
     SourceCapability,
     SourceCredentialRecord,
     SourcePlugin,
     SourceRuntimeConfig,
     SourceTestResult,
+    resolve_fold_series,
 )
 from copixiv.db import models
+from copixiv.db.novel_snapshot import fetch_folded_sources
 from copixiv.db.tx import read_transaction, run_write_transaction_sync
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.sources.repo import SQLAlchemySourceRepository
@@ -271,6 +274,29 @@ class SourceService:
             return cached.enabled
         return self.registry.get(source) is not None
 
+    def default_fold_sources(self) -> frozenset[str]:
+        """Return registered sources whose manifest defaults ``fold_series`` to ``True``."""
+        return frozenset(
+            plugin.manifest.source
+            for plugin in self.registry.all_plugins()
+            if bool(plugin.manifest.default_config().get(FOLD_SERIES_SETTING_KEY, False))
+        )
+
+    def is_series_folded(self, source: str, session: Session | None = None) -> bool:
+        """Return whether *source* is configured to fold series cards."""
+        runtime = self.get_runtime_config(source, session=session)
+        return resolve_fold_series(source, runtime.values)
+
+    def folded_sources(self, session: Session | None = None) -> frozenset[str]:
+        """Return all sources currently configured with ``fold_series=True``."""
+        if session is not None:
+            return fetch_folded_sources(session, default_fold_sources=self.default_fold_sources())
+        return frozenset(
+            plugin.manifest.source
+            for plugin in self.registry.all_plugins()
+            if self.is_series_folded(plugin.manifest.source)
+        )
+
     def require_enabled(self, source: str) -> SourcePlugin:
         """Return the registered plugin for *source* or raise ``ValidationError`` if unknown/disabled."""
         plugin = self.registry.get(source)
@@ -336,6 +362,29 @@ class SourceService:
             plugin.on_reload(runtime, creds)
             return runtime
 
+    def list_inheriting_proxy_sources(self) -> list[str]:
+        """Return display names of proxy-configurable sources currently set to ``inherit``."""
+        names: list[str] = []
+        for plugin in self.registry.all_plugins():
+            if not plugin.manifest.allow_proxy_config:
+                continue
+            runtime = self.get_runtime_config(plugin.manifest.source)
+            if runtime.proxy_mode == "inherit":
+                names.append(plugin.manifest.display_name)
+        return names
+
+    def reload_inheriting_sources(self, uow: SqlUnitOfWork) -> list[str]:
+        """Hot-reload every proxy-configurable source currently using ``proxy_mode='inherit'``."""
+        reloaded: list[str] = []
+        for plugin in self.registry.all_plugins():
+            if not plugin.manifest.allow_proxy_config:
+                continue
+            src = plugin.manifest.source
+            if self.get_runtime_config(src).proxy_mode == "inherit":
+                self.reload_source(uow, src)
+                reloaded.append(src)
+        return reloaded
+
     def build_external_url(
         self,
         source: str,
@@ -385,7 +434,12 @@ class SourceService:
             next_enabled = current_enabled if enabled is None else bool(enabled)
             merged_raw = {**current_config, **(config or {})}
             validated_cfg = plugin.validate_config(merged_raw)
-            repo.upsert_config(source, enabled=next_enabled, config=validated_cfg)
+            repo.upsert_config(
+                source,
+                enabled=next_enabled,
+                config=validated_cfg,
+                default_fold_series=bool(defaults.get(FOLD_SERIES_SETTING_KEY, False)),
+            )
 
         run_write_transaction_sync(uow, _write)
         self.reload_source(uow, source)

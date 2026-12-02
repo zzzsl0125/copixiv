@@ -24,6 +24,7 @@ pub struct NovelRecord {
     pub is_special_follow: bool,
     pub tags: Vec<String>,
     pub chapter_count: i32,
+    pub is_series: bool,
 }
 
 /// Tag suggestion candidate returned by `NovelQueryEngine.suggest_tag_aliases`.

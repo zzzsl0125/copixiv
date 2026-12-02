@@ -23,6 +23,7 @@ from copixiv.core.sources import (
     SourceRuntimeConfig,
     SourceShelfDef,
     SourceTestResult,
+    make_fold_series_setting_spec,
 )
 from copixiv.sources.base import BaseSourcePlugin
 from copixiv.sources.esj.client import (
@@ -148,6 +149,7 @@ class EsjSourcePlugin(BaseSourcePlugin):
                     max_value=86400,
                     description="限制单次抓取任务的最长运行时间（0 表示不限制，长篇连载建议设为 7200 或 0）",
                 ),
+                make_fold_series_setting_spec(default=True),
             ),
             credential_kinds=(
                 CredentialKindSpec(

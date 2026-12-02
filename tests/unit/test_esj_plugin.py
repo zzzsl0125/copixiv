@@ -146,6 +146,7 @@ def test_esj_manifest_and_protocol_conformance():
         "chapter_passwords",
         "download_images",
         "task_timeout_sec",
+        "fold_series",
     ]
     assert [c.kind for c in m.credential_kinds] == ["cookie", "password"]
 
@@ -162,6 +163,7 @@ def test_esj_validate_config_and_build_external_url():
         "chapter_passwords": {},
         "download_images": True,
         "task_timeout_sec": 7200,
+        "fold_series": True,
     }
 
     custom = plugin.validate_config(
@@ -172,6 +174,7 @@ def test_esj_validate_config_and_build_external_url():
             "request_interval_sec": "2.5",
             "chapter_passwords": {" 1660702902/999 ": "pw123", "*": "fallback"},
             "download_images": "false",
+            "fold_series": "false",
         }
     )
     assert custom["base_url"] == "https://www.esjzone.one"
@@ -179,6 +182,7 @@ def test_esj_validate_config_and_build_external_url():
     assert custom["request_interval_sec"] == 2.5
     assert custom["chapter_passwords"] == {"1660702902/999": "pw123", "*": "fallback"}
     assert custom["download_images"] is False
+    assert custom["fold_series"] is False
 
     assert plugin.validate_config({"base_url": "   "})["base_url"] == "https://www.esjzone.cc"
 

@@ -26,6 +26,7 @@ from copixiv.core.sources import (
     SourceRuntimeConfig,
     SourceShelfDef,
     SourceTestResult,
+    make_fold_series_setting_spec,
     normalize_proxy_url,
 )
 from copixiv.core.text import filter_chinese
@@ -178,6 +179,7 @@ class PixivSourcePlugin(BaseSourcePlugin):
                     max_value=86400,
                     description="限制单次抓取任务的最长运行时间（0 表示不限制，默认 1800 秒以控制风控风险）",
                 ),
+                make_fold_series_setting_spec(default=False),
             ),
             credential_kinds=(
                 CredentialKindSpec(

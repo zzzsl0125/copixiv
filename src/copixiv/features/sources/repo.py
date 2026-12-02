@@ -11,6 +11,8 @@ from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.orm import Session
 
+from copixiv.core.sources import default_fold_series_for, resolve_fold_series
+from copixiv.db import delta as engine_delta
 from copixiv.db import models
 from copixiv.db.base import delete_by_id
 
@@ -40,8 +42,17 @@ class SQLAlchemySourceRepository:
         *,
         enabled: bool,
         config: dict[str, Any],
+        default_fold_series: bool | None = None,
     ) -> models.SourceConfig:
         """Insert or update a ``source_config`` row and return it."""
+        existing = self.session.get(models.SourceConfig, source)
+        prev_fold = resolve_fold_series(
+            source,
+            existing.config if existing is not None else None,
+            default=default_fold_series,
+        )
+        next_fold = resolve_fold_series(source, config, default=default_fold_series)
+
         now = datetime.now(UTC)
         payload = dict(config)
         stmt = (
@@ -66,6 +77,8 @@ class SQLAlchemySourceRepository:
             stmt,
             execution_options={"populate_existing": True},
         ).one()
+        if prev_fold != next_fold:
+            engine_delta.record_rebuild_required(self.session)
         self.session.flush()
         return row
 
@@ -90,6 +103,8 @@ class SQLAlchemySourceRepository:
             .returning(models.SourceConfig.source)
         )
         inserted = self.session.execute(stmt).scalar_one_or_none()
+        if inserted is not None and resolve_fold_series(source, config) != default_fold_series_for(source):
+            engine_delta.record_rebuild_required(self.session)
         return inserted is not None
 
     # ------------------------------------------------------------------

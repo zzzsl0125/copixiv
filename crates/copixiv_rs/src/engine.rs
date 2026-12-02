@@ -240,6 +240,7 @@ mod tests {
             is_special_follow: false,
             tags: tags.into_iter().map(str::to_string).collect(),
             chapter_count: 1,
+            is_series: false,
         }
     }
 
