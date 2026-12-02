@@ -3,47 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-import os
+import inspect
 import threading
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, tzinfo
-from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
 
+from copixiv.core.time import resolve_local_timezone
 from copixiv.log import logger
 from copixiv.tasks.history_repo import SQLAlchemyTaskRepository
 
 from .registry import get_spec
 
-
-def _resolve_cron_timezone() -> tzinfo:
-    """Resolve an IANA ZoneInfo timezone when available, else local tzinfo."""
-    tz_env = os.environ.get("TZ", "").strip()
-    if tz_env:
-        try:
-            return ZoneInfo(tz_env)
-        except (ZoneInfoNotFoundError, ValueError):
-            pass
-
-    localtime = Path("/etc/localtime")
-    try:
-        if localtime.is_symlink():
-            target = str(localtime.resolve())
-            if "/zoneinfo/" in target:
-                zone_name = target.split("/zoneinfo/", 1)[1]
-                return ZoneInfo(zone_name)
-    except (OSError, ZoneInfoNotFoundError, ValueError):
-        pass
-
-    return datetime.now().astimezone().tzinfo or ZoneInfo("UTC")
-
-
-CRON_TIMEZONE: tzinfo = _resolve_cron_timezone()
+CRON_TIMEZONE: tzinfo = resolve_local_timezone()
 CRON_TICK_SECONDS = 30
 CRON_MISFIRE_GRACE_SECONDS = 60
 
@@ -82,6 +58,24 @@ class _CronEntry:
     params: dict
     cron: str
     next_run: datetime
+    notify: bool = True
+
+
+def _accepts_notify_kwarg(fn: Callable[..., Any]) -> bool:
+    """Return whether *fn* accepts a ``notify`` keyword argument."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "notify" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 class CronTicker:
@@ -92,6 +86,7 @@ class CronTicker:
         self._lock = threading.Lock()
         self._entries: dict[int, _CronEntry] = {}
         self._enqueue = None
+        self._enqueue_accepts_notify = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._reload_event: asyncio.Event | None = None
         self._task: asyncio.Task | None = None
@@ -170,6 +165,7 @@ class CronTicker:
                 logger.exception("Failed to load scheduled tasks from database.")
                 return
 
+        accepts_notify = _accepts_notify_kwarg(enqueue)
         with self._lock:
             entries: dict[int, _CronEntry] = {}
             for task in tasks:
@@ -206,6 +202,7 @@ class CronTicker:
                     params=task.params or {},
                     cron=task.cron,
                     next_run=next_run,
+                    notify=bool(getattr(task, "notify", True)),
                 )
                 logger.info(
                     "Registered cron job: {} (id={}, cron='{}', next_run={})",
@@ -217,12 +214,14 @@ class CronTicker:
 
             self._entries = entries
             self._enqueue = enqueue
+            self._enqueue_accepts_notify = accepts_notify
 
     def _fire_due(self, now: datetime) -> None:
         """Enqueue every entry due at *now* and advance its next run."""
-        to_enqueue: list[tuple[int, str, str, dict]] = []
+        to_enqueue: list[tuple[int, str, str, dict, bool]] = []
         with self._lock:
             enqueue = self._enqueue
+            accepts_notify = self._enqueue_accepts_notify
             for entry in self._entries.values():
                 while entry.next_run <= now:
                     late = (now - entry.next_run).total_seconds()
@@ -247,15 +246,19 @@ class CronTicker:
                             entry.display_name,
                             entry.func_name,
                             dict(entry.params),
+                            entry.notify,
                         )
                     )
                     entry.next_run = next_occurrence(entry.cron, entry.next_run)
 
         if enqueue is None:
             return
-        for scheduled_id, display_name, func_name, params in to_enqueue:
+        for scheduled_id, display_name, func_name, params, notify in to_enqueue:
             try:
-                enqueue(display_name, func_name, params=params)
+                if accepts_notify:
+                    enqueue(display_name, func_name, params=params, notify=notify)
+                else:
+                    enqueue(display_name, func_name, params=params)
             except Exception:
                 logger.exception(
                     "Failed to enqueue cron task '{}' (id={}).",

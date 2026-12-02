@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Play, Square, Edit, Trash2, Zap } from '@lucide/vue'
+import { Bell, BellOff, Edit, Play, Square, Trash2, Zap } from '@lucide/vue'
 import DraggableTable, { type TableColumn } from './DraggableTable.vue'
 import { formatCronZh } from '../../lib/cron'
 import type { ScheduledTask } from '../../types'
@@ -15,6 +15,7 @@ const emit = defineEmits<{
   edit: [task: ScheduledTask]
   delete: [id: number]
   toggle: [task: ScheduledTask]
+  'toggle-notify': [task: ScheduledTask]
   run: [task: ScheduledTask]
   reorder: [tasks: ScheduledTask[]]
 }>()
@@ -23,7 +24,15 @@ const columns: TableColumn[] = [
   { key: 'name', label: '名称' },
   { key: 'cron', label: '时间' },
   { key: 'status', label: '状态' },
+  { key: 'notify', label: '通知' },
   { key: 'actions', label: '操作', align: 'right' },
+]
+
+const pillButtonClass = (active: boolean) => [
+  'px-3 py-1 inline-flex items-center text-xs leading-5 font-semibold rounded-full border transition-colors cursor-pointer',
+  active
+    ? 'bg-green-100 text-green-800 border-green-200'
+    : 'bg-gray-100 text-gray-800 border-gray-200',
 ]
 
 const isRunning = (task: ScheduledTask) => props.runningIds?.has(task.id) ?? false
@@ -80,12 +89,25 @@ const methodScopeBadge = (taskName: string): { label: string; classes: string } 
       </template>
       <template #status="{ item: task }">
         <button
+          type="button"
           @click="emit('toggle', task)"
-          :class="task.is_enabled ? 'bg-green-100 text-green-800 border-green-200' : 'bg-gray-100 text-gray-800 border-gray-200'"
-          class="px-3 py-1 inline-flex items-center text-xs leading-5 font-semibold rounded-full border transition-colors cursor-pointer"
+          :class="pillButtonClass(task.is_enabled)"
         >
           <span v-if="task.is_enabled" class="flex items-center"><Play class="w-3 h-3 mr-1" /> 已启用</span>
           <span v-else class="flex items-center"><Square class="w-3 h-3 mr-1" /> 已停用</span>
+        </button>
+      </template>
+      <template #notify="{ item: task }">
+        <button
+          type="button"
+          data-testid="toggle-task-notify"
+          :aria-label="task.notify ? '关闭该任务通知' : '开启该任务通知'"
+          :title="task.notify ? '完成后发送通知' : '完成后不发送通知'"
+          :class="pillButtonClass(task.notify)"
+          @click="emit('toggle-notify', task)"
+        >
+          <span v-if="task.notify" class="flex items-center"><Bell class="w-3 h-3 mr-1" /> 通知</span>
+          <span v-else class="flex items-center"><BellOff class="w-3 h-3 mr-1" /> 不通知</span>
         </button>
       </template>
       <template #actions="{ item: task }">

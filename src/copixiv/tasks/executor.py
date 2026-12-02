@@ -105,11 +105,18 @@ class TaskHistoryRecorder:
     def __init__(self, session_factory):
         self._session_factory = session_factory
 
-    def enqueue(self, name: str, params: dict, task_func: str) -> int:
+    def enqueue(
+        self,
+        name: str,
+        params: dict,
+        task_func: str,
+        *,
+        notify: bool | None = None,
+    ) -> int:
         """Insert the pending row; returns the new task id."""
         with self._session_factory() as session:
             repo = SQLAlchemyTaskRepository(session)
-            task_id = repo.add_task(name, params, task_func)
+            task_id = repo.add_task(name, params, task_func, notify=notify)
             session.commit()
         logger.info("Task '{}' (id={}) enqueued.", name, task_id)
         return task_id
@@ -230,6 +237,7 @@ class TaskExecutor:
         *,
         recorder: TaskHistoryRecorder,
         notifier,
+        notify: bool | None = None,
         is_user_cancelled: Callable[[int], bool] | None = None,
     ) -> None:
         """Execute a task, record history, and send notifications."""
@@ -241,6 +249,7 @@ class TaskExecutor:
             task_id,
             recorder=recorder,
             notifier=notifier,
+            notify=notify,
             is_user_cancelled=is_user_cancelled,
         )
 
@@ -252,6 +261,7 @@ class TaskExecutor:
         *,
         recorder: TaskHistoryRecorder,
         notifier,
+        notify: bool | None = None,
         is_user_cancelled: Callable[[int], bool] | None = None,
     ) -> None:
         """Body of the task lifecycle — status tracking + execution."""
@@ -341,7 +351,8 @@ class TaskExecutor:
             duration=duration,
         )
 
-        if notifier is not None and spec.notify:
+        should_notify = spec.notify if notify is None else notify
+        if notifier is not None and should_notify:
             await notifier.send_task_result(
                 task_name=name,
                 status=status,

@@ -565,3 +565,68 @@ def test_describe_tasks_exposes_source_and_excludes_retired_tasks():
     assert described["check_epub"]["source"] is None
     assert described["novel_follow"]["source"] == "pixiv"
     assert described["fix_series_index"]["source"] == "pixiv"
+    assert described["fix_series_index"]["default_notify"] is False
+    assert described["novel_follow"]["default_notify"] is True
+
+
+@pytest.mark.asyncio
+async def test_task_executor_notify_override():
+    executor = TaskExecutor(session_factory=lambda: None, deps={})
+
+    async def _ok_task(ctx: TaskContext):
+        del ctx
+        return TaskResult(summary="ok")
+
+    spec_notify_true = registry.TaskSpec(name="spec_true", description="", func=_ok_task, notify=True)
+    spec_notify_false = registry.TaskSpec(name="spec_false", description="", func=_ok_task, notify=False)
+
+    recorder = _FakeRecorder()
+    notifier = _FakeNotifier()
+
+    # notify=None preserves spec.notify=True -> notifies
+    await executor.run_and_record(
+        spec_notify_true,
+        {},
+        1,
+        recorder=recorder,  # type: ignore[arg-type]
+        notifier=notifier,
+        notify=None,
+    )
+    assert [c["task_name"] for c in notifier.calls] == ["spec_true"]
+
+    # notify=False suppresses notifier even when spec.notify=True
+    notifier.calls.clear()
+    await executor.run_and_record(
+        spec_notify_true,
+        {},
+        2,
+        recorder=recorder,  # type: ignore[arg-type]
+        notifier=notifier,
+        notify=False,
+    )
+    assert notifier.calls == []
+
+    # notify=None preserves spec.notify=False -> suppressed
+    notifier.calls.clear()
+    await executor.run_and_record(
+        spec_notify_false,
+        {},
+        3,
+        recorder=recorder,  # type: ignore[arg-type]
+        notifier=notifier,
+        notify=None,
+    )
+    assert notifier.calls == []
+
+    # notify=True triggers notifier even when spec.notify=False
+    notifier.calls.clear()
+    await executor.run_and_record(
+        spec_notify_false,
+        {},
+        4,
+        recorder=recorder,  # type: ignore[arg-type]
+        notifier=notifier,
+        notify=True,
+    )
+    assert [c["task_name"] for c in notifier.calls] == ["spec_false"]
+    assert notifier.calls[0]["status"] == "success"

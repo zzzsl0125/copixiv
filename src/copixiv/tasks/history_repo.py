@@ -19,7 +19,14 @@ class SQLAlchemyTaskRepository:
 
     # -- task history ------------------------------------------------------
 
-    def add_task(self, name: str, arguments: dict, task_func: str) -> int:
+    def add_task(
+        self,
+        name: str,
+        arguments: dict,
+        task_func: str,
+        *,
+        notify: bool | None = None,
+    ) -> int:
         """Insert a pending history row under *name* (display) + *task_func*.
 
         *task_func* is the registered function name, kept for history/audit.
@@ -30,6 +37,7 @@ class SQLAlchemyTaskRepository:
             name=name,
             task_func=task_func,
             arguments=arguments,
+            notify=notify,
             status="pending",
             # timestamptz — store an aware UTC datetime (not an ISO string).
             start_time=datetime.now(UTC),

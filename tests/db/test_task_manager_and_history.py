@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
+from sqlalchemy import select
 
 from copixiv.core.models import EpubStatus, TaskResult
 from copixiv.db import models
@@ -15,6 +16,7 @@ from copixiv.db.uow import SqlUnitOfWork
 from copixiv.storage.file_storage import FileStorage
 from copixiv.tasks import registry
 from copixiv.tasks.batch import BatchExportArgs, batch_export
+from copixiv.tasks.cron import CRON_TIMEZONE
 from copixiv.tasks.executor import TaskContext
 from copixiv.tasks.manager import TaskManagerSystem
 
@@ -276,5 +278,135 @@ async def test_task_manager_cancel_pending_running_and_get_export_info(
             assert r_slow.result["summary"] == "任务已手动取消"
             assert r_next.status == "success"
             assert r_next.result["summary"] == "followup-ok"
+    finally:
+        await mgr.stop()
+
+
+class _FakeNotifier:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    async def send_task_result(
+        self,
+        task_name: str,
+        status: str,
+        duration: float | None = None,
+        error: str | None = None,
+        result: TaskResult | None = None,
+    ) -> None:
+        self.calls.append(
+            {
+                "task_name": task_name,
+                "status": status,
+                "duration": duration,
+                "error": error,
+                "result": result,
+            }
+        )
+
+
+@pytest.mark.asyncio
+async def test_scheduled_notify_override_propagates_through_run_task_now_and_cron_ticker(
+    committed_session_factory,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def _quiet_default_true(ctx: TaskContext) -> TaskResult:
+        del ctx
+        return TaskResult(summary="default-true-ok")
+
+    async def _loud_default_false(ctx: TaskContext) -> TaskResult:
+        del ctx
+        return TaskResult(summary="default-false-ok")
+
+    monkeypatch.setitem(
+        registry._registry,
+        "_test_notify_default_true",
+        registry.TaskSpec(
+            name="_test_notify_default_true",
+            description="",
+            func=_quiet_default_true,
+            lane="general",
+            notify=True,
+        ),
+    )
+    monkeypatch.setitem(
+        registry._registry,
+        "_test_notify_default_false",
+        registry.TaskSpec(
+            name="_test_notify_default_false",
+            description="",
+            func=_loud_default_false,
+            lane="general",
+            notify=False,
+        ),
+    )
+
+    with committed_session_factory() as session:
+        sched_suppress = models.ScheduledTask(
+            name="Quiet Default-True",
+            task="_test_notify_default_true",
+            cron="0 3 1 1 *",
+            is_enabled=True,
+            notify=False,
+            sort_index=0,
+        )
+        sched_force = models.ScheduledTask(
+            name="Loud Default-False",
+            task="_test_notify_default_false",
+            cron="0 3 1 1 *",
+            is_enabled=True,
+            notify=True,
+            sort_index=1,
+        )
+        session.add_all([sched_suppress, sched_force])
+        session.commit()
+        sched_suppress_id = sched_suppress.id
+        sched_force_id = sched_force.id
+
+    async def _wait_for_history_count(expected_count: int) -> list[models.TaskHistory]:
+        for _ in range(100):
+            with committed_session_factory() as session:
+                rows = list(
+                    session.execute(select(models.TaskHistory).order_by(models.TaskHistory.id)).scalars()
+                )
+                if (
+                    len(rows) >= expected_count
+                    and all(r.status == "success" for r in rows)
+                    and not mgr._active_tasks
+                ):
+                    return rows
+            await asyncio.sleep(0.05)
+        raise AssertionError(f"Timed out waiting for {expected_count} completed task_history rows")
+
+    notifier = _FakeNotifier()
+    mgr = TaskManagerSystem(committed_session_factory, notifier=notifier)
+    await mgr.start()
+    try:
+        # 1. TaskManagerSystem.run_task_now propagates ScheduledTask.notify
+        mgr.run_task_now(sched_suppress_id)
+        mgr.run_task_now(sched_force_id)
+        rows = await _wait_for_history_count(2)
+
+        by_func = {r.task_func: r for r in rows}
+        assert by_func["_test_notify_default_true"].notify is False
+        assert by_func["_test_notify_default_false"].notify is True
+        assert [c["task_name"] for c in notifier.calls] == ["_test_notify_default_false"]
+
+        # 2. CronTicker propagates ScheduledTask.notify when firing due jobs
+        notifier.calls.clear()
+        assert mgr._ticker._entries[sched_suppress_id].notify is False
+        assert mgr._ticker._entries[sched_force_id].notify is True
+
+        fire_now = datetime.now(CRON_TIMEZONE)
+        with mgr._ticker._lock:
+            mgr._ticker._entries[sched_suppress_id].next_run = fire_now - timedelta(seconds=1)
+            mgr._ticker._entries[sched_force_id].next_run = fire_now - timedelta(seconds=1)
+        mgr._ticker._fire_due(fire_now)
+
+        all_rows = await _wait_for_history_count(4)
+        cron_by_func = {r.task_func: r for r in all_rows[2:]}
+        assert cron_by_func["_test_notify_default_true"].notify is False
+        assert cron_by_func["_test_notify_default_false"].notify is True
+        assert [c["task_name"] for c in notifier.calls] == ["_test_notify_default_false"]
     finally:
         await mgr.stop()

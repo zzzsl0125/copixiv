@@ -20,6 +20,7 @@ class ScheduledTaskBase(BaseModel):
     cron: str
     params: dict[str, Any] | None = None
     is_enabled: bool = False
+    notify: bool = True
     sort_index: int = 0
 
 
@@ -55,6 +56,7 @@ class ScheduledTaskUpdate(BaseModel):
     cron: str | None = None
     params: dict[str, Any] | None = None
     is_enabled: bool | None = None
+    notify: bool | None = None
     sort_index: int | None = None
 
     @field_validator("cron")
@@ -115,6 +117,7 @@ class TaskMethod(BaseModel):
     name: str
     description: str | None = None
     source: str | None = None
+    default_notify: bool = True
     arguments: list[TaskArgumentField] = []
 
 

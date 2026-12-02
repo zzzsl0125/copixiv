@@ -3,14 +3,45 @@
 from __future__ import annotations
 
 import calendar
+import os
 import re
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import UTC, datetime, timedelta, tzinfo
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _JST = ZoneInfo("Asia/Tokyo")
 _UTC_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def resolve_local_timezone() -> tzinfo:
+    """Resolve an IANA ``ZoneInfo`` timezone when available, else local tzinfo."""
+    tz_env = os.environ.get("TZ", "").strip()
+    if tz_env:
+        try:
+            return ZoneInfo(tz_env)
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+
+    localtime = Path("/etc/localtime")
+    try:
+        if localtime.is_symlink():
+            target = str(localtime.resolve())
+            if "/zoneinfo/" in target:
+                zone_name = target.split("/zoneinfo/", 1)[1]
+                return ZoneInfo(zone_name)
+    except (OSError, ZoneInfoNotFoundError, ValueError):
+        pass
+
+    return datetime.now().astimezone().tzinfo or ZoneInfo("UTC")
+
+
+def timezone_display_name(tz: tzinfo) -> str:
+    """Return a human-readable timezone name such as ``Asia/Shanghai``."""
+    if isinstance(tz, ZoneInfo):
+        return tz.key
+    return datetime.now(tz).tzname() or str(tz)
 
 
 def parse_pixiv_time(value: str | datetime | None) -> datetime | None:
@@ -83,4 +114,11 @@ def month_ranges(end_date: datetime, months: int) -> Iterator[tuple[datetime, da
         )
 
 
-__all__ = ["datetime_to_us", "month_ranges", "parse_pixiv_time", "us_to_datetime"]
+__all__ = [
+    "datetime_to_us",
+    "month_ranges",
+    "parse_pixiv_time",
+    "resolve_local_timezone",
+    "timezone_display_name",
+    "us_to_datetime",
+]

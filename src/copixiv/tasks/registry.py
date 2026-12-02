@@ -154,6 +154,7 @@ def describe_tasks() -> list[dict[str, Any]]:
                 "name": spec.name,
                 "description": spec.description,
                 "source": spec.source,
+                "default_notify": spec.notify,
                 "arguments": _describe_args_model(spec.args_model) if spec.args_model is not None else [],
             }
         )

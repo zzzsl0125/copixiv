@@ -24,6 +24,7 @@ class _PendingTask:
     name: str
     task_func: str | None
     arguments: dict[str, Any] | None
+    notify: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +174,7 @@ class TaskManagerSystem:
                 name=row.name,
                 task_func=row.task_func,
                 arguments=row.arguments,
+                notify=row.notify,
             )
 
     async def _run_pending(self, pending: _PendingTask) -> None:
@@ -216,6 +218,7 @@ class TaskManagerSystem:
                 pending.task_id,
                 recorder=self._recorder,
                 notifier=self._notifier,
+                notify=pending.notify,
                 is_user_cancelled=lambda tid: tid in self._cancelled_ids,
             )
         )
@@ -248,21 +251,25 @@ class TaskManagerSystem:
         self,
         name: str,
         params: dict | None = None,
+        *,
+        notify: bool | None = None,
     ) -> int:
         """Enqueue a registered task for background execution."""
         spec = get_spec(name)
         if spec is None:
             raise ValidationError(f"Unknown task function: {name}")
-        return self._enqueue(name, spec, params)
+        return self._enqueue(name, spec, params, notify=notify)
 
     def _enqueue(
         self,
         name: str,
         spec: TaskSpec,
         params: dict | None,
+        *,
+        notify: bool | None = None,
     ) -> int:
         """Insert the history row and wake the target lane worker."""
-        task_id = self._recorder.enqueue(name, params or {}, spec.name)
+        task_id = self._recorder.enqueue(name, params or {}, spec.name, notify=notify)
         self._wake_worker(spec.lane)
         return task_id
 
@@ -271,12 +278,14 @@ class TaskManagerSystem:
         display_name: str,
         func_name: str,
         params: dict | None = None,
+        *,
+        notify: bool | None = None,
     ) -> int:
         """Enqueue a scheduled-task run by display name + function name."""
         spec = get_spec(func_name)
         if spec is None:
             raise ValidationError(f"Unknown task function: {func_name}")
-        return self._enqueue(display_name, spec, params)
+        return self._enqueue(display_name, spec, params, notify=notify)
 
     def run_task_now(self, task_id: int) -> None:
         """Look up a scheduled task by DB id and run it immediately."""
@@ -289,8 +298,9 @@ class TaskManagerSystem:
             display_name = task.name
             func_name = task.task
             params = task.params or {}
+            notify = bool(task.notify)
 
-        self.run_scheduled(display_name, func_name, params)
+        self.run_scheduled(display_name, func_name, params, notify=notify)
 
     def cancel_task(self, task_id: int) -> str:
         """Cancel a pending or running background task by *task_id*."""

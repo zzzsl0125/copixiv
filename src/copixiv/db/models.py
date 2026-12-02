@@ -242,6 +242,9 @@ class ScheduledTask(Base):
     is_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=sa_text("false"), nullable=False
     )
+    notify: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=sa_text("true"), nullable=False
+    )
     sort_index: Mapped[int] = mapped_column(Integer, default=0, server_default=sa_text("0"), nullable=False)
 
 
@@ -251,6 +254,7 @@ class TaskHistory(Base):
     name: Mapped[str] = mapped_column(Text, nullable=False)
     task_func: Mapped[str | None] = mapped_column(Text, nullable=True)
     arguments: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    notify: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     start_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     end_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

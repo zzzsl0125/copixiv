@@ -6,6 +6,7 @@ import { useToast } from '../../composables'
 import BaseModal from '../ui/BaseModal.vue'
 import AppInput from '../ui/AppInput.vue'
 import AppCheckbox from '../ui/AppCheckbox.vue'
+import HelpTooltip from '../ui/HelpTooltip.vue'
 import CronInput from './CronInput.vue'
 
 const props = defineProps<{
@@ -28,7 +29,9 @@ const formState = ref({
   task: '',
   cron: '',
   is_enabled: true,
+  notify: true,
 })
+let notifyTouched = false
 
 const methodsLoaded = ref(false)
 let methodsLoadingPromise: Promise<void> | null = null
@@ -141,12 +144,20 @@ watch(
   () => formState.value.task,
   (newTaskName) => {
     dynamicParams.value = initialDynamicParams(newTaskName)
+    if (!props.task && !notifyTouched) {
+      const matched = availableMethods.value.find((m) => m.name === newTaskName)
+      formState.value.notify = matched?.default_notify ?? true
+    }
   },
 )
 
 watch(availableMethods, () => {
   if (props.isOpen && formState.value.task) {
     dynamicParams.value = initialDynamicParams(formState.value.task)
+    if (!props.task && !notifyTouched) {
+      const matched = availableMethods.value.find((m) => m.name === formState.value.task)
+      formState.value.notify = matched?.default_notify ?? true
+    }
   }
 })
 
@@ -154,6 +165,7 @@ watch(
   () => props.isOpen,
   (newVal) => {
     if (!newVal) return
+    notifyTouched = false
     void ensureMethodsLoaded()
     if (props.task) {
       formState.value = {
@@ -161,15 +173,21 @@ watch(
         task: props.task.task,
         cron: props.task.cron,
         is_enabled: props.task.is_enabled,
+        notify: props.task.notify ?? true,
       }
       dynamicParams.value = initialDynamicParams(props.task.task)
     } else {
-      formState.value = { name: '', task: '', cron: '0 0 * * *', is_enabled: true }
+      formState.value = { name: '', task: '', cron: '0 0 * * *', is_enabled: true, notify: true }
       dynamicParams.value = {}
     }
   },
   { immediate: true },
 )
+
+const handleNotifyChange = (value: boolean) => {
+  notifyTouched = true
+  formState.value.notify = value
+}
 
 const coerceFormValue = (arg: TaskArgumentField, value: unknown): unknown => {
   if (arg.type === 'array') {
@@ -207,6 +225,7 @@ const handleSave = () => {
       cron: formState.value.cron,
       params: paramsObj,
       is_enabled: formState.value.is_enabled,
+      notify: formState.value.notify,
     })
   } catch (err: unknown) {
     toast.error(getApiErrorMessage(err, '参数格式错误，请检查参数'))
@@ -312,6 +331,20 @@ const handleSave = () => {
 
     <CronInput v-model="formState.cron" />
 
-    <div class="pt-2"><AppCheckbox v-model="formState.is_enabled" label="启用此任务" /></div>
+    <div class="pt-2 flex flex-wrap items-center gap-x-6 gap-y-2">
+      <AppCheckbox v-model="formState.is_enabled" label="启用此任务" />
+      <div class="inline-flex items-center gap-1.5">
+        <AppCheckbox
+          :model-value="formState.notify"
+          data-testid="task-notify-checkbox"
+          label="任务完成后发送通知"
+          @update:model-value="handleNotifyChange"
+        />
+        <HelpTooltip
+          label="任务通知说明"
+          text="需在「系统设置」中开启 Telegram 通知渠道总开关并配置凭据后生效"
+        />
+      </div>
+    </div>
   </BaseModal>
 </template>

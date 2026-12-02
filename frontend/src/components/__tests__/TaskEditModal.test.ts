@@ -24,9 +24,10 @@ vi.mock('../../composables', () => ({
   }),
 }))
 
+import ScheduledTaskList from '../features/ScheduledTaskList.vue'
 import TaskEditModal from '../features/TaskEditModal.vue'
 
-describe('TaskEditModal method grouping and source badges', () => {
+describe('TaskEditModal method grouping, source badges, and per-task notify', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
@@ -37,6 +38,7 @@ describe('TaskEditModal method grouping and source badges', () => {
         name: 'source_fetch',
         description: '从指定或自动识别的数据源抓取书本/系列/章节',
         source: null,
+        default_notify: true,
         arguments: [
           {
             name: 'refs',
@@ -52,12 +54,14 @@ describe('TaskEditModal method grouping and source badges', () => {
         name: 'failed_retry',
         description: '重试「下载失败」清单中的小说（留空可定时自动重试）',
         source: null,
+        default_notify: true,
         arguments: [],
       },
       {
         name: 'novel_follow',
         description: '抓取指定pixiv账号中关注的作者的新作',
         source: 'pixiv',
+        default_notify: true,
         arguments: [],
       },
     ])
@@ -69,6 +73,7 @@ describe('TaskEditModal method grouping and source badges', () => {
       cron: '0 0 * * *',
       params: { id: null, redownload: true },
       is_enabled: false,
+      notify: true,
       sort_index: 0,
     }
 
@@ -88,7 +93,10 @@ describe('TaskEditModal method grouping and source badges', () => {
 
     const optgroups = wrapper.findAll('optgroup')
     expect(optgroups.map((g) => g.attributes('label'))).toEqual(['通用任务', 'Pixiv 专用'])
-    expect(optgroups[0].findAll('option').map((o) => o.text())).toEqual(['source_fetch', 'failed_retry'])
+    expect(optgroups[0].findAll('option').map((o) => o.text())).toEqual([
+      'source_fetch',
+      'failed_retry',
+    ])
     expect(optgroups[1].findAll('option').map((o) => o.text())).toEqual(['novel_follow'])
 
     // Legacy removed task keeps a disabled fallback option + 已移除 badge
@@ -112,5 +120,142 @@ describe('TaskEditModal method grouping and source badges', () => {
     expect(wrapper.text()).toContain('抓取指定pixiv账号中关注的作者的新作')
 
     wrapper.unmount()
+  })
+
+  it('defaults notify checkbox from method.default_notify for new tasks and emits notify on save', async () => {
+    mocks.getTaskMethods.mockResolvedValue([
+      {
+        name: 'fix_series_index',
+        description: '修复缺失章节号',
+        source: 'pixiv',
+        default_notify: false,
+        arguments: [],
+      },
+      {
+        name: 'novel_follow',
+        description: '抓取关注作者新作',
+        source: 'pixiv',
+        default_notify: true,
+        arguments: [],
+      },
+    ])
+
+    const createWrapper = mount(TaskEditModal, {
+      props: {
+        isOpen: true,
+        task: null,
+        loading: false,
+      },
+      global: {
+        stubs: { teleport: true },
+      },
+    })
+    await flushPromises()
+    await nextTick()
+
+    // Selecting fix_series_index automatically sets notify checkbox to false
+    await createWrapper.get('select').setValue('fix_series_index')
+    await nextTick()
+    const notifyCheckbox = createWrapper.get(
+      '[data-testid="task-notify-checkbox"] button[role="checkbox"]',
+    )
+    expect(notifyCheckbox.attributes('aria-checked')).toBe('false')
+
+    // Switching to novel_follow sets notify checkbox back to true
+    await createWrapper.get('select').setValue('novel_follow')
+    await nextTick()
+    expect(notifyCheckbox.attributes('aria-checked')).toBe('true')
+
+    // User manually unchecks notify -> emits notify: false
+    await notifyCheckbox.trigger('click')
+    await nextTick()
+    expect(notifyCheckbox.attributes('aria-checked')).toBe('false')
+    await createWrapper.get('form').trigger('submit')
+    const emittedCreate = createWrapper.emitted('save')
+    expect(emittedCreate?.[0][0]).toMatchObject({
+      task: 'novel_follow',
+      notify: false,
+    })
+    createWrapper.unmount()
+
+    // Editing an existing task preserves its persisted notify flag regardless of method default_notify
+    const existingTask: ScheduledTask = {
+      id: 12,
+      name: '静默追更',
+      task: 'novel_follow',
+      cron: '0 4 * * *',
+      params: {},
+      is_enabled: true,
+      notify: false,
+      sort_index: 0,
+    }
+    const editWrapper = mount(TaskEditModal, {
+      props: {
+        isOpen: true,
+        task: existingTask,
+        loading: false,
+      },
+      global: {
+        stubs: { teleport: true },
+      },
+    })
+    await flushPromises()
+    await nextTick()
+    expect(
+      editWrapper
+        .get('[data-testid="task-notify-checkbox"] button[role="checkbox"]')
+        .attributes('aria-checked'),
+    ).toBe('false')
+    editWrapper.unmount()
+  })
+
+  it('ScheduledTaskList renders dedicated notify column with 通知/不通知 pill buttons and emits toggle-notify', async () => {
+    const tasks: ScheduledTask[] = [
+      {
+        id: 1,
+        name: 'Task A',
+        task: 'novel_follow',
+        cron: '0 * * * *',
+        params: {},
+        is_enabled: true,
+        notify: true,
+        sort_index: 0,
+      },
+      {
+        id: 2,
+        name: 'Task B',
+        task: 'fix_series_index',
+        cron: '0 2 * * *',
+        params: {},
+        is_enabled: false,
+        notify: false,
+        sort_index: 1,
+      },
+    ]
+
+    const listWrapper = mount(ScheduledTaskList, {
+      props: {
+        tasks,
+        loading: false,
+      },
+    })
+
+    const headerLabels = listWrapper.findAll('thead th').map((th) => th.text().trim())
+    expect(headerLabels).toContain('名称')
+    expect(headerLabels).toContain('时间')
+    expect(headerLabels).toContain('状态')
+    expect(headerLabels).toContain('通知')
+    expect(headerLabels).toContain('操作')
+
+    const bellBtns = listWrapper.findAll('[data-testid="toggle-task-notify"]')
+    expect(bellBtns).toHaveLength(2)
+    expect(bellBtns[0]!.text().trim()).toBe('通知')
+    expect(bellBtns[1]!.text().trim()).toBe('不通知')
+    expect(bellBtns[0]!.attributes('aria-label')).toBe('关闭该任务通知')
+    expect(bellBtns[1]!.attributes('aria-label')).toBe('开启该任务通知')
+
+    await bellBtns[0]!.trigger('click')
+    expect(listWrapper.emitted('toggle-notify')).toEqual([[tasks[0]]])
+    listWrapper.unmount()
   })
 })

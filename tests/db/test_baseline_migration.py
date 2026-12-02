@@ -44,7 +44,7 @@ def test_baseline_upgrade_downgrade_upgrade_and_metadata_parity(pg_test_engine):
 
         with isolated_engine.begin() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0007_multi_source_foundation"
+            assert ver == "0008_scheduled_task_notify"
 
             # ORM Base.metadata parity (types & server defaults)
             mc = MigrationContext.configure(
@@ -461,6 +461,82 @@ def test_0007_multi_source_roundtrip(pg_test_engine):
 
         # Re-upgrade 0006 -> head
         command.upgrade(alembic_cfg, "head")
+    finally:
+        isolated_engine.dispose()
+        with pg_test_engine.begin() as admin_conn:
+            admin_conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+
+
+def test_0008_scheduled_task_notify_roundtrip(pg_test_engine):
+    schema = "_test_mig_0008_roundtrip"
+    with pg_test_engine.begin() as admin_conn:
+        admin_conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        admin_conn.execute(text(f"CREATE SCHEMA {schema}"))
+
+    isolated_url = _isolated_schema_url(pg_test_engine.url, schema)
+    isolated_engine = create_engine(isolated_url)
+    alembic_cfg = _alembic_config_for_url(isolated_url)
+    try:
+        command.upgrade(alembic_cfg, "0007_multi_source_foundation")
+
+        with isolated_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO scheduled_task (name, task, cron, is_enabled, sort_index) VALUES "
+                    "('Series Repair', 'fix_series_index', '0 3 * * *', true, 0), "
+                    "('EPUB Check', 'check_epub', '0 4 * * *', false, 1)"
+                )
+            )
+
+        # Upgrade 0007 -> 0008 (head)
+        command.upgrade(alembic_cfg, "head")
+        with isolated_engine.begin() as conn:
+            ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            assert ver == "0008_scheduled_task_notify"
+
+            notify_by_task = dict(conn.execute(text("SELECT task, notify FROM scheduled_task")).all())
+            assert notify_by_task == {"fix_series_index": False, "check_epub": True}
+
+            th_notify_col = conn.execute(
+                text(
+                    "SELECT data_type, is_nullable FROM information_schema.columns "
+                    "WHERE table_schema = :s AND table_name = 'task_history' "
+                    "AND column_name = 'notify'"
+                ),
+                {"s": schema},
+            ).one_or_none()
+            assert th_notify_col == ("boolean", "YES")
+
+            mc = MigrationContext.configure(
+                conn,
+                opts={"compare_type": True, "compare_server_default": True},
+            )
+            assert compare_metadata(mc, Base.metadata) == []
+
+        # Downgrade 0008 -> 0007 drops both notify columns
+        command.downgrade(alembic_cfg, "0007_multi_source_foundation")
+        with isolated_engine.begin() as conn:
+            remaining_notify_cols = conn.execute(
+                text(
+                    "SELECT table_name, column_name FROM information_schema.columns "
+                    "WHERE table_schema = :s "
+                    "AND table_name IN ('scheduled_task', 'task_history') "
+                    "AND column_name = 'notify'"
+                ),
+                {"s": schema},
+            ).all()
+            assert remaining_notify_cols == []
+
+        # Re-upgrade 0007 -> head
+        command.upgrade(alembic_cfg, "head")
+        with isolated_engine.begin() as conn:
+            notify_by_task = dict(conn.execute(text("SELECT task, notify FROM scheduled_task")).all())
+            assert notify_by_task == {"fix_series_index": False, "check_epub": True}
+            mc = MigrationContext.configure(
+                conn,
+                opts={"compare_type": True, "compare_server_default": True},
+            )
+            assert compare_metadata(mc, Base.metadata) == []
     finally:
         isolated_engine.dispose()
         with pg_test_engine.begin() as admin_conn:

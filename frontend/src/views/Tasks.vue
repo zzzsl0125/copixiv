@@ -141,6 +141,15 @@ const toggleTask = async (task: ScheduledTask) => {
   }
 }
 
+const toggleTaskNotify = async (task: ScheduledTask) => {
+  try {
+    await taskApi.updateScheduledTask(task.id, { notify: !task.notify })
+    await queryClient.invalidateQueries({ queryKey: queryKeys.tasksScheduled() })
+  } catch (err: unknown) {
+    toast.error(getApiErrorMessage(err, '切换通知状态失败'))
+  }
+}
+
 const deleteTask = async (id: number) => {
   const confirmed = await confirm({
     title: '删除计划任务',
@@ -236,6 +245,7 @@ const reorderTasks = async (newTasks: ScheduledTask[]) => {
           @edit="openModal"
           @delete="deleteTask"
           @toggle="toggleTask"
+          @toggle-notify="toggleTaskNotify"
           @run="runTask"
           @reorder="reorderTasks"
         />
