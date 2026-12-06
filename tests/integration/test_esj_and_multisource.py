@@ -801,7 +801,7 @@ def test_sources_fetch_api_validation_and_source_fetch_task(
             assert task_row.arguments == {
                 "source": SOURCE_ESJ,
                 "refs": ["https://www.esjzone.cc/detail/201.html"],
-                "force": False,
+                "force": None,
             }
 
         # Mixed ESJ chapter + Pixiv URL -> 200 with source="mixed"
@@ -924,6 +924,42 @@ def test_sources_fetch_api_validation_and_source_fetch_task(
             assert Path(esj_201.path).is_file()
             assert Path(esj_202.path).is_file()
             assert Path(pixiv_9001.path).is_file()
+            esj_202_path = Path(esj_202.path)
+
+        # Smart-force mode (force=None): book ref skips existing chapter 201/2101 while chapter ref 202/3001 force-updates
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get("https://www.esjzone.cc/detail/201.html").mock(
+                return_value=httpx.Response(200, text=outline_201)
+            )
+            mock.get("https://www.esjzone.cc/detail/202.html").mock(
+                return_value=httpx.Response(200, text=outline_202)
+            )
+            mock.get("https://www.esjzone.cc/forum/202/3001.html").mock(
+                return_value=httpx.Response(
+                    200,
+                    text=_chapter_html(
+                        title="書202目標章",
+                        paragraphs=["3001更新正文"],
+                        poster_uid="2020",
+                        poster_name="作者202",
+                    ),
+                )
+            )
+            smart_res = asyncio.run(
+                source_fetch(
+                    SourceFetchArgs(
+                        refs=[
+                            "https://www.esjzone.cc/detail/201.html",
+                            "https://www.esjzone.cc/forum/202/3001.html",
+                        ]
+                    ),
+                    ctx,
+                )
+            )
+
+        assert "跳过已有 1 章" in smart_res.summary
+        assert "更新 1 本" in smart_res.summary
+        assert "3001更新正文" in esj_202_path.read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -1937,7 +1973,7 @@ async def test_source_fetch_pixiv_series_url_and_incremental_skip(
             assert task_row.arguments == {
                 "source": SOURCE_PIXIV,
                 "refs": ["https://www.pixiv.net/novel/series/5501"],
-                "force": False,
+                "force": None,
             }
 
         fake_pixiv = FakePixivClient()

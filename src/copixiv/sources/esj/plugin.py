@@ -25,16 +25,23 @@ from copixiv.core.sources import (
     SourceTestResult,
     make_fold_series_setting_spec,
 )
+from copixiv.log import logger
 from copixiv.sources.base import BaseSourcePlugin
 from copixiv.sources.esj.client import (
+    EsjChallengeError,
     EsjClient,
+    EsjError,
     EsjPasswordRequiredError,
     normalize_esj_base_url,
     resolve_esj_base_url,
 )
 from copixiv.sources.esj.parser import (
     DEFAULT_ESJ_BASE_URL,
+    ESJ_PLACEHOLDER_AUTHORS,
+    EsjBookCard,
+    EsjBookListPage,
     build_esj_author_key,
+    parse_book_list,
     parse_book_outline,
     parse_chapter,
     parse_esj_ref,
@@ -73,6 +80,7 @@ class EsjSourcePlugin(BaseSourcePlugin):
                     SourceCapability.SYNC_NOVEL,
                     SourceCapability.RETRY_FAILURE,
                     SourceCapability.AUTH_POOL,
+                    SourceCapability.AUTHOR_FEED,
                     SourceCapability.TEST_CONNECTION,
                 }
             ),
@@ -87,7 +95,7 @@ class EsjSourcePlugin(BaseSourcePlugin):
                 min_text=0,
                 order_by="id",
                 order_direction="DESC",
-                icon="globe",
+                icon="book-marked",
                 intake_action="ref_fetch",
                 intake_placeholder="输入 ESJ 书本或章节 URL...",
                 intake_button_text="抓取 ESJ",
@@ -369,6 +377,134 @@ class EsjSourcePlugin(BaseSourcePlugin):
                 "cover_url": outline.series.cover_url,
             }
         )
+
+    async def fetch_book_list(
+        self,
+        *,
+        category: int = 2,
+        sort: int = 7,
+        page: int = 1,
+        runtime: SourceRuntimeConfig,
+        credentials: Sequence[SourceCredentialRecord],
+    ) -> EsjBookListPage:
+        """Fetch and parse one paginated ESJZone ``/list-*`` directory page."""
+        html = await self._client.fetch_list_html(
+            category=category,
+            sort=sort,
+            page=page,
+            runtime=runtime,
+            credentials=credentials,
+        )
+        return parse_book_list(html, page=page)
+
+    async def fetch_tag_books(
+        self,
+        query: str,
+        *,
+        category: int = 0,
+        sort: int = 7,
+        page: int = 1,
+        runtime: SourceRuntimeConfig,
+        credentials: Sequence[SourceCredentialRecord],
+    ) -> EsjBookListPage:
+        """Fetch and parse one paginated ESJZone ``/tags-*`` search/tag/author page."""
+        html = await self._client.fetch_tag_html(
+            query,
+            category=category,
+            sort=sort,
+            page=page,
+            runtime=runtime,
+            credentials=credentials,
+        )
+        return parse_book_list(html, page=page)
+
+    async def fetch_author_books(
+        self,
+        author_name: str,
+        *,
+        category: int = 0,
+        sort: int = 1,
+        max_pages: int = 5,
+        runtime: SourceRuntimeConfig,
+        credentials: Sequence[SourceCredentialRecord],
+    ) -> list[EsjBookCard]:
+        """Fetch all books written by *author_name*, filtering out tag-only false hits."""
+        cleaned = (author_name or "").strip()
+        if cleaned in ESJ_PLACEHOLDER_AUTHORS:
+            return []
+
+        target_cf = cleaned.casefold()
+        limit_pages = max(1, int(max_pages))
+        matched: list[EsjBookCard] = []
+        seen_ids: set[str] = set()
+
+        page = 1
+        while page <= limit_pages:
+            page_res = await self.fetch_tag_books(
+                cleaned,
+                category=category,
+                sort=sort,
+                page=page,
+                runtime=runtime,
+                credentials=credentials,
+            )
+            for card in page_res.items:
+                if card.book_id in seen_ids:
+                    continue
+                if card.author_name.strip().casefold() != target_cf:
+                    continue
+                seen_ids.add(card.book_id)
+                matched.append(card)
+            if page >= page_res.total_pages:
+                break
+            page += 1
+
+        return matched
+
+    async def fetch_author_feed(
+        self,
+        author_source_keys: Sequence[str],
+        runtime: SourceRuntimeConfig,
+        credentials: Sequence[SourceCredentialRecord],
+    ) -> list[str]:
+        """Return deduplicated ``book_id`` strings authored by ``name:*`` ESJ authors."""
+        names: list[str] = []
+        seen_names: set[str] = set()
+        for raw_key in author_source_keys:
+            key = (raw_key or "").strip()
+            if not key or key.startswith("uid:"):
+                continue
+            name = key.removeprefix("name:").strip()
+            if name in ESJ_PLACEHOLDER_AUTHORS:
+                continue
+            cf = name.casefold()
+            if cf not in seen_names:
+                seen_names.add(cf)
+                names.append(name)
+
+        book_ids: list[str] = []
+        seen_books: set[str] = set()
+        for name in names:
+            try:
+                cards = await self.fetch_author_books(
+                    name,
+                    category=0,
+                    sort=1,
+                    max_pages=5,
+                    runtime=runtime,
+                    credentials=credentials,
+                )
+            except EsjChallengeError:
+                raise
+            except EsjError as exc:
+                logger.warning(f"ESJ fetch_author_feed 跳过作者 {name!r}: {exc}")
+                continue
+            for card in cards:
+                if card.book_id not in seen_books:
+                    seen_books.add(card.book_id)
+                    book_ids.append(card.book_id)
+
+        return book_ids
 
     async def test_connection(
         self,

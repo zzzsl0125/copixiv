@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
+from pydantic.fields import FieldInfo
 
 from copixiv.log import logger
 
@@ -112,6 +113,10 @@ def _unwrap_annotation(annotation: Any) -> tuple[Any, bool]:
 
 def _map_arg_type(annotation: Any) -> str:
     """Map a Python annotation to the flat task argument type."""
+    if get_origin(annotation) is Literal:
+        lit_vals = get_args(annotation)
+        if lit_vals:
+            annotation = type(lit_vals[0])
     if annotation is bool:
         return "boolean"
     if annotation is int:
@@ -124,6 +129,25 @@ def _map_arg_type(annotation: Any) -> str:
     return "string"
 
 
+def _extract_field_options(field_info: FieldInfo, inner: Any) -> list[dict[str, Any]] | None:
+    extra = field_info.json_schema_extra
+    if isinstance(extra, dict):
+        raw_options = extra.get("options")
+        if isinstance(raw_options, (list, tuple)):
+            parsed = [
+                {"value": opt["value"], "label": str(opt["label"])}
+                for opt in raw_options
+                if isinstance(opt, dict) and "value" in opt and "label" in opt
+            ]
+            if parsed:
+                return parsed
+    if get_origin(inner) is Literal:
+        lit_vals = get_args(inner)
+        if lit_vals:
+            return [{"value": v, "label": str(v)} for v in lit_vals]
+    return None
+
+
 def _describe_args_model(args_model: type[BaseModel]) -> list[dict[str, Any]]:
     """Flatten a Pydantic args model into field descriptors for the UI."""
     fields: list[dict[str, Any]] = []
@@ -131,16 +155,18 @@ def _describe_args_model(args_model: type[BaseModel]) -> list[dict[str, Any]]:
         inner, nullable = _unwrap_annotation(field_info.annotation)
         required = field_info.is_required()
         default = None if required else field_info.get_default(call_default_factory=True)
-        fields.append(
-            {
-                "name": field_name,
-                "type": _map_arg_type(inner),
-                "required": required,
-                "nullable": nullable,
-                "default": default,
-                "description": field_info.description,
-            }
-        )
+        entry: dict[str, Any] = {
+            "name": field_name,
+            "type": _map_arg_type(inner),
+            "required": required,
+            "nullable": nullable,
+            "default": default,
+            "description": field_info.description,
+        }
+        options = _extract_field_options(field_info, inner)
+        if options is not None:
+            entry["options"] = options
+        fields.append(entry)
     return fields
 
 

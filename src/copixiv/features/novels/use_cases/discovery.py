@@ -14,7 +14,7 @@ from typing import Any
 
 from copixiv.core.draft import safe_get
 from copixiv.core.exceptions import ValidationError
-from copixiv.core.models import SOURCE_PIXIV, TaskResult
+from copixiv.core.models import SOURCE_ESJ, SOURCE_PIXIV, TaskResult
 from copixiv.core.sources import SourceCapability, SourceCredentialRecord, SourceRuntimeConfig
 from copixiv.core.text import filter_chinese
 from copixiv.core.time import month_ranges
@@ -23,9 +23,11 @@ from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.failures.repo import FailedNovelRepository
-from copixiv.features.novels.ingest import BookChapterIngestor, ingest
+from copixiv.features.novels.ingest import BookChapterIngestor, BookIngestOutcome, ingest
+from copixiv.features.system.service import resolve_author_cooldown_hours, resolve_failed_max_retries
 from copixiv.log import logger
 from copixiv.pixiv.client import PixivClient
+from copixiv.sources.esj.client import EsjChallengeError
 from copixiv.sources.local import LocalSourcePlugin
 from copixiv.sources.pixiv import PixivSourcePlugin
 from copixiv.sources.registry import SourceRegistry
@@ -38,7 +40,7 @@ _RETRY_BATCH_SIZE = 50
 
 def _ensure_pixiv_enabled(source_service: Any | None) -> None:
     if source_service is not None and not source_service.is_enabled(SOURCE_PIXIV):
-        raise ValidationError("Pixiv 数据源已禁用")
+        raise ValidationError("Pixiv 书源已禁用")
 
 
 def _resolve_registry(
@@ -119,7 +121,8 @@ async def fetch_author_novels(
 
     def _plan(uw: SqlUnitOfWork) -> tuple[bool, dict | None]:
         repo = SQLAlchemyAuthorRepository(uw.session)
-        skip = (not force) and repo.was_updated_today(author_id)
+        cooldown_hours = resolve_author_cooldown_hours(uw.session)
+        skip = (not force) and repo.was_updated_today(author_id, cooldown_hours=cooldown_hours)
         return skip, (None if skip else repo.get_by_id(author_id))
 
     skip, author = await read_transaction(uow, _plan)
@@ -175,8 +178,9 @@ async def fetch_special_follow_novels(
     image_downloader: Any,
     source_registry: Any | None = None,
     source_service: Any | None = None,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> TaskResult:
-    """Check for new novels from specially-followed authors."""
+    """Check for new novels from specially-followed authors across supported sources."""
     authors_by_source = await read_transaction(
         uow,
         lambda uw: SQLAlchemyAuthorRepository(uw.session).get_special_follow_authors_by_source(),
@@ -188,6 +192,11 @@ async def fetch_special_follow_novels(
 
     registry = _resolve_registry(source_registry, source_service)
     pixiv_novels: list[Any] = []
+    esj_new_titles: list[str] = []
+    esj_failed_ids: list[int] = []
+    esj_new_count = 0
+    esj_refreshed_count = 0
+    esj_failed_count = 0
 
     for src, keys in authors_by_source.items():
         if not keys:
@@ -224,11 +233,58 @@ async def fetch_special_follow_novels(
             runtime = SourceRuntimeConfig(source=src, enabled=True)
             creds = ()
 
-        feed_items = await plugin.fetch_author_feed(keys, runtime, creds)
-        if src == SOURCE_PIXIV and feed_items:
-            pixiv_novels.extend(feed_items)
+        if src == SOURCE_PIXIV:
+            feed_items = await plugin.fetch_author_feed(keys, runtime, creds)
+            if feed_items:
+                pixiv_novels.extend(feed_items)
+        elif src == SOURCE_ESJ:
+            esj_author_names, existing_book_keys = await read_transaction(
+                uow,
+                lambda uw: SQLAlchemyAuthorRepository(uw.session).get_special_follow_esj_targets(),
+            )
+            discovered_book_ids: list[str] = []
+            if esj_author_names:
+                feed_keys = [f"name:{name}" for name in esj_author_names]
+                raw_feed = await plugin.fetch_author_feed(feed_keys, runtime, creds)
+                discovered_book_ids = [str(bid).strip() for bid in raw_feed if str(bid).strip()]
+            target_books = list(dict.fromkeys([*discovered_book_ids, *existing_book_keys]))
+            if target_books:
+                ingestor = BookChapterIngestor(
+                    session_factory=uow.session_factory,
+                    file_storage=file_storage,
+                    image_downloader=image_downloader,
+                    source_registry=registry,
+                    source_service=source_service,
+                )
+                for idx, book_id in enumerate(target_books, start=1):
+                    if on_progress is not None:
+                        await on_progress(f"特别关注 (ESJ)：正在检查第 {idx}/{len(target_books)} 本（{book_id}）…")
+                    try:
+                        book_out = await ingestor.ingest_book(
+                            SOURCE_ESJ,
+                            book_id,
+                            force=False,
+                            on_progress=on_progress,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except EsjChallengeError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(f"特别关注 ESJ 书本 {book_id} 抓取失败: {exc}")
+                        esj_failed_count += 1
+                        continue
+                    esj_new_titles.extend(book_out.new_titles)
+                    esj_failed_ids.extend(book_out.failed_ids)
+                    esj_new_count += book_out.new_count
+                    esj_refreshed_count += max(len(book_out.titles) - book_out.new_count, 0)
+                    esj_failed_count += (
+                        book_out.failure_count
+                        if isinstance(book_out, BookIngestOutcome)
+                        else len(book_out.failed_ids)
+                    )
 
-    out = await ingest(
+    pixiv_out = await ingest(
         pixiv_novels,
         session_factory=uow.session_factory,
         client=client,
@@ -236,10 +292,21 @@ async def fetch_special_follow_novels(
         image_downloader=image_downloader,
     )
 
+    total_new = pixiv_out.new_count + esj_new_count
+    pixiv_refreshed = max(len(pixiv_out.titles) - pixiv_out.new_count, 0)
+    total_refreshed = pixiv_refreshed + esj_refreshed_count
+    total_failed = len(pixiv_out.failed_ids) + esj_failed_count
+
+    summary = f"特别关注: 新增 {total_new} 本小说"
+    if total_refreshed:
+        summary += f"，更新 {total_refreshed} 本"
+    if total_failed:
+        summary += f"，失败 {total_failed} 本"
+
     return TaskResult(
-        summary=_batch_summary("特别关注", out),
-        new_novel_titles=out.new_titles,
-        failed_ids=out.failed_ids,
+        summary=summary,
+        new_novel_titles=[*pixiv_out.new_titles, *esj_new_titles],
+        failed_ids=list(dict.fromkeys([*pixiv_out.failed_ids, *esj_failed_ids])),
     )
 
 
@@ -487,7 +554,10 @@ async def retry_failed_novels(
                     r.novel_id,
                     dict(r.extra) if r.extra is not None else None,
                 )
-                for r in FailedNovelRepository(uw.session).get_retryable_rows(
+                for r in FailedNovelRepository(
+                    uw.session,
+                    max_retries=resolve_failed_max_retries(uw.session),
+                ).get_retryable_rows(
                     source=normalized_source,
                     limit=limit,
                 )
@@ -509,11 +579,11 @@ async def retry_failed_novels(
     skipped = 0
     for src, items in by_source.items():
         if source_service is not None and not source_service.is_enabled(src):
-            logger.warning(f"retry_failed_novels: 数据源 {src} 已禁用，跳过 {len(items)} 条失败记录")
+            logger.warning(f"retry_failed_novels: 书源 {src} 已禁用，跳过 {len(items)} 条失败记录")
             skipped += len(items)
             continue
         if not registry.has_capability(src, SourceCapability.RETRY_FAILURE):
-            logger.warning(f"retry_failed_novels: 数据源 {src} 不支持重试，跳过 {len(items)} 条失败记录")
+            logger.warning(f"retry_failed_novels: 书源 {src} 不支持重试，跳过 {len(items)} 条失败记录")
             skipped += len(items)
             continue
         if src == SOURCE_PIXIV:

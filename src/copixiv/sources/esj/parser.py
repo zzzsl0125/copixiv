@@ -18,6 +18,7 @@ from copixiv.core.sources import (
 )
 
 DEFAULT_ESJ_BASE_URL = "https://www.esjzone.cc"
+ESJ_PLACEHOLDER_AUTHORS: frozenset[str] = frozenset({"", "佚名", "未知", "匿名", "-", "无", "無", "N/A", "None"})
 _ESJ_BASE_DOMAINS = ("esjzone.cc", "esjzone.one", "esjzone.me")
 _UTC_PLUS_8 = timezone(timedelta(hours=8))
 
@@ -32,6 +33,10 @@ _JINJING_RE = re.compile(r"<JinJing>(.*?)</JinJing>", re.DOTALL | re.IGNORECASE)
 _COUNT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([kKwW萬万])?")
 _DATETIME_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?")
 _TITLE_SUFFIX_RE = re.compile(r"\s*[-|]\s*ESJ\s*Zone\s*$", re.IGNORECASE)
+_DETAIL_HREF_RE = re.compile(r"/detail/(\d+)\.html")
+_BOOTPAG_BLOCK_RE = re.compile(r"bootpag\s*\(\s*\{(?P<body>.*?)\}\s*\)", re.DOTALL)
+_BOOTPAG_TOTAL_RE = re.compile(r"\btotal\s*:\s*(\d+)")
+_BOOTPAG_PAGE_RE = re.compile(r"\bpage\s*:\s*(\d+)")
 _ASCII_WS_RE = re.compile(r"[ \t\r\n\f\v]+")
 _MULTI_NL_RE = re.compile(r"\n{3,}")
 
@@ -70,6 +75,31 @@ _PARA_TAGS = frozenset({"p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "
 _LINE_BLOCK_TAGS = frozenset({"div", "li", "tr", "section", "article", "header", "footer"})
 _CHROME_TAGS = frozenset({"nav", "header", "footer"})
 _IGNORED_CONTENT_TAGS = frozenset({"script", "style"})
+
+
+@dataclass(frozen=True)
+class EsjBookCard:
+    """Book card summary parsed from an ESJZone list or tag search page."""
+
+    book_id: str
+    title: str
+    author_name: str = ""
+    is_r18: bool = False
+    word_count: int = 0
+    views: int = 0
+    likes: int = 0
+    chapter_count: int = 0
+    comment_count: int = 0
+    latest_chapter_url: str | None = None
+
+
+@dataclass(frozen=True)
+class EsjBookListPage:
+    """One paginated result page from an ESJZone list or tag search endpoint."""
+
+    items: tuple[EsjBookCard, ...]
+    page: int = 1
+    total_pages: int = 1
 
 
 @dataclass(frozen=True)
@@ -790,8 +820,240 @@ def parse_chapter(
     )
 
 
+class _BookListHTMLParser(HTMLParser):
+    """Stdlib HTMLParser extracting book cards from ESJZone list/tag pages."""
+
+    _ICON_METRIC_MAP: dict[str, str] = {
+        "icon-file-text": "word_count",
+        "icon-eye": "views",
+        "icon-heart": "likes",
+        "icon-feather": "chapter_count",
+        "icon-message-square": "comment_count",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._stack: list[_TagFrame] = []
+        self._card_depth = 0
+        self._badge_depth = 0
+        self._title_depth = 0
+        self._ep_depth = 0
+        self._author_depth = 0
+        self._other_depth = 0
+        self._col_depth = 0
+
+        self._seen_book_ids: set[str] = set()
+        self.cards: list[EsjBookCard] = []
+        self._reset_card()
+
+    def _reset_card(self) -> None:
+        self._card_book_id: str | None = None
+        self._card_title_attr: str = ""
+        self._card_title_parts: list[str] = []
+        self._card_author_parts: list[str] = []
+        self._card_badge_parts: list[str] = []
+        self._card_is_r18 = False
+        self._card_latest_url: str | None = None
+        self._card_metrics: dict[str, int] = {
+            "word_count": 0,
+            "views": 0,
+            "likes": 0,
+            "chapter_count": 0,
+            "comment_count": 0,
+        }
+        self._col_metric: str | None = None
+        self._col_parts: list[str] = []
+
+    @staticmethod
+    def _extract_detail_id(href: str) -> str | None:
+        match = _DETAIL_HREF_RE.search(href)
+        if not match:
+            return None
+        book_id = match.group(1)
+        return book_id if int(book_id) > 0 else None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = _attrs_dict(attrs)
+        classes = frozenset(attr_map.get("class", "").split())
+        id_ = attr_map.get("id", "").strip()
+
+        if tag in _VOID_TAGS:
+            return
+
+        self._stack.append(_TagFrame(tag=tag, classes=classes, id_=id_))
+
+        if self._card_depth == 0:
+            if tag == "div" and "card" in classes:
+                self._card_depth = 1
+                self._reset_card()
+                self._card_title_attr = attr_map.get("title", "").strip()
+            return
+
+        self._card_depth += 1
+
+        if tag == "a":
+            href = attr_map.get("href", "").strip()
+            if self._card_book_id is None and (self._title_depth > 0 or "card-img-tiles" in classes):
+                bid = self._extract_detail_id(href)
+                if bid is not None:
+                    self._card_book_id = bid
+            if self._ep_depth > 0 and self._card_latest_url is None and href:
+                self._card_latest_url = href
+
+        if self._badge_depth > 0:
+            self._badge_depth += 1
+        elif "product-badge" in classes:
+            self._badge_depth = 1
+            self._card_badge_parts.clear()
+
+        if self._title_depth > 0:
+            self._title_depth += 1
+        elif "card-title" in classes:
+            self._title_depth = 1
+            self._card_title_parts.clear()
+
+        if self._ep_depth > 0:
+            self._ep_depth += 1
+        elif "card-ep" in classes:
+            self._ep_depth = 1
+
+        if self._author_depth > 0:
+            self._author_depth += 1
+        elif "card-author" in classes:
+            self._author_depth = 1
+            self._card_author_parts.clear()
+
+        if self._other_depth > 0:
+            self._other_depth += 1
+        elif "card-other" in classes:
+            self._other_depth = 1
+
+        if self._col_depth > 0:
+            self._col_depth += 1
+            if tag == "i":
+                for cls in classes:
+                    metric = self._ICON_METRIC_MAP.get(cls)
+                    if metric is not None:
+                        self._col_metric = metric
+                        break
+        elif self._other_depth > 0 and "column" in classes:
+            self._col_depth = 1
+            self._col_metric = None
+            self._col_parts.clear()
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag not in _VOID_TAGS:
+            self.handle_endtag(tag)
+
+    def handle_data(self, data: str) -> None:
+        if self._card_depth == 0:
+            return
+        if self._badge_depth > 0:
+            self._card_badge_parts.append(data)
+        if self._title_depth > 0:
+            self._card_title_parts.append(data)
+        if self._author_depth > 0:
+            self._card_author_parts.append(data)
+        if self._col_depth > 0:
+            self._col_parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx].tag == tag:
+                while len(self._stack) > idx:
+                    self._stack.pop()
+                    self._exit_frame()
+                break
+
+    def _exit_frame(self) -> None:
+        if self._card_depth == 0:
+            return
+
+        if self._badge_depth > 0:
+            self._badge_depth -= 1
+            if self._badge_depth == 0:
+                badge_text = _normalize_inline_ws("".join(self._card_badge_parts)).lower()
+                if "18+" in badge_text or "r18" in badge_text:
+                    self._card_is_r18 = True
+
+        if self._title_depth > 0:
+            self._title_depth -= 1
+
+        if self._ep_depth > 0:
+            self._ep_depth -= 1
+
+        if self._author_depth > 0:
+            self._author_depth -= 1
+
+        if self._col_depth > 0:
+            self._col_depth -= 1
+            if self._col_depth == 0:
+                if self._col_metric is not None:
+                    self._card_metrics[self._col_metric] = parse_esj_count("".join(self._col_parts))
+                self._col_metric = None
+                self._col_parts.clear()
+
+        if self._other_depth > 0:
+            self._other_depth -= 1
+
+        self._card_depth -= 1
+        if self._card_depth == 0:
+            self._commit_card()
+
+    def _commit_card(self) -> None:
+        book_id = self._card_book_id
+        if not book_id or book_id in self._seen_book_ids:
+            self._reset_card()
+            return
+        self._seen_book_ids.add(book_id)
+        title = _normalize_inline_ws("".join(self._card_title_parts)) or self._card_title_attr or book_id
+        author_name = _normalize_inline_ws("".join(self._card_author_parts))
+        self.cards.append(
+            EsjBookCard(
+                book_id=book_id,
+                title=title,
+                author_name=author_name,
+                is_r18=self._card_is_r18,
+                word_count=self._card_metrics["word_count"],
+                views=self._card_metrics["views"],
+                likes=self._card_metrics["likes"],
+                chapter_count=self._card_metrics["chapter_count"],
+                comment_count=self._card_metrics["comment_count"],
+                latest_chapter_url=self._card_latest_url,
+            )
+        )
+        self._reset_card()
+
+
+def parse_book_list(html: str, *, page: int = 1) -> EsjBookListPage:
+    """Parse an ESJZone ``/list-*`` or ``/tags-*`` HTML page into book cards and pagination."""
+    parser = _BookListHTMLParser()
+    parser.feed(html)
+    parser.close()
+
+    parsed_page = max(1, int(page))
+    total_pages = parsed_page if parser.cards else 1
+    bootpag_match = _BOOTPAG_BLOCK_RE.search(html)
+    if bootpag_match:
+        body = bootpag_match.group("body")
+        if total_match := _BOOTPAG_TOTAL_RE.search(body):
+            total_pages = max(1, int(total_match.group(1)))
+        if page_match := _BOOTPAG_PAGE_RE.search(body):
+            parsed_page = max(1, int(page_match.group(1)))
+
+    return EsjBookListPage(
+        items=tuple(parser.cards),
+        page=parsed_page,
+        total_pages=total_pages,
+    )
+
+
 __all__ = [
     "DEFAULT_ESJ_BASE_URL",
+    "ESJ_PLACEHOLDER_AUTHORS",
+    "EsjBookCard",
+    "EsjBookListPage",
     "EsjParsedChapter",
     "build_esj_author_key",
     "extract_jinjing_token",
@@ -799,6 +1061,7 @@ __all__ = [
     "is_esj_host",
     "is_original_genre",
     "is_password_challenge_html",
+    "parse_book_list",
     "parse_book_outline",
     "parse_chapter",
     "parse_esj_count",

@@ -178,7 +178,7 @@ class SourceFetchRequest(BaseModel):
 
     source: str | None = None
     refs: list[str] = Field(min_length=1)
-    force: bool = False
+    force: bool | None = None
 
 
 class SourceFetchResponse(BaseModel):

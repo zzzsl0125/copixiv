@@ -2,9 +2,10 @@
 
 import asyncio
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, JsonValue, field_validator
 
 from copixiv.core.models import SOURCE_PIXIV, TaskResult
+from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.authors.service import delete_author
 from copixiv.features.failures.repo import FailedNovelRepository
 from copixiv.features.novels.use_cases.discovery import (
@@ -15,6 +16,7 @@ from copixiv.features.novels.use_cases.discovery import (
     fetch_special_follow_novels,
     retry_failed_novels,
 )
+from copixiv.features.system.service import resolve_failed_max_retries
 from copixiv.tasks.executor import TaskContext
 from copixiv.tasks.registry import register
 
@@ -33,8 +35,25 @@ class AuthorDeleteArgs(BaseModel):
     author_id: int
 
 
+_PIXIV_RANKING_MODES: tuple[JsonValue, ...] = (
+    {"value": "day_r18", "label": "日榜 R-18 (day_r18)"},
+    {"value": "week_r18", "label": "周榜 R-18 (week_r18)"},
+    {"value": "day_male_r18", "label": "男性向 R-18 (day_male_r18)"},
+    {"value": "day_female_r18", "label": "女性向 R-18 (day_female_r18)"},
+    {"value": "day", "label": "日榜 (day)"},
+    {"value": "week", "label": "周榜 (week)"},
+    {"value": "month", "label": "月榜 (month)"},
+    {"value": "day_male", "label": "男性向 (day_male)"},
+    {"value": "day_female", "label": "女性向 (day_female)"},
+)
+
+
 class NovelRankingArgs(BaseModel):
-    mode: str = "day_r18"
+    mode: str = Field(
+        default="day_r18",
+        description="Pixiv 排行榜模式",
+        json_schema_extra={"options": list(_PIXIV_RANKING_MODES)},
+    )
     days: int = 3
     force: bool = False
 
@@ -57,7 +76,7 @@ class FailedRetryArgs(BaseModel):
     )
     source: str | None = Field(
         default=None,
-        description="仅重试指定数据源（如 pixiv / esj；留空表示全部已启用源；自动拉取模式生效）",
+        description="仅重试指定书源（如 pixiv / esj；留空表示全部已启用源；自动拉取模式生效）",
     )
     limit: int | None = Field(
         default=None,
@@ -106,10 +125,28 @@ async def _failed_retry_timeout_sources(
 
     def _read_retryable_sources() -> tuple[str, ...]:
         with ctx.session_factory() as session:
-            rows = FailedNovelRepository(session).get_retryable_rows(limit=args.limit)
+            max_retries = resolve_failed_max_retries(session)
+            rows = FailedNovelRepository(session, max_retries=max_retries).get_retryable_rows(
+                limit=args.limit,
+            )
             return tuple(dict.fromkeys(r.source for r in rows if r.source))
 
     return await asyncio.to_thread(_read_retryable_sources)
+
+
+async def _special_follow_timeout_sources(
+    _args: object,
+    ctx: TaskContext,
+) -> tuple[str, ...]:
+    if ctx.session_factory is None:
+        return ()
+
+    def _read_follow_sources() -> tuple[str, ...]:
+        with ctx.session_factory() as session:
+            grouped = SQLAlchemyAuthorRepository(session).get_special_follow_authors_by_source()
+            return tuple(dict.fromkeys(grouped.keys()))
+
+    return await asyncio.to_thread(_read_follow_sources)
 
 
 @register(
@@ -174,9 +211,9 @@ async def author_delete(args: AuthorDeleteArgs, ctx: TaskContext) -> TaskResult:
 
 @register(
     "author_special_follow",
-    description="抓取特别关注的作者的新作",
+    description="抓取特别关注的作者的新作（支持 Pixiv 与 ESJZone）",
     lane="fetch",
-    source=SOURCE_PIXIV,
+    timeout_sources=_special_follow_timeout_sources,
 )
 async def author_special_follow(ctx: TaskContext) -> TaskResult:
     """Check for new novels from specially-followed authors."""
@@ -187,6 +224,7 @@ async def author_special_follow(ctx: TaskContext) -> TaskResult:
         image_downloader=ctx.image_downloader,
         source_registry=ctx.source_registry,
         source_service=ctx.source_service,
+        on_progress=ctx.report_progress,
     )
 
 

@@ -39,6 +39,7 @@ from copixiv.sources.esj import (
     parse_esj_datetime,
     parse_esj_ref,
 )
+from copixiv.sources.esj.parser import parse_book_list
 from copixiv.sources.http import SourceHttpManager
 from copixiv.sources.registry import SourceRegistry
 
@@ -129,6 +130,7 @@ def test_esj_manifest_and_protocol_conformance():
         {
             SourceCapability.FETCH_BY_REF,
             SourceCapability.SYNC_NOVEL,
+            SourceCapability.AUTHOR_FEED,
             SourceCapability.RETRY_FAILURE,
             SourceCapability.AUTH_POOL,
             SourceCapability.TEST_CONNECTION,
@@ -136,6 +138,7 @@ def test_esj_manifest_and_protocol_conformance():
     )
     assert m.shelf is not None
     assert m.shelf.section_id == "esj"
+    assert m.shelf.icon == "book-marked"
     assert m.shelf.keyword == "source:esj;"
     assert m.shelf.intake_action == "ref_fetch"
     assert [s.key for s in m.settings_schema] == [
@@ -993,3 +996,124 @@ def test_esj_on_reload_clears_cookies_on_reused_client():
     second_client = http_manager.get_client(SOURCE_ESJ)
     assert second_client is first_client
     assert len(second_client.cookies.jar) == 0
+
+
+_LIST_PAGE_HTML = """
+<div class="row">
+  <div class="col-lg-3 col-md-4 col-sm-6">
+    <div class="card" title="星際旅人">
+      <div class="product-badge top">18+</div>
+      <a class="card-img-tiles" href="/detail/1001.html"></a>
+      <div class="card-body">
+        <h5 class="card-title"><a href="/detail/1001.html">星際旅人</a></h5>
+        <div class="card-ep"><a href="/forum/1001/9001.html">第10話</a></div>
+        <div class="card-author"><i class="icon-pen-tool"></i> <a href="/tags/%E5%B1%B1%E7%94%B0/">山田</a></div>
+        <div class="card-other">
+          <div class="column"><i class="icon-file-text"></i> 12.5萬</div>
+          <div class="column"><i class="icon-eye"></i> 5.2k</div>
+          <div class="column"><i class="icon-heart"></i> 320</div>
+          <div class="column"><i class="icon-feather"></i> 18</div>
+          <div class="column"><i class="icon-message-square"></i> 42</div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-3 col-md-4 col-sm-6">
+    <div class="card">
+      <div class="card-body">
+        <h5 class="card-title"><a href="/detail/1002.html">普通日常</a></h5>
+        <div class="card-author"><a href="/tags/Other/">路人</a></div>
+        <div class="card-other">
+          <div class="column"><i class="icon-file-text"></i> 8000</div>
+          <div class="column"><i class="icon-heart"></i> 50</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+$('.pagination').bootpag({ total: 4, page: 1, maxVisible: 10 });
+</script>
+"""
+
+
+def test_parse_book_list_extracts_cards_metrics_and_pagination():
+    res = parse_book_list(_LIST_PAGE_HTML, page=1)
+    assert res.page == 1
+    assert res.total_pages == 4
+    assert len(res.items) == 2
+
+    first, second = res.items
+    assert first.book_id == "1001"
+    assert first.title == "星際旅人"
+    assert first.author_name == "山田"
+    assert first.is_r18 is True
+    assert first.word_count == 125_000
+    assert first.views == 5200
+    assert first.likes == 320
+    assert first.chapter_count == 18
+    assert first.comment_count == 42
+    assert first.latest_chapter_url == "/forum/1001/9001.html"
+
+    assert second.book_id == "1002"
+    assert second.title == "普通日常"
+    assert second.author_name == "路人"
+    assert second.is_r18 is False
+    assert second.word_count == 8000
+    assert second.likes == 50
+
+
+@pytest.mark.asyncio
+async def test_esj_plugin_fetch_list_author_books_and_feed():
+    http_manager = SourceHttpManager()
+    try:
+        plugin = EsjSourcePlugin(http_manager=http_manager, default_request_interval=0.0)
+        runtime = _make_runtime(base_url="https://www.esjzone.cc")
+
+        author_page_1 = """
+        <div class="card">
+          <h5 class="card-title"><a href="/detail/2001.html">山田一號</a></h5>
+          <div class="card-author"><a href="/tags/Yamada/">山田</a></div>
+          <div class="card-other"><div class="column"><i class="icon-heart"></i> 180</div></div>
+        </div>
+        <div class="card">
+          <h5 class="card-title"><a href="/detail/2002.html">誤中標籤的作品</a></h5>
+          <div class="card-author"><a href="/tags/Other/">別的作者</a></div>
+          <div class="card-other"><div class="column"><i class="icon-heart"></i> 999</div></div>
+        </div>
+        <script>$('.pagination').bootpag({ total: 2, page: 1 });</script>
+        """
+        author_page_2 = """
+        <div class="card">
+          <h5 class="card-title"><a href="/detail/2003.html">山田二號</a></h5>
+          <div class="card-author"><a href="/tags/Yamada/">山田</a></div>
+          <div class="card-other"><div class="column"><i class="icon-heart"></i> 95</div></div>
+        </div>
+        <script>$('.pagination').bootpag({ total: 2, page: 2 });</script>
+        """
+
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get("https://www.esjzone.cc/list-27/").mock(
+                return_value=httpx.Response(200, text=_LIST_PAGE_HTML)
+            )
+            list_res = await plugin.fetch_book_list(category=2, sort=7, page=1, runtime=runtime, credentials=())
+            assert [c.book_id for c in list_res.items] == ["1001", "1002"]
+
+            mock.get("https://www.esjzone.cc/tags-01/%E5%B1%B1%E7%94%B0/1.html").mock(
+                return_value=httpx.Response(200, text=author_page_1)
+            )
+            mock.get("https://www.esjzone.cc/tags-01/%E5%B1%B1%E7%94%B0/2.html").mock(
+                return_value=httpx.Response(200, text=author_page_2)
+            )
+
+            feed_ids = await plugin.fetch_author_feed(["name:山田", "uid:42", "name:佚名"], runtime, ())
+            assert feed_ids == ["2001", "2003"]
+
+            # EsjChallengeError during feed crawl propagates rather than being swallowed.
+            mock.get("https://www.esjzone.cc/tags-01/BlockedAuthor/1.html").mock(
+                return_value=httpx.Response(403, text='<div class="cf-turnstile"></div>')
+            )
+            with pytest.raises(EsjChallengeError):
+                await plugin.fetch_author_feed(["name:BlockedAuthor"], runtime, ())
+    finally:
+        await http_manager.aclose()

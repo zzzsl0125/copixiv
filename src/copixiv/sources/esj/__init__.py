@@ -15,6 +15,7 @@ from copixiv.sources.esj.client import (
 )
 from copixiv.sources.esj.parser import (
     DEFAULT_ESJ_BASE_URL,
+    ESJ_PLACEHOLDER_AUTHORS,
     EsjParsedChapter,
     build_esj_author_key,
     extract_jinjing_token,
@@ -32,6 +33,7 @@ from copixiv.sources.esj.plugin import EsjSourcePlugin
 
 __all__ = [
     "DEFAULT_ESJ_BASE_URL",
+    "ESJ_PLACEHOLDER_AUTHORS",
     "EsjChallengeError",
     "EsjClient",
     "EsjError",

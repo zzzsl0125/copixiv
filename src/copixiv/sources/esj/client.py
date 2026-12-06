@@ -7,7 +7,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TypeVar
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 from weakref import WeakKeyDictionary
 
 import httpx
@@ -29,6 +29,18 @@ _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 _PROFILE_NAME_RE = re.compile(r"""href=["'][^"']*/my/profile\?uid=(\d+)[^"']*["'][^>]*>([^<]+)<""")
+
+ESJ_CATEGORIES: frozenset[int] = frozenset({0, 1, 2, 3})
+ESJ_SORTS: frozenset[int] = frozenset(range(1, 9))
+
+
+def _validate_list_params(category: int, sort: int, page: int) -> None:
+    if category not in ESJ_CATEGORIES:
+        raise ValidationError("ESJ 分类仅支持 0（全部）/ 1（日轻）/ 2（原创）/ 3（韩轻）")
+    if sort not in ESJ_SORTS:
+        raise ValidationError("ESJ 排序仅支持 1 ~ 8（推荐 7=最多收藏、1=最新更新）")
+    if page < 1:
+        raise ValidationError("ESJ 页码必须大于等于 1")
 
 
 class EsjError(DomainError):
@@ -366,6 +378,50 @@ class EsjClient:
         resp = await self._send(client, runtime, "GET", url, headers=headers)
         return _check_response(resp, url=url)
 
+    async def fetch_list_html(
+        self,
+        *,
+        category: int = 2,
+        sort: int = 7,
+        page: int = 1,
+        runtime: SourceRuntimeConfig,
+        credentials: Sequence[SourceCredentialRecord],
+    ) -> str:
+        """Fetch raw HTML for an ESJZone ``/list-{category}{sort}/`` page."""
+        _validate_list_params(category, sort, page)
+        client = self._http_manager.get_client(SOURCE_ESJ)
+        base_url = resolve_esj_base_url(runtime)
+        _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
+        suffix = "" if page == 1 else f"{page}.html"
+        url = f"{base_url}/list-{category}{sort}/{suffix}"
+        headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
+        resp = await self._send(client, runtime, "GET", url, headers=headers)
+        return _check_response(resp, url=url)
+
+    async def fetch_tag_html(
+        self,
+        query: str,
+        *,
+        category: int = 0,
+        sort: int = 7,
+        page: int = 1,
+        runtime: SourceRuntimeConfig,
+        credentials: Sequence[SourceCredentialRecord],
+    ) -> str:
+        """Fetch raw HTML for an ESJZone ``/tags-{category}{sort}/{query}/{page}.html`` page."""
+        cleaned_query = (query or "").strip()
+        if not cleaned_query:
+            raise ValidationError("ESJ 标签/关键词/作者查询不能为空")
+        _validate_list_params(category, sort, page)
+        client = self._http_manager.get_client(SOURCE_ESJ)
+        base_url = resolve_esj_base_url(runtime)
+        _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
+        encoded = quote(cleaned_query, safe="")
+        url = f"{base_url}/tags-{category}{sort}/{encoded}/{page}.html"
+        headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
+        resp = await self._send(client, runtime, "GET", url, headers=headers)
+        return _check_response(resp, url=url)
+
     async def fetch_chapter_html(
         self,
         book_id: str,
@@ -525,6 +581,8 @@ class EsjClient:
 
 
 __all__ = [
+    "ESJ_CATEGORIES",
+    "ESJ_SORTS",
     "EsjChallengeError",
     "EsjClient",
     "EsjError",

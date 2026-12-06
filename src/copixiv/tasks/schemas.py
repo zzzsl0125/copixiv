@@ -104,6 +104,11 @@ class TaskHistoryListResponse(BaseModel):
 TaskArgType = Literal["string", "integer", "number", "boolean", "array"]
 
 
+class TaskArgumentOption(BaseModel):
+    value: Any
+    label: str
+
+
 class TaskArgumentField(BaseModel):
     name: str
     type: TaskArgType
@@ -111,6 +116,7 @@ class TaskArgumentField(BaseModel):
     nullable: bool = False
     default: Any = None
     description: str | None = None
+    options: list[TaskArgumentOption] | None = None
 
 
 class TaskMethod(BaseModel):

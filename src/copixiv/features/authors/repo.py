@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -13,6 +14,7 @@ from sqlalchemy import update as _update
 from sqlalchemy.orm import Session
 
 from copixiv.core.exceptions import NotFoundError
+from copixiv.core.models import SOURCE_ESJ
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
 from copixiv.db.base import model_to_dict
@@ -74,11 +76,92 @@ class SQLAlchemyAuthorRepository:
             ).scalar_one()
         )
 
-    def was_updated_today(self, author_id: int) -> bool:
+    def was_updated_today(
+        self,
+        author_id: int,
+        *,
+        cooldown_hours: int | None = None,
+    ) -> bool:
+        if cooldown_hours is not None and cooldown_hours <= 0:
+            return False
         author = self.session.get(models.Author, author_id)
         if author and author.last_update:
-            return (datetime.now(UTC) - author.last_update) < _AUTHOR_UPDATE_COOLDOWN
+            window = timedelta(hours=cooldown_hours) if cooldown_hours is not None else _AUTHOR_UPDATE_COOLDOWN
+            return (datetime.now(UTC) - author.last_update) < window
         return False
+
+    def list_by_source_and_name(self, source: str, author_name: str) -> list[models.Author]:
+        """Return authors matching *(source, author_name)* case-insensitively."""
+        cleaned = (author_name or "").strip().lower()
+        if not cleaned:
+            return []
+        stmt = (
+            _select(models.Author)
+            .where(
+                models.Author.source == source,
+                models.Author.author_name.isnot(None),
+                func.lower(func.trim(models.Author.author_name)) == cleaned,
+            )
+            .order_by(models.Author.author_id.asc())
+        )
+        return list(self.session.execute(stmt).scalars().all())
+
+    def find_updated_names_within(
+        self,
+        source: str,
+        author_names: Sequence[str],
+        cooldown_hours: int,
+    ) -> set[str]:
+        """Return normalized lowercase author names under *source* updated within *cooldown_hours*."""
+        if cooldown_hours <= 0:
+            return set()
+        normalized = list(
+            dict.fromkeys(
+                cleaned
+                for raw in author_names
+                if (cleaned := (raw or "").strip().lower())
+            )
+        )
+        if not normalized:
+            return set()
+        cutoff = datetime.now(UTC) - timedelta(hours=cooldown_hours)
+        norm_col = func.lower(func.trim(models.Author.author_name))
+        stmt = (
+            _select(norm_col)
+            .where(
+                models.Author.source == source,
+                models.Author.author_name.isnot(None),
+                models.Author.last_update.isnot(None),
+                models.Author.last_update >= cutoff,
+                norm_col.in_(normalized),
+            )
+            .distinct()
+        )
+        return {str(name) for name in self.session.execute(stmt).scalars().all() if name}
+
+    def was_any_updated_within(
+        self,
+        source: str,
+        author_name: str,
+        cooldown_hours: int,
+    ) -> bool:
+        """Return whether any matching author row for *(source, author_name)* is inside cooldown."""
+        return bool(self.find_updated_names_within(source, (author_name,), cooldown_hours))
+
+    def touch_last_update_by_source_name(self, source: str, author_name: str) -> None:
+        """Update ``last_update`` for all author rows matching *(source, author_name)*."""
+        cleaned = (author_name or "").strip().lower()
+        if not cleaned:
+            return
+        self.session.execute(
+            _update(models.Author)
+            .where(
+                models.Author.source == source,
+                models.Author.author_name.isnot(None),
+                func.lower(func.trim(models.Author.author_name)) == cleaned,
+            )
+            .values(last_update=datetime.now(UTC))
+        )
 
     def update_author_name(self, author_id: int, name: str) -> None:
         """Write *name* to the author row **and** normalise its novel rows.
@@ -216,6 +299,47 @@ class SQLAlchemyAuthorRepository:
             if source and source_key:
                 grouped.setdefault(str(source), []).append(str(source_key))
         return grouped
+
+    def get_special_follow_esj_targets(self) -> tuple[list[str], list[str]]:
+        """Return ``(author_names, existing_book_keys)`` for specially-followed ESJ authors."""
+        author_rows = self.session.execute(
+            _select(models.Author.author_id, models.Author.author_name)
+            .where(
+                models.Author.source == SOURCE_ESJ,
+                models.Author.is_special_follow == True,
+            )
+            .order_by(models.Author.author_id.asc())
+        ).all()
+        if not author_rows:
+            return [], []
+
+        author_ids = [int(row.author_id) for row in author_rows]
+        author_names: list[str] = []
+        seen_names: set[str] = set()
+        for _, raw_name in author_rows:
+            cleaned = (raw_name or "").strip()
+            lowered = cleaned.lower()
+            if cleaned and lowered not in seen_names:
+                seen_names.add(lowered)
+                author_names.append(cleaned)
+
+        book_keys: list[str] = []
+        seen_books: set[str] = set()
+        series_rows = self.session.execute(
+            _select(models.Series.source_key)
+            .where(
+                models.Series.source == SOURCE_ESJ,
+                models.Series.author_id.in_(author_ids),
+            )
+            .order_by(models.Series.series_id.desc())
+        ).scalars().all()
+        for raw_key in series_rows:
+            cleaned_key = (raw_key or "").strip()
+            if cleaned_key and cleaned_key not in seen_books:
+                seen_books.add(cleaned_key)
+                book_keys.append(cleaned_key)
+
+        return author_names, book_keys
 
     def toggle_special_follow(self, author_id: int) -> None:
         result = self.session.execute(

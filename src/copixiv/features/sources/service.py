@@ -301,9 +301,9 @@ class SourceService:
         """Return the registered plugin for *source* or raise ``ValidationError`` if unknown/disabled."""
         plugin = self.registry.get(source)
         if plugin is None:
-            raise ValidationError(f"未知数据源: {source}")
+            raise ValidationError(f"未知书源: {source}")
         if not self.is_enabled(source):
-            raise ValidationError(f"数据源 {plugin.manifest.display_name} 已禁用")
+            raise ValidationError(f"书源 {plugin.manifest.display_name} 已禁用")
         return plugin
 
     def get_runtime_config(
@@ -455,7 +455,7 @@ class SourceService:
         """Test connectivity for *source* using its committed config and credentials."""
         plugin = self._require_plugin(source)
         if not plugin.manifest.has_capability(SourceCapability.TEST_CONNECTION):
-            raise ValidationError(f"数据源 {plugin.manifest.display_name} 不支持连接测试")
+            raise ValidationError(f"书源 {plugin.manifest.display_name} 不支持连接测试")
 
         def _read(tx: SqlUnitOfWork) -> tuple[SourceRuntimeConfig, list[SourceCredentialRecord]]:
             repo = SQLAlchemySourceRepository(tx.session)
@@ -494,7 +494,7 @@ class SourceService:
             not plugin.manifest.has_capability(SourceCapability.AUTH_POOL)
             or not plugin.manifest.credential_kinds
         ):
-            raise ValidationError(f"数据源 {plugin.manifest.display_name} 不支持凭据管理")
+            raise ValidationError(f"书源 {plugin.manifest.display_name} 不支持凭据管理")
 
         kind_spec = _resolve_kind_spec(plugin, kind)
         cleaned_name = (name or "").strip()

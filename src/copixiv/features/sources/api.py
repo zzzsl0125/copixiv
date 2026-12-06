@@ -47,7 +47,7 @@ def fetch_by_refs(
     if preferred_source is not None:
         pref_plugin = source_service.require_enabled(preferred_source)
         if not pref_plugin.manifest.has_capability(SourceCapability.FETCH_BY_REF):
-            raise ValidationError(f"数据源 {pref_plugin.manifest.display_name} 不支持按引用抓取")
+            raise ValidationError(f"书源 {pref_plugin.manifest.display_name} 不支持按引用抓取")
 
     normalized_refs: list[str] = []
     resolved_sources: list[str] = []
@@ -59,7 +59,7 @@ def fetch_by_refs(
         if parsed.source not in checked_sources:
             plugin = source_service.require_enabled(parsed.source)
             if not plugin.manifest.has_capability(SourceCapability.FETCH_BY_REF):
-                raise ValidationError(f"数据源 {plugin.manifest.display_name} 不支持按引用抓取")
+                raise ValidationError(f"书源 {plugin.manifest.display_name} 不支持按引用抓取")
             checked_sources.add(parsed.source)
         resolved_sources.append(parsed.source)
         normalized_refs.append(parsed.normalized_ref or ref)

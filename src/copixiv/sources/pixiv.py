@@ -121,7 +121,7 @@ class PixivSourcePlugin(BaseSourcePlugin):
                 min_text=0,
                 order_by="id",
                 order_direction="DESC",
-                icon="sparkles",
+                icon="pixiv",
                 intake_action="ref_fetch",
                 intake_placeholder="粘贴 Pixiv 小说/系列链接或作品 ID（如 12345678）",
                 intake_button_text="抓取",

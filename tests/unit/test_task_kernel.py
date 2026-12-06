@@ -212,7 +212,7 @@ def test_task_context_guards():
 async def test_task_executor_success_failure_timeout_and_cancel(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    executor = TaskExecutor(session_factory=lambda: None, deps={})
+    executor = TaskExecutor(session_factory=None, deps={})
 
     async def _ok_task(args: _SampleArgs, ctx: TaskContext):
         del ctx
@@ -472,7 +472,7 @@ async def test_register_lane_timeout_and_notify_false(monkeypatch: pytest.Monkey
 
     recorder = _FakeRecorder()
     notifier = _FakeNotifier()
-    executor = TaskExecutor(session_factory=lambda: None, deps={})
+    executor = TaskExecutor(session_factory=None, deps={})
     await executor.run_and_record(spec, {}, 99, recorder=recorder, notifier=notifier)  # type: ignore[arg-type]
     assert [s for _, s, _ in recorder.updates] == ["running", "failed"]
     assert notifier.calls == []
@@ -506,7 +506,7 @@ async def test_task_executor_per_source_timeout_and_unlimited_override(
 
     recorder = _FakeRecorder()
     notifier = _FakeNotifier()
-    executor = TaskExecutor(session_factory=lambda: None, deps={"source_service": _FakeSourceService()})
+    executor = TaskExecutor(session_factory=None, deps={"source_service": _FakeSourceService()})
 
     # 1. Positive per-source timeout -> fails with resolved duration
     spec_esj = registry.TaskSpec(name="esj_slow", description="", func=_long_sleep_task, source="esj")
@@ -563,15 +563,37 @@ def test_describe_tasks_exposes_source_and_excludes_retired_tasks():
     assert described["source_fetch"]["source"] is None
     assert described["failed_retry"]["source"] is None
     assert described["check_epub"]["source"] is None
+    assert described["author_special_follow"]["source"] is None
     assert described["novel_follow"]["source"] == "pixiv"
+    assert described["esj_ranking"]["source"] == "esj"
+    assert described["esj_search"]["source"] == "esj"
+    assert described["esj_author_fetch"]["source"] == "esj"
+    assert described["esj_book_update"]["source"] == "esj"
     assert described["fix_series_index"]["source"] == "pixiv"
     assert described["fix_series_index"]["default_notify"] is False
     assert described["novel_follow"]["default_notify"] is True
 
+    esj_args = {a["name"]: a for a in described["esj_ranking"]["arguments"]}
+    assert esj_args["category"]["options"] == [
+        {"value": 0, "label": "全部 (0)"},
+        {"value": 1, "label": "日轻 (1)"},
+        {"value": 2, "label": "原创 (2)"},
+        {"value": 3, "label": "韩轻 (3)"},
+    ]
+    assert len(esj_args["sort"]["options"]) == 8
+
+    ranking_args = {a["name"]: a for a in described["novel_ranking"]["arguments"]}
+    assert any(o["value"] == "day_r18" for o in ranking_args["mode"]["options"])
+
+    fetch_args = {a["name"]: a for a in described["source_fetch"]["arguments"]}
+    assert fetch_args["force"]["type"] == "boolean"
+    assert fetch_args["force"]["nullable"] is True
+    assert fetch_args["force"]["default"] is None
+
 
 @pytest.mark.asyncio
 async def test_task_executor_notify_override():
-    executor = TaskExecutor(session_factory=lambda: None, deps={})
+    executor = TaskExecutor(session_factory=None, deps={})
 
     async def _ok_task(ctx: TaskContext):
         del ctx
