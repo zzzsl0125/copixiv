@@ -415,9 +415,7 @@ class RuntimeTelegramNotifier:
         """Send a live test message using explicit inputs (if non-masked) or stored snapshot."""
         _, stored_token, stored_chat_id = self.snapshot()
         cleaned_token = token.strip() if isinstance(token, str) else ""
-        eff_token = (
-            cleaned_token if cleaned_token and not is_masked_secret(cleaned_token) else stored_token
-        )
+        eff_token = cleaned_token if cleaned_token and not is_masked_secret(cleaned_token) else stored_token
         cleaned_chat_id = str(chat_id).strip() if chat_id is not None else ""
         eff_chat_id = cleaned_chat_id if cleaned_chat_id else stored_chat_id
 

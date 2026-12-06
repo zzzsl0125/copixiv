@@ -41,9 +41,7 @@ def _resolve_esj_plugin(
     source_service: Any | None,
 ) -> tuple[SourceRegistry | None, EsjSourcePlugin]:
     registry: SourceRegistry | None = (
-        getattr(source_service, "registry", None)
-        if source_service is not None
-        else None
+        getattr(source_service, "registry", None) if source_service is not None else None
     ) or source_registry
 
     plugin: Any | None = None
@@ -171,7 +169,9 @@ async def _ingest_esj_book_ids(
     )
 
 
-def _should_early_stop(page_items: Sequence[EsjBookCard], *, sort: int, min_like: int, min_words: int) -> bool:
+def _should_early_stop(
+    page_items: Sequence[EsjBookCard], *, sort: int, min_like: int, min_words: int
+) -> bool:
     if not page_items:
         return True
     if sort == 7 and min_like > 0 and all(card.likes < min_like for card in page_items):
@@ -289,7 +289,10 @@ async def _discover_esj_books(
             author_ids = [c.book_id for c in author_cards]
             # Preserve the seed book from the discovery page even if tag search omitted it.
             for card in matched_cards:
-                if card.author_name.strip().casefold() == author_name.casefold() and card.book_id not in author_ids:
+                if (
+                    card.author_name.strip().casefold() == author_name.casefold()
+                    and card.book_id not in author_ids
+                ):
                     author_ids.append(card.book_id)
             author_book_groups.append((author_name, author_ids))
             for bid in author_ids:
@@ -328,9 +331,7 @@ async def _discover_esj_books(
 
     # Only mark authors whose full discovered book list was attempted in this batch.
     completed_authors = [
-        name
-        for name, ids in author_book_groups
-        if ids and all(bid in selected_set for bid in ids)
+        name for name, ids in author_book_groups if ids and all(bid in selected_set for bid in ids)
     ]
     if completed_authors:
         uow = SqlUnitOfWork(session_factory)
@@ -502,7 +503,9 @@ async def fetch_esj_author_books(
             resolved_name = (row.get("author_name") or "").strip()
             if not resolved_name:
                 source_key = (row.get("source_key") or "").strip()
-                resolved_name = source_key.removeprefix("name:").strip() if source_key.startswith("name:") else ""
+                resolved_name = (
+                    source_key.removeprefix("name:").strip() if source_key.startswith("name:") else ""
+                )
             if not resolved_name:
                 raise ValidationError(f"ESJ 作者 #{parsed_id} 缺少作者名称，无法按作者页检索")
             author_name = resolved_name
@@ -610,9 +613,7 @@ async def update_esj_library_books(
             )
         else:
             stmt = (
-                select(Series.source_key)
-                .where(Series.source == SOURCE_ESJ)
-                .order_by(Series.series_id.desc())
+                select(Series.source_key).where(Series.source == SOURCE_ESJ).order_by(Series.series_id.desc())
             )
         if limit is not None and limit > 0:
             stmt = stmt.limit(limit)
@@ -620,7 +621,9 @@ async def update_esj_library_books(
 
     book_keys = await read_transaction(uow, _load_book_keys)
     if not book_keys:
-        empty_msg = "ESJ 追更: 书库中暂无收藏的 ESJ 书籍" if only_favourites else "ESJ 追更: 书库中暂无 ESJ 书籍"
+        empty_msg = (
+            "ESJ 追更: 书库中暂无收藏的 ESJ 书籍" if only_favourites else "ESJ 追更: 书库中暂无 ESJ 书籍"
+        )
         return TaskResult(summary=empty_msg)
 
     (

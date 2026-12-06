@@ -217,11 +217,7 @@ class _StubAuthorRepo:
     ) -> set[str]:
         del source, cooldown_hours
         cooldown_lower = {name.strip().lower() for name in self.cooldown_authors}
-        return {
-            cleaned
-            for raw in author_names
-            if (cleaned := raw.strip().lower()) in cooldown_lower
-        }
+        return {cleaned for raw in author_names if (cleaned := raw.strip().lower()) in cooldown_lower}
 
     def was_any_updated_within(self, source: str, author_name: str, cooldown_hours: int) -> bool:
         return bool(self.find_updated_names_within(source, (author_name,), cooldown_hours))
@@ -247,24 +243,36 @@ async def test_esj_ranking_filters_early_stops_and_expands_authors():
                 page=1,
                 total_pages=3,
                 items=(
-                    EsjBookCard("b1", "好作品A", author_name="作者甲", likes=250, word_count=50_000, is_r18=True),
-                    EsjBookCard("b2", "冷卻作者作品", author_name="作者乙", likes=300, word_count=60_000, is_r18=True),
-                    EsjBookCard("b3", "匿名好作品", author_name="佚名", likes=180, word_count=20_000, is_r18=True),
-                    EsjBookCard("b4", "字數太少", author_name="作者丙", likes=400, word_count=100, is_r18=True),
+                    EsjBookCard(
+                        "b1", "好作品A", author_name="作者甲", likes=250, word_count=50_000, is_r18=True
+                    ),
+                    EsjBookCard(
+                        "b2", "冷卻作者作品", author_name="作者乙", likes=300, word_count=60_000, is_r18=True
+                    ),
+                    EsjBookCard(
+                        "b3", "匿名好作品", author_name="佚名", likes=180, word_count=20_000, is_r18=True
+                    ),
+                    EsjBookCard(
+                        "b4", "字數太少", author_name="作者丙", likes=400, word_count=100, is_r18=True
+                    ),
                 ),
             ),
             2: EsjBookListPage(
                 page=2,
                 total_pages=3,
                 items=(
-                    EsjBookCard("b5", "低讚作品", author_name="作者丁", likes=10, word_count=80_000, is_r18=True),
+                    EsjBookCard(
+                        "b5", "低讚作品", author_name="作者丁", likes=10, word_count=80_000, is_r18=True
+                    ),
                 ),
             ),
             3: EsjBookListPage(
                 page=3,
                 total_pages=3,
                 items=(
-                    EsjBookCard("b6", "不應翻到此頁", author_name="作者戊", likes=1, word_count=90_000, is_r18=True),
+                    EsjBookCard(
+                        "b6", "不應翻到此頁", author_name="作者戊", likes=1, word_count=90_000, is_r18=True
+                    ),
                 ),
             ),
         },
@@ -501,7 +509,9 @@ async def test_special_follow_merges_pixiv_and_esj_authors_and_books():
             capabilities=frozenset({SourceCapability.AUTHOR_FEED}),
         )
 
-        async def fetch_author_feed(self, keys: Sequence[str], runtime: Any, creds: Any) -> list[dict[str, Any]]:
+        async def fetch_author_feed(
+            self, keys: Sequence[str], runtime: Any, creds: Any
+        ) -> list[dict[str, Any]]:
             del runtime, creds
             assert list(keys) == ["111"]
             return [{"id": 777}]

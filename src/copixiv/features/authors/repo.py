@@ -86,7 +86,9 @@ class SQLAlchemyAuthorRepository:
             return False
         author = self.session.get(models.Author, author_id)
         if author and author.last_update:
-            window = timedelta(hours=cooldown_hours) if cooldown_hours is not None else _AUTHOR_UPDATE_COOLDOWN
+            window = (
+                timedelta(hours=cooldown_hours) if cooldown_hours is not None else _AUTHOR_UPDATE_COOLDOWN
+            )
             return (datetime.now(UTC) - author.last_update) < window
         return False
 
@@ -116,11 +118,7 @@ class SQLAlchemyAuthorRepository:
         if cooldown_hours <= 0:
             return set()
         normalized = list(
-            dict.fromkeys(
-                cleaned
-                for raw in author_names
-                if (cleaned := (raw or "").strip().lower())
-            )
+            dict.fromkeys(cleaned for raw in author_names if (cleaned := (raw or "").strip().lower()))
         )
         if not normalized:
             return set()
@@ -325,14 +323,18 @@ class SQLAlchemyAuthorRepository:
 
         book_keys: list[str] = []
         seen_books: set[str] = set()
-        series_rows = self.session.execute(
-            _select(models.Series.source_key)
-            .where(
-                models.Series.source == SOURCE_ESJ,
-                models.Series.author_id.in_(author_ids),
+        series_rows = (
+            self.session.execute(
+                _select(models.Series.source_key)
+                .where(
+                    models.Series.source == SOURCE_ESJ,
+                    models.Series.author_id.in_(author_ids),
+                )
+                .order_by(models.Series.series_id.desc())
             )
-            .order_by(models.Series.series_id.desc())
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         for raw_key in series_rows:
             cleaned_key = (raw_key or "").strip()
             if cleaned_key and cleaned_key not in seen_books:

@@ -400,11 +400,17 @@ def test_series_folding_drilldown_id_redirect_and_actions(
         assert [c["id"] for c in esj_chapters] == [-21, -22]
         assert all(c["is_series"] is False and c["chapter_count"] == 1 for c in esj_chapters)
         assert esj_chapters[0]["external_url"] == "https://www.esjzone.cc/forum/500/21.html"
-        assert client.put("/api/sources/esj/config", json={"config": {"fold_series": True}}).status_code == 200
+        assert (
+            client.put("/api/sources/esj/config", json={"config": {"fold_series": True}}).status_code == 200
+        )
 
         # 1c. Enable fold_series=True on pixiv & local -> 4 folded books (903, 100, -12, -22)
-        assert client.put("/api/sources/pixiv/config", json={"config": {"fold_series": True}}).status_code == 200
-        assert client.put("/api/sources/local/config", json={"config": {"fold_series": True}}).status_code == 200
+        assert (
+            client.put("/api/sources/pixiv/config", json={"config": {"fold_series": True}}).status_code == 200
+        )
+        assert (
+            client.put("/api/sources/local/config", json={"config": {"fold_series": True}}).status_code == 200
+        )
 
         count_res = client.get("/api/novels/count")
         assert count_res.status_code == 200
@@ -553,7 +559,10 @@ def test_series_folding_drilldown_id_redirect_and_actions(
         assert not seeded["pixiv_dir"].exists()
 
         # 9. Toggle local fold_series back to False -> local chapters unfold into individual cards
-        assert client.put("/api/sources/local/config", json={"config": {"fold_series": False}}).status_code == 200
+        assert (
+            client.put("/api/sources/local/config", json={"config": {"fold_series": False}}).status_code
+            == 200
+        )
         local_unfolded = client.get(
             "/api/novels",
             params={"keyword": "source:local;", "order_by": "id", "order_direction": "ASC"},
@@ -669,7 +678,9 @@ def test_batch_expand_series_and_merge_export_zip(
         assert mixed_del.json() == {"matched": 3, "affected": 3}
 
         # 2. Enable fold_series=True on pixiv -> expand_series / merge_series now merge remaining Pixiv chapters
-        assert client.put("/api/sources/pixiv/config", json={"config": {"fold_series": True}}).status_code == 200
+        assert (
+            client.put("/api/sources/pixiv/config", json={"config": {"fold_series": True}}).status_code == 200
+        )
 
         # Preview with merge_series=True omits nested series folder in ZIP
         prev = client.post(

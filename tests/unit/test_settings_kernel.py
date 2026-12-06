@@ -359,7 +359,9 @@ async def test_runtime_telegram_notifier_reconfigure_send_and_test_message():
         # Network ConnectError redacts token
         with respx.mock(assert_all_called=True) as mock:
             mock.post(f"https://api.telegram.org/bot{token}/sendMessage").mock(
-                side_effect=httpx.ConnectError(f"failed reaching https://api.telegram.org/bot{token}/sendMessage")
+                side_effect=httpx.ConnectError(
+                    f"failed reaching https://api.telegram.org/bot{token}/sendMessage"
+                )
             )
             ok, msg, latency = await notifier.send_test_message()
             assert ok is False

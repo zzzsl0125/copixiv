@@ -319,9 +319,7 @@ class SQLAlchemyNovelWriteRepository:
         if not unique_ids:
             return []
         effective_folded = (
-            fetch_folded_sources(self.session)
-            if folded_sources is None
-            else frozenset(folded_sources)
+            fetch_folded_sources(self.session) if folded_sources is None else frozenset(folded_sources)
         )
         if not effective_folded:
             return unique_ids

@@ -18,7 +18,9 @@ from copixiv.core.sources import (
 )
 
 DEFAULT_ESJ_BASE_URL = "https://www.esjzone.cc"
-ESJ_PLACEHOLDER_AUTHORS: frozenset[str] = frozenset({"", "佚名", "未知", "匿名", "-", "无", "無", "N/A", "None"})
+ESJ_PLACEHOLDER_AUTHORS: frozenset[str] = frozenset(
+    {"", "佚名", "未知", "匿名", "-", "无", "無", "N/A", "None"}
+)
 _ESJ_BASE_DOMAINS = ("esjzone.cc", "esjzone.one", "esjzone.me")
 _UTC_PLUS_8 = timezone(timedelta(hours=8))
 

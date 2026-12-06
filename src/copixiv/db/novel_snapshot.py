@@ -71,11 +71,13 @@ def _slim_novel_select():
 
 
 def _slim_novel_with_series_source_select():
-    return _slim_novel_select().add_columns(
-        func.coalesce(models.Series.source, models.Novel.source)
-    ).outerjoin(
-        models.Series,
-        models.Series.series_id == models.Novel.series_id,
+    return (
+        _slim_novel_select()
+        .add_columns(func.coalesce(models.Series.source, models.Novel.source))
+        .outerjoin(
+            models.Series,
+            models.Series.series_id == models.Novel.series_id,
+        )
     )
 
 
@@ -375,9 +377,7 @@ def _fetch_series_sources_by_ids(
     for i in range(0, len(series_ids), chunk_size):
         chunk = list(series_ids[i : i + chunk_size])
         rows = session.execute(
-            select(models.Series.series_id, models.Series.source).where(
-                models.Series.series_id.in_(chunk)
-            )
+            select(models.Series.series_id, models.Series.source).where(models.Series.series_id.in_(chunk))
         ).all()
         for sid, src in rows:
             out[int(sid)] = str(src)
@@ -503,9 +503,7 @@ class PgSnapshotStore:
             folded_sources = fetch_folded_sources(session, self._default_fold_sources)
             unique_nids = sorted(pending.novel_ids)
             fetched_rows = (
-                _fetch_novel_rows_with_series_source_by_ids(session, unique_nids)
-                if unique_nids
-                else []
+                _fetch_novel_rows_with_series_source_by_ids(session, unique_nids) if unique_nids else []
             )
 
             individual_upserts: list[SlimNovelRecord] = []
@@ -529,7 +527,9 @@ class PgSnapshotStore:
 
             sorted_folded_sids = sorted(folded_affected_sids)
             sorted_delete_sids = sorted(delete_series_ids)
-            series_upserts = _fetch_folded_series_rows(session, sorted_folded_sids) if sorted_folded_sids else []
+            series_upserts = (
+                _fetch_folded_series_rows(session, sorted_folded_sids) if sorted_folded_sids else []
+            )
             upsert_rows = individual_upserts + series_upserts
             upserted_ids = {row[0] for row in upsert_rows}
             delete_ids = [nid for nid in unique_nids if nid not in upserted_ids]

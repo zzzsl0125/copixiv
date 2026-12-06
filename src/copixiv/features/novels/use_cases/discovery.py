@@ -258,7 +258,9 @@ async def fetch_special_follow_novels(
                 )
                 for idx, book_id in enumerate(target_books, start=1):
                     if on_progress is not None:
-                        await on_progress(f"特别关注 (ESJ)：正在检查第 {idx}/{len(target_books)} 本（{book_id}）…")
+                        await on_progress(
+                            f"特别关注 (ESJ)：正在检查第 {idx}/{len(target_books)} 本（{book_id}）…"
+                        )
                     try:
                         book_out = await ingestor.ingest_book(
                             SOURCE_ESJ,

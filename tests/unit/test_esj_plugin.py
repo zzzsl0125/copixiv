@@ -1096,7 +1096,9 @@ async def test_esj_plugin_fetch_list_author_books_and_feed():
             mock.get("https://www.esjzone.cc/list-27/").mock(
                 return_value=httpx.Response(200, text=_LIST_PAGE_HTML)
             )
-            list_res = await plugin.fetch_book_list(category=2, sort=7, page=1, runtime=runtime, credentials=())
+            list_res = await plugin.fetch_book_list(
+                category=2, sort=7, page=1, runtime=runtime, credentials=()
+            )
             assert [c.book_id for c in list_res.items] == ["1001", "1002"]
 
             mock.get("https://www.esjzone.cc/tags-01/%E5%B1%B1%E7%94%B0/1.html").mock(
