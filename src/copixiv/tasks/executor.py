@@ -19,6 +19,7 @@ from copixiv.db import models
 from copixiv.db.tx import run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.novels.ingest.asset_pipeline import NovelAssetPipeline
+from copixiv.features.system.service import resolve_default_task_timeout_sec
 from copixiv.log import capture_logs, logger
 from copixiv.pixiv.client import PixivClient
 from copixiv.storage.file_storage import FileStorage
@@ -191,7 +192,7 @@ class TaskHistoryRecorder:
 def _resolve_source_timeout(
     source_service: Any,
     sources: Sequence[str],
-    default_timeout: float,
+    default_timeout: float | None,
 ) -> float | None:
     """Resolve effective task timeout from source runtime configs (``<= 0`` means unlimited)."""
     if source_service is None or not sources:
@@ -202,7 +203,7 @@ def _resolve_source_timeout(
         try:
             runtime = source_service.get_runtime_config(raw_source)
         except Exception:  # noqa: BLE001
-            logger.exception("读取数据源 {} 运行配置失败，回退默认超时", raw_source)
+            logger.exception("读取书源 {} 运行配置失败，回退默认超时", raw_source)
             continue
         raw_val = runtime.values.get("task_timeout_sec")
         if raw_val is None or isinstance(raw_val, bool):
@@ -376,6 +377,16 @@ class TaskExecutor:
             http_manager=self._deps.get("http_manager"),
         )
 
+    def _resolve_default_timeout(self) -> float | None:
+        factory = self._session_factory
+        if factory is not None:
+            session = factory()
+            if session is not None:
+                with session:
+                    raw_val = resolve_default_task_timeout_sec(session)
+                    return float(raw_val) if raw_val > 0 else None
+        return float(self.TIMEOUT_SECONDS) if self.TIMEOUT_SECONDS > 0 else None
+
     async def _resolve_timeout(
         self,
         spec: TaskSpec,
@@ -384,13 +395,14 @@ class TaskExecutor:
     ) -> float | None:
         if spec.timeout is not None:
             return spec.timeout if spec.timeout > 0 else None
+        default_timeout = await asyncio.to_thread(self._resolve_default_timeout)
         if spec.timeout_sources is not None:
             raw_sources = spec.timeout_sources(args_obj, ctx)
             sources = await raw_sources if inspect.isawaitable(raw_sources) else raw_sources
-            return _resolve_source_timeout(ctx.source_service, sources, self.TIMEOUT_SECONDS)
+            return _resolve_source_timeout(ctx.source_service, sources, default_timeout)
         if spec.source is not None:
-            return _resolve_source_timeout(ctx.source_service, (spec.source,), self.TIMEOUT_SECONDS)
-        return self.TIMEOUT_SECONDS
+            return _resolve_source_timeout(ctx.source_service, (spec.source,), default_timeout)
+        return default_timeout
 
     async def _run_with_timeout(
         self,

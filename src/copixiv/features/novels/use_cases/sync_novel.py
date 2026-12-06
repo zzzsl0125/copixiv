@@ -126,7 +126,7 @@ async def sync_novel(
     if not can_sync:
         raise ValidationError(LOCAL_BOOK_HAS_NO_SOURCE)
     if source_service is not None and not source_service.is_enabled(novel_source):
-        raise ValidationError(f"数据源 {novel_source} 已禁用，无法同步")
+        raise ValidationError(f"书源 {novel_source} 已禁用，无法同步")
     if novel_source != SOURCE_PIXIV:
         ingestor = BookChapterIngestor(
             session_factory=uow.session_factory,

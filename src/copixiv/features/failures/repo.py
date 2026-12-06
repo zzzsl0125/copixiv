@@ -29,9 +29,9 @@ class FailedNovelRepository:
         "%not found%",
     )
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, *, max_retries: int = MAX_RETRIES):
         self.session = session
-        self._max_retries = MAX_RETRIES
+        self._max_retries = max(1, int(max_retries))
 
     def record(
         self,

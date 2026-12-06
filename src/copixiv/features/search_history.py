@@ -24,6 +24,7 @@ from copixiv.db.uow import SqlUnitOfWork
 from copixiv.deps import UowDep
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.series.repo import SQLAlchemySeriesRepository
+from copixiv.features.system.service import resolve_search_history_limit
 from copixiv.log import logger
 
 # ---------------------------------------------------------------------------
@@ -136,7 +137,7 @@ def _record_in_transaction(uow: SqlUnitOfWork, conditions: SearchConditions) -> 
                 if series:
                     display_value = series.get("series_name")
         history_repo.add_or_update(qtype, value, display_value)
-    history_repo.prune_old(keep=50)
+    history_repo.prune_old(keep=resolve_search_history_limit(uow.session))
 
 
 # ---------------------------------------------------------------------------
@@ -158,11 +159,15 @@ class SearchHistoryResponse(BaseModel):
 @router.get("", response_model=list[SearchHistoryResponse])
 def get_search_history(
     uow: UowDep,
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    limit: Annotated[int | None, Query(ge=1, le=200)] = None,
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
     with uow.begin(read_only=True):
-        rows = SQLAlchemySearchHistoryRepository(uow.session).get_all(limit=limit, offset=offset)
+        effective_limit = limit if limit is not None else resolve_search_history_limit(uow.session)
+        rows = SQLAlchemySearchHistoryRepository(uow.session).get_all(
+            limit=effective_limit,
+            offset=offset,
+        )
         return [SearchHistoryResponse.model_validate(row) for row in rows]
 
 

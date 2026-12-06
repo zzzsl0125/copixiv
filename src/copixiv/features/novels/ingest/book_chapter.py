@@ -35,6 +35,7 @@ from copixiv.features.failures.repo import FailedNovelRepository
 from copixiv.features.novels.ingest.pipeline import IngestOutcome
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
 from copixiv.features.sources.entity_resolver import EntityResolver, lock_local_ids
+from copixiv.features.system.service import resolve_failed_max_retries
 from copixiv.features.tags.resolver import TagAliasResolver
 from copixiv.log import logger
 from copixiv.sources.esj.client import EsjChallengeError
@@ -304,14 +305,14 @@ class BookChapterIngestor:
             plugin: SourcePlugin | None = self._source_service.require_enabled(source)
         else:
             if self._source_registry is None:
-                raise ValidationError(f"未配置数据源注册表，无法处理 {source}")
+                raise ValidationError(f"未配置书源注册表，无法处理 {source}")
             plugin = self._source_registry.get(source)
             if plugin is None:
-                raise ValidationError(f"未知数据源: {source}")
+                raise ValidationError(f"未知书源: {source}")
         assert plugin is not None
 
         if capability is not None and not plugin.manifest.has_capability(capability):
-            raise ValidationError(f"数据源 {plugin.manifest.display_name} 不支持该操作")
+            raise ValidationError(f"书源 {plugin.manifest.display_name} 不支持该操作")
         return plugin
 
     async def _load_runtime_and_creds(
@@ -416,7 +417,12 @@ class BookChapterIngestor:
                 for nid, skey, path, title in rows
             }
             skip_keys = (
-                set() if force else FailedNovelRepository(uw.session).get_skip_keys(source, target_keys)
+                set()
+                if force
+                else FailedNovelRepository(
+                    uw.session,
+                    max_retries=resolve_failed_max_retries(uw.session),
+                ).get_skip_keys(source, target_keys)
             )
             return existing_map, skip_keys
 
@@ -760,7 +766,7 @@ class BookChapterIngestor:
 
         chapter = await plugin.fetch_novel_for_sync(source_key, stored_path, runtime, creds)
         if chapter is None:
-            raise NotFoundError(f"小说 #{novel_id} 在数据源 {novel_source} 上不存在或不可访问")
+            raise NotFoundError(f"小说 #{novel_id} 在书源 {novel_source} 上不存在或不可访问")
 
         anchor: str | None = None
         saved_path: Path | None = None

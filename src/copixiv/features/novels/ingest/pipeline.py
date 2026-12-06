@@ -31,6 +31,7 @@ from copixiv.features.authors.service import collect_author_names, writeback_aut
 from copixiv.features.failures.repo import FailedNovelRepository
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.series.service import resolve_series_indices
+from copixiv.features.system.service import resolve_failed_max_retries
 from copixiv.log import logger
 
 from .asset_pipeline import AssetBatch
@@ -371,7 +372,10 @@ def _plan_round(
             novels,
             uow,
             force=force,
-            failed_repo=FailedNovelRepository(uow.session),
+            failed_repo=FailedNovelRepository(
+                uow.session,
+                max_retries=resolve_failed_max_retries(uow.session),
+            ),
         )
         need_set = set(download_ids)
         series_ids = {

@@ -19,6 +19,7 @@ from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.failures.repo import FailedNovelRepository
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
+from copixiv.features.system.service import resolve_epub_stale_days
 from copixiv.log import logger
 from copixiv.sources.local import LocalSourcePlugin
 from copixiv.sources.pixiv import PixivSourcePlugin
@@ -49,6 +50,10 @@ async def reconcile_epub_status(
     """Synchronise ``has_epub`` status with actual files on disk."""
     started = time.monotonic()
     registry = source_registry or _default_registry()
+    stale_days = await read_transaction(
+        uow,
+        lambda uw: resolve_epub_stale_days(uw.session),
+    )
 
     async def _page(after_id: int | None) -> list:
         return await read_transaction(
@@ -92,7 +97,13 @@ async def reconcile_epub_status(
                 c_enable,
                 c_pending,
                 c_missing,
-            ) = await asyncio.to_thread(_sweep, chunk, examined, source_registry=registry)
+            ) = await asyncio.to_thread(
+                _sweep,
+                chunk,
+                examined,
+                source_registry=registry,
+                stale_days=stale_days,
+            )
             examined += len(chunk)
             pending_count += len(c_pending)
             for ids, status, key, clear_failures in (
@@ -141,6 +152,7 @@ def _sweep(
     offset: int = 0,
     *,
     source_registry: SourceRegistry | None = None,
+    stale_days: int = _STALE_DAYS,
 ) -> tuple[list[int], list[int], list[int], list[int], list[int], list[int]]:
     """Classify *rows* against the files on disk (runs in a worker thread)."""
     registry = source_registry or _default_registry()
@@ -205,7 +217,7 @@ def _sweep(
                 no_image_ids.append(novel_id)
             elif canonical is None:
                 revert_ids.append(novel_id)
-            elif _no_images_ever_and_stale(txt_path, novel_id):
+            elif _no_images_ever_and_stale(txt_path, novel_id, stale_days=stale_days):
                 no_image_ids.append(novel_id)
             else:
                 revert_ids.append(novel_id)
@@ -223,7 +235,7 @@ def _sweep(
 
         if status == EpubStatus.PENDING:
             if not epub_ok:
-                if canonical is False or _no_images_ever_and_stale(txt_path, novel_id):
+                if canonical is False or _no_images_ever_and_stale(txt_path, novel_id, stale_days=stale_days):
                     no_image_ids.append(novel_id)
                 else:
                     pending_ids.append(novel_id)
@@ -233,7 +245,7 @@ def _sweep(
                 pending_ids.append(novel_id)
             elif epub_complete:
                 completed_ids.append(novel_id)
-            elif _no_images_ever_and_stale(txt_path, novel_id):
+            elif _no_images_ever_and_stale(txt_path, novel_id, stale_days=stale_days):
                 # ORDER IS LOAD-BEARING: must stay *after* epub_complete.
                 no_image_ids.append(novel_id)
             else:
@@ -276,7 +288,12 @@ def _scan_placeholder(txt_path: Path) -> bool | None:
     return False
 
 
-def _no_images_ever_and_stale(txt_path: Path, novel_id: int) -> bool:
+def _no_images_ever_and_stale(
+    txt_path: Path,
+    novel_id: int,
+    *,
+    stale_days: int = _STALE_DAYS,
+) -> bool:
     """True when no image file was ever downloaded and the last attempt is stale."""
     if assets.has_illustration_assets(txt_path.parent, novel_id):
         return False
@@ -284,7 +301,7 @@ def _no_images_ever_and_stale(txt_path: Path, novel_id: int) -> bool:
         age_days = (time.time() - txt_path.stat().st_mtime) / 86400
     except OSError:
         return False
-    return age_days > _STALE_DAYS
+    return age_days > stale_days
 
 
 __all__ = [

@@ -105,8 +105,21 @@ def test_get_system_config_returns_defaults_and_runtime_info(
         assert body["telegram_chat_id"] == ""
         assert body["default_min_like"] == DEFAULT_BROWSE_MIN_LIKE == 500
         assert body["default_min_text"] == DEFAULT_BROWSE_MIN_TEXT == 3000
+        assert body["like_filter_tiers"] == [
+            {"value": 500, "color": "#bbf7d0"},
+            {"value": 2500, "color": "#fef08a"},
+            {"value": 5000, "color": "#fecaca"},
+        ]
+        assert body["text_filter_tiers"] == [3000, 10000, 30000]
         assert body["default_order_by"] == DEFAULT_BROWSE_ORDER_BY == "random"
         assert body["default_page_size"] == DEFAULT_BROWSE_PAGE_SIZE == 30
+        assert body["default_export_format"] == "txt"
+        assert body["export_retention_hours"] == 24
+        assert body["search_history_limit"] == 50
+        assert body["failed_max_retries"] == 3
+        assert body["author_update_cooldown_hours"] == 23
+        assert body["default_task_timeout_sec"] == 1800
+        assert body["epub_stale_days"] == 7
 
         runtime = body["runtime_info"]
         assert runtime["download_dir"] == str(tmp_path / "download")
@@ -115,6 +128,9 @@ def test_get_system_config_returns_defaults_and_runtime_info(
         assert runtime["api_key_enabled"] is False
         assert "Pixiv" in runtime["inheriting_proxy_sources"]
         assert "ESJZone" not in runtime["inheriting_proxy_sources"]
+        assert isinstance(runtime["allowed_hosts"], list)
+        assert "Pixiv" in runtime["enabled_sources"]
+        assert "本地上传" in runtime["enabled_sources"]
 
     # When API key is enabled, runtime_info reflects it and endpoints require X-API-Key
     authed_app = make_test_app(committed_session_factory, tmp_path, api_key="sys-secret")
@@ -562,6 +578,7 @@ def test_browse_defaults_persistence_and_validation(
             {"default_min_text": BROWSE_MIN_TEXT_MAX + 1},
             {"default_page_size": BROWSE_PAGE_SIZE_MIN - 1},
             {"default_page_size": BROWSE_PAGE_SIZE_MAX + 1},
+            {"failed_max_retries": 99},
         ):
             res = client.put("/api/system/config", json=invalid_payload)
             assert res.status_code == 400
@@ -598,6 +615,13 @@ def test_system_settings_persist_across_restart_overriding_yaml(
                 "default_min_text": 4444,
                 "default_order_by": "like",
                 "default_page_size": 60,
+                "default_export_format": "prefer_epub",
+                "export_retention_hours": 48,
+                "search_history_limit": 80,
+                "failed_max_retries": 5,
+                "author_update_cooldown_hours": 12,
+                "default_task_timeout_sec": 3600,
+                "epub_stale_days": 14,
             },
         )
         assert upd.status_code == 200
@@ -622,3 +646,99 @@ def test_system_settings_persist_across_restart_overriding_yaml(
         assert body["default_min_text"] == 4444
         assert body["default_order_by"] == "like"
         assert body["default_page_size"] == 60
+        assert body["default_export_format"] == "prefer_epub"
+        assert body["export_retention_hours"] == 48
+        assert body["search_history_limit"] == 80
+        assert body["failed_max_retries"] == 5
+        assert body["author_update_cooldown_hours"] == 12
+        assert body["default_task_timeout_sec"] == 3600
+        assert body["epub_stale_days"] == 14
+
+
+def test_filter_tiers_update_cascade_and_validation(
+    committed_session_factory,
+    tmp_path: Path,
+):
+    app1 = make_test_app(committed_session_factory, tmp_path)
+    with TestClient(app1, base_url="http://localhost") as client:
+        # Preserves default_min_like=500 when 500 remains in the updated like_filter_tiers
+        res1 = client.put(
+            "/api/system/config",
+            json={
+                "like_filter_tiers": [
+                    {"value": 3000, "color": "#ABC"},
+                    {"value": 500, "color": "#BBF7D0"},
+                ],
+                "text_filter_tiers": [20000, 3000],
+            },
+        )
+        assert res1.status_code == 200
+        body1 = res1.json()
+        assert body1["like_filter_tiers"] == [
+            {"value": 500, "color": "#bbf7d0"},
+            {"value": 3000, "color": "#aabbcc"},
+        ]
+        assert body1["text_filter_tiers"] == [3000, 20000]
+        assert body1["default_min_like"] == 500
+        assert body1["default_min_text"] == 3000
+
+        # Cascades default_min_like and default_min_text to 0 when old defaults are dropped
+        res2 = client.put(
+            "/api/system/config",
+            json={
+                "like_filter_tiers": [
+                    {"value": 1000, "color": "#112233"},
+                    {"value": 4000, "color": "#445566"},
+                ],
+                "text_filter_tiers": [5000, 15000],
+            },
+        )
+        assert res2.status_code == 200
+        body2 = res2.json()
+        assert body2["like_filter_tiers"] == [
+            {"value": 1000, "color": "#112233"},
+            {"value": 4000, "color": "#445566"},
+        ]
+        assert body2["text_filter_tiers"] == [5000, 15000]
+        assert body2["default_min_like"] == 0
+        assert body2["default_min_text"] == 0
+
+        # Invalid payloads rejected with 400
+        for bad_payload in (
+            {"like_filter_tiers": []},
+            {
+                "like_filter_tiers": [
+                    {"value": 100, "color": "#111"},
+                    {"value": 200, "color": "#222"},
+                    {"value": 300, "color": "#333"},
+                    {"value": 400, "color": "#444"},
+                    {"value": 500, "color": "#555"},
+                ]
+            },
+            {"like_filter_tiers": [{"value": 0, "color": "#bbf7d0"}]},
+            {
+                "like_filter_tiers": [
+                    {"value": 500, "color": "#bbf7d0"},
+                    {"value": 500, "color": "#fef08a"},
+                ]
+            },
+            {"like_filter_tiers": [{"value": 500, "color": "green"}]},
+            {"text_filter_tiers": []},
+            {"text_filter_tiers": [100, 200, 300, 400, 500]},
+            {"text_filter_tiers": [0, 3000]},
+            {"text_filter_tiers": [3000, 3000]},
+        ):
+            bad_res = client.put("/api/system/config", json=bad_payload)
+            assert bad_res.status_code == 400
+
+    # Persists across app restart
+    app2 = make_test_app(committed_session_factory, tmp_path)
+    with TestClient(app2, base_url="http://localhost") as client2:
+        fetched = client2.get("/api/system/config").json()
+        assert fetched["like_filter_tiers"] == [
+            {"value": 1000, "color": "#112233"},
+            {"value": 4000, "color": "#445566"},
+        ]
+        assert fetched["text_filter_tiers"] == [5000, 15000]
+        assert fetched["default_min_like"] == 0
+        assert fetched["default_min_text"] == 0

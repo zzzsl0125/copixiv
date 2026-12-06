@@ -21,6 +21,7 @@ from copixiv.db.novel_snapshot import fetch_folded_sources
 from copixiv.db.tx import read_transaction
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
 from copixiv.features.novels.use_cases.batch_operations import BATCH_ID_CHUNK_SIZE
+from copixiv.features.system.service import resolve_export_retention_hours
 from copixiv.log import logger
 from copixiv.storage.epub.series_builder import SeriesBookSpec, SeriesChapterSource
 from copixiv.storage.orphan_cleanup import EXPORT_FILE_PREFIX
@@ -67,8 +68,13 @@ async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
     if ctx.task_id is None:
         raise ValidationError("导出任务缺少 task_id，无法生成可下载的文件")
 
+    retention_hours = (
+        await read_transaction(ctx.uow, lambda uw: resolve_export_retention_hours(uw.session))
+        if ctx.uow is not None
+        else 24
+    )
     export_dir = Path(ctx.require_file_storage().download_dir)
-    await asyncio.to_thread(_prepare_export_dir, export_dir)
+    await asyncio.to_thread(_prepare_export_dir, export_dir, max_age_seconds=retention_hours * 3600)
 
     await ctx.report_progress("批量导出进行中：收集小说信息…")
 
@@ -255,17 +261,25 @@ def _build_series_export_entry(
     )
 
 
-def _prepare_export_dir(export_dir: Path) -> None:
+def _prepare_export_dir(
+    export_dir: Path,
+    *,
+    max_age_seconds: int = _EXPORT_MAX_AGE_SECONDS,
+) -> None:
     export_dir.mkdir(parents=True, exist_ok=True)
-    _sweep_old_exports(export_dir)
+    _sweep_old_exports(export_dir, max_age_seconds=max_age_seconds)
 
 
-def _sweep_old_exports(export_dir: Path) -> None:
-    """Delete export files older than 24h so the download dir never fills up."""
+def _sweep_old_exports(
+    export_dir: Path,
+    *,
+    max_age_seconds: int = _EXPORT_MAX_AGE_SECONDS,
+) -> None:
+    """Delete export files older than *max_age_seconds* so the download dir never fills up."""
     now = time.time()
     for p in export_dir.glob(f"{EXPORT_FILE_PREFIX}*.zip"):
         try:
-            if now - p.stat().st_mtime > _EXPORT_MAX_AGE_SECONDS:
+            if now - p.stat().st_mtime > max_age_seconds:
                 p.unlink(missing_ok=True)
         except OSError:
             logger.exception("清理旧导出文件失败: {}", p)

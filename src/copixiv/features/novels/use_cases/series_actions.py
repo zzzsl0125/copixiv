@@ -241,9 +241,9 @@ async def sync_series(
         else source == SOURCE_PIXIV
     )
     if not can_sync:
-        raise ValidationError("本地或该数据源的系列不支持同步")
+        raise ValidationError("本地或该书源的系列不支持同步")
     if source_service is not None and not source_service.is_enabled(source):
-        raise ValidationError(f"数据源 {source} 已禁用，无法同步")
+        raise ValidationError(f"书源 {source} 已禁用，无法同步")
 
     storage = file_storage or FileStorage(download_dir)
 
