@@ -2,7 +2,14 @@ import { computed } from 'vue'
 import { type QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { getApiErrorMessage, queryKeys, systemApi } from '../api'
 import { DEFAULT_BROWSE_DEFAULTS, type BrowseDefaults } from '../config'
+import {
+  DEFAULT_LIKE_TIERS,
+  DEFAULT_TEXT_TIERS,
+  resolveLikeTiers,
+  resolveTextTiers,
+} from '../lib/filterTiers'
 import type {
+  LikeFilterTier,
   SystemConfig,
   SystemConfigUpdate,
   TelegramTestRequest,
@@ -35,6 +42,8 @@ export function useSystem() {
     return {
       systemConfig: computed<SystemConfig | null>(() => null),
       browseDefaults: computed<BrowseDefaults>(() => DEFAULT_BROWSE_DEFAULTS),
+      likeTiers: computed<readonly LikeFilterTier[]>(() => DEFAULT_LIKE_TIERS),
+      textTiers: computed<readonly number[]>(() => DEFAULT_TEXT_TIERS),
       loading: computed(() => false),
       error: computed<string | null>(() => null),
       reload: async (): Promise<SystemConfig | null> => null,
@@ -57,6 +66,8 @@ export function useSystem() {
 
   const systemConfig = computed<SystemConfig | null>(() => query.data.value ?? null)
   const browseDefaults = computed<BrowseDefaults>(() => resolveBrowseDefaults(systemConfig.value))
+  const likeTiers = computed<readonly LikeFilterTier[]>(() => resolveLikeTiers(systemConfig.value))
+  const textTiers = computed<readonly number[]>(() => resolveTextTiers(systemConfig.value))
   const loading = computed(() => query.isPending.value)
   const error = computed<string | null>(() =>
     query.error.value ? getApiErrorMessage(query.error.value, '获取系统配置失败') : null,
@@ -85,6 +96,8 @@ export function useSystem() {
   return {
     systemConfig,
     browseDefaults,
+    likeTiers,
+    textTiers,
     loading,
     error,
     reload,

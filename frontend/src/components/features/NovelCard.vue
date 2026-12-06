@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useSources } from '../../composables/useSources'
+import { DEFAULT_LIKE_TIERS, hexToRgba, matchLikeTier } from '../../lib/filterTiers'
 import { formatNumber } from '../../lib/utils'
-import type { Novel, TagPreference } from '../../types'
+import type { LikeFilterTier, Novel, TagPreference } from '../../types'
 
 export interface NovelStateChange {
   id: number
@@ -15,6 +16,7 @@ const props = defineProps<{
   novel: Novel
   isActive: boolean
   tagPreferenceMap?: ReadonlyMap<string, TagPreference['preference']>
+  likeTiers?: readonly LikeFilterTier[]
   batchMode?: boolean
   batchSelected?: boolean
 }>()
@@ -109,15 +111,27 @@ const handleAuthorClick = (e: Event) => {
   emit('search', 'author', props.novel.author_id)
 }
 
+const matchedLikeTier = computed(() =>
+  matchLikeTier(props.novel.like || 0, props.likeTiers ?? DEFAULT_LIKE_TIERS),
+)
+
 const likeBorderClass = computed(() => {
   if (props.batchMode && props.batchSelected) {
     return 'ring-2 ring-blue-400 border-transparent shadow-[0_0_15px_rgba(59,130,246,0.25)]'
   }
-  const likes = props.novel.like || 0
-  if (likes >= 5000) return 'ring-2 ring-red-200 border-transparent shadow-[0_0_15px_rgba(239,68,68,0.15)]'
-  if (likes >= 2500) return 'ring-2 ring-yellow-200 border-transparent shadow-[0_0_15px_rgba(234,179,8,0.15)]'
-  if (likes >= 500) return 'ring-2 ring-green-200 border-transparent shadow-[0_0_15px_rgba(59,130,246,0.15)]'
+  if (matchedLikeTier.value) {
+    return 'ring-2 ring-[var(--like-ring-color)] border-transparent shadow-[0_0_15px_var(--like-glow-color)]'
+  }
   return 'border-gray-100'
+})
+
+const likeBorderStyle = computed<Record<string, string> | undefined>(() => {
+  if (props.batchMode && props.batchSelected) return undefined
+  if (!matchedLikeTier.value) return undefined
+  return {
+    '--like-ring-color': matchedLikeTier.value.color,
+    '--like-glow-color': hexToRgba(matchedLikeTier.value.color, 0.45),
+  }
 })
 
 const normalizedTagPreferenceMap = computed(() => {
@@ -143,6 +157,7 @@ const getTagClass = (tag: string) => {
   <div
     class="relative group bg-white rounded-xl shadow-sm hover:shadow-xl duration-300 transition-[box-shadow,border-color] overflow-hidden flex flex-col border cursor-pointer"
     :class="likeBorderClass"
+    :style="likeBorderStyle"
     @click="handleCardClick"
   >
     <button

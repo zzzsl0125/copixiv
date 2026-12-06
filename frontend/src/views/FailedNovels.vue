@@ -4,7 +4,7 @@ import { type InfiniteData, useInfiniteQuery, useQueryClient } from '@tanstack/v
 import { AlertTriangle, ExternalLink, RefreshCw, RotateCcw } from '@lucide/vue'
 import type { FailedNovel, FailedNovelListResponse } from '../types'
 import { FAILED_NOVELS_PAGE_SIZE, failedNovelApi, getApiErrorMessage, queryKeys } from '../api'
-import { useConfirm, useToast } from '../composables'
+import { useConfirm, useSystem, useToast } from '../composables'
 import { useSources } from '../composables/useSources'
 import PageHeader from '../components/features/PageHeader.vue'
 import EmptyState from '../components/ui/EmptyState.vue'
@@ -17,6 +17,7 @@ const toast = useToast()
 const { confirm } = useConfirm()
 const queryClient = useQueryClient()
 const { getBadge } = useSources()
+const { systemConfig } = useSystem()
 
 const retryingIds = ref<Set<number>>(new Set())
 const retryingAll = ref(false)
@@ -54,7 +55,7 @@ const loadError = computed(() =>
   listQuery.error.value ? getApiErrorMessage(listQuery.error.value, '加载失败记录失败') : null,
 )
 
-const failedTimesCutoff = 3 // 与后端 MAX_RETRIES 一致：达到后自动跳过
+const failedTimesCutoff = computed(() => systemConfig.value?.failed_max_retries ?? 3) // 与后端 failed_max_retries 一致：达到后自动跳过
 const anyRetrying = computed(() => retryingAll.value || retryingIds.value.size > 0)
 
 const itemKeyLabel = (item: FailedNovel): string =>

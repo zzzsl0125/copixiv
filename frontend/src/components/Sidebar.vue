@@ -1,25 +1,32 @@
 <script setup lang="ts">
-import { computed, type Component } from 'vue'
+import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   AlertTriangle,
-  BookOpen,
+  ArrowDown,
+  ArrowUp,
+  CalendarClock,
+  Clock,
   Compass,
-  Database,
-  Globe,
+  FileText,
   Heart,
+  Library,
   ListChecks,
-  Settings,
+  RotateCcw,
+  Shuffle,
   SlidersHorizontal,
-  Sparkles,
   Star,
-  Upload,
+  Tags,
 } from '@lucide/vue'
 import type { SectionId } from '../config'
 import type { NovelFilters } from '../types'
 import type { SourceShelfDef } from '../types/sources'
-import { useNovelQueryState, useNovelShellState } from '../composables'
+import { useNovelQueryState, useNovelShellState, useSystem } from '../composables'
 import { useSources } from '../composables/useSources'
+import { buildLikeFilterOptions, buildTextFilterOptions } from '../lib/filterTiers'
+import { getShelfIcon } from './icons/sourceIcons'
+import SidebarNavGroup from './ui/SidebarNavGroup.vue'
+import SteppedFilterBar from './ui/SteppedFilterBar.vue'
 
 defineProps<{
   isOpen: boolean
@@ -35,17 +42,36 @@ const { filters, activeSection, navigateToSection, navigateToShelf, updateFilter
   useNovelQueryState()
 const { isBatchMode, isInCollectionView, enterBatchMode, toggleBatchMode } = useNovelShellState()
 const { shelves } = useSources()
+const { likeTiers, textTiers } = useSystem()
+
+const browseExpanded = ref(true)
+const shelvesExpanded = ref(true)
+const configExpanded = ref(false)
+const otherExpanded = ref(false)
 
 const isNovelsRoute = computed(() => route.path === '/')
 const currentKeyword = computed(() => filters.value.keyword.trim())
 
-const SHELF_ICONS: Record<string, Component> = {
-  sparkles: Sparkles,
-  globe: Globe,
-  upload: Upload,
-  book: BookOpen,
-}
-const getShelfIcon = (icon: string): Component => SHELF_ICONS[icon] ?? BookOpen
+const isBrowseRouteActive = computed(
+  () =>
+    isNovelsRoute.value &&
+    (activeSection.value === 'novels' ||
+      activeSection.value === 'favourites' ||
+      activeSection.value === 'special_follow'),
+)
+const isShelfRouteActive = computed(
+  () =>
+    isNovelsRoute.value &&
+    shelves.value.some((entry) => currentKeyword.value === entry.shelf.keyword.trim()),
+)
+const CONFIG_PATHS = new Set(['/sources', '/tasks', '/tag-management', '/settings'])
+const isConfigRouteActive = computed(() => CONFIG_PATHS.has(route.path))
+const isOtherActive = computed(
+  () => route.path === '/failed-novels' || (isNovelsRoute.value && isBatchMode.value),
+)
+
+const minLikeOptions = computed(() => buildLikeFilterOptions(likeTiers.value))
+const minTextOptions = computed(() => buildTextFilterOptions(textTiers.value))
 
 const handleSectionClick = (section: SectionId) => {
   void navigateToSection(section)
@@ -61,14 +87,26 @@ const updateFilter = <K extends keyof NovelFilters>(key: K, value: NovelFilters[
   void updateFilters({ [key]: value })
 }
 
-const MIN_TEXT_PRESETS = new Set([0, 3000, 10000, 30000])
-const MIN_LIKE_PRESETS = new Set([0, 500, 2500, 5000])
-const hasCustomMinText = computed(
-  () => filters.value.min_text !== undefined && !MIN_TEXT_PRESETS.has(filters.value.min_text),
-)
-const hasCustomMinLike = computed(
-  () => filters.value.min_like !== undefined && !MIN_LIKE_PRESETS.has(filters.value.min_like),
-)
+const handleSortFieldClick = (field: 'like' | 'id' | 'random') => {
+  if (field === 'random') {
+    if (!isInCollectionView.value) {
+      updateFilter('order_by', 'random')
+    }
+    return
+  }
+  if (filters.value.order_by === field) {
+    const nextDir = filters.value.order_direction === 'ASC' ? 'DESC' : 'ASC'
+    updateFilter('order_direction', nextDir)
+    return
+  }
+  updateFilter('order_by', field)
+}
+
+const toggleSortDirection = () => {
+  if (filters.value.order_by === 'random') return
+  const nextDir = filters.value.order_direction === 'ASC' ? 'DESC' : 'ASC'
+  updateFilter('order_direction', nextDir)
+}
 
 /**
  * 批量操作：与「阅览」一栏按钮一致——不在小说页时先跳回 '/'。
@@ -84,16 +122,11 @@ const handleBatchClick = () => {
   emit('close')
 }
 
-const btnClass = (isActive: boolean, pxClass = 'px-3') => [
-  `py-2 ${pxClass} text-sm font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed`,
-  isActive ? 'bg-blue-500 text-white' : 'bg-gray-50 text-gray-700 hover:bg-gray-100',
-]
-
 const navItemClass = (isActive: boolean) => [
-  'group flex items-center justify-center px-3 py-2 text-sm font-medium text-gray-700 hover:text-gray-900 hover:bg-gray-50 rounded-md',
-  isActive ? 'bg-gray-100' : '',
+  'group flex items-center justify-center px-3 py-1.5 text-sm font-medium text-gray-700 hover:text-gray-900 hover:bg-gray-50 rounded-md transition-colors',
+  isActive ? 'bg-gray-100 text-gray-900' : '',
 ]
-const navIconClass = 'mr-3 h-5 w-5 text-gray-400 group-hover:text-gray-500'
+const navIconClass = 'mr-3 h-4.5 w-4.5 text-gray-400 group-hover:text-gray-500 shrink-0'
 </script>
 
 <template>
@@ -109,40 +142,50 @@ const navIconClass = 'mr-3 h-5 w-5 text-gray-400 group-hover:text-gray-500'
       'fixed inset-y-0 left-0 z-30 w-72 bg-white shadow-xl transform transition-transform duration-300 ease-in-out md:translate-x-0 md:sticky md:top-0 md:h-screen md:shrink-0 flex flex-col',
     ]"
   >
-    <div class="flex-1 overflow-y-auto px-8 py-6">
-      <nav class="space-y-2 mb-8">
-        <!-- 阅览 -->
-        <h3 class="pt-1 text-sm font-semibold text-gray-500 uppercase tracking-wider mb-1">阅览</h3>
-        <button
-          type="button"
-          :class="[navItemClass(isNovelsRoute && activeSection === 'novels'), 'w-full']"
-          data-testid="nav-novels"
-          @click="handleSectionClick('novels')"
+    <div class="flex-1 overflow-y-auto px-6 py-5">
+      <nav class="space-y-1 mb-5">
+        <!-- 阅览（默认展开） -->
+        <SidebarNavGroup
+          v-model="browseExpanded"
+          title="阅览"
+          toggle-test-id="nav-group-browse-toggle"
+          :has-active-child="isBrowseRouteActive"
+          first
         >
-          <Compass :class="navIconClass" /> 随机发现
-        </button>
-        <button
-          type="button"
-          :class="[navItemClass(isNovelsRoute && activeSection === 'favourites'), 'w-full']"
-          data-testid="nav-favourites"
-          @click="handleSectionClick('favourites')"
-        >
-          <Heart :class="navIconClass" /> 我的收藏
-        </button>
-        <button
-          type="button"
-          :class="[navItemClass(isNovelsRoute && activeSection === 'special_follow'), 'w-full']"
-          data-testid="nav-special-follow"
-          @click="handleSectionClick('special_follow')"
-        >
-          <Star :class="navIconClass" /> 特别关注
-        </button>
+          <button
+            type="button"
+            :class="[navItemClass(isNovelsRoute && activeSection === 'novels'), 'w-full']"
+            data-testid="nav-novels"
+            @click="handleSectionClick('novels')"
+          >
+            <Compass :class="navIconClass" /> 随机发现
+          </button>
+          <button
+            type="button"
+            :class="[navItemClass(isNovelsRoute && activeSection === 'favourites'), 'w-full']"
+            data-testid="nav-favourites"
+            @click="handleSectionClick('favourites')"
+          >
+            <Heart :class="navIconClass" /> 我的收藏
+          </button>
+          <button
+            type="button"
+            :class="[navItemClass(isNovelsRoute && activeSection === 'special_follow'), 'w-full']"
+            data-testid="nav-special-follow"
+            @click="handleSectionClick('special_follow')"
+          >
+            <Star :class="navIconClass" /> 特别关注
+          </button>
+        </SidebarNavGroup>
 
-        <!-- 来源书架 -->
-        <template v-if="shelves.length > 0">
-          <h3 class="pt-4 text-sm font-semibold text-gray-500 uppercase tracking-wider mb-1">
-            来源书架
-          </h3>
+        <!-- 书架（默认展开） -->
+        <SidebarNavGroup
+          v-if="shelves.length > 0"
+          v-model="shelvesExpanded"
+          title="书架"
+          toggle-test-id="nav-group-shelves-toggle"
+          :has-active-child="isShelfRouteActive"
+        >
           <button
             v-for="entry in shelves"
             :key="entry.source"
@@ -154,117 +197,198 @@ const navIconClass = 'mr-3 h-5 w-5 text-gray-400 group-hover:text-gray-500'
             :data-testid="`nav-shelf-${entry.source}`"
             @click="handleDynamicShelfClick(entry.shelf)"
           >
-            <component :is="getShelfIcon(entry.shelf.icon)" :class="navIconClass" />
+            <component :is="getShelfIcon(entry.shelf.icon, entry.source)" :class="navIconClass" />
             {{ entry.shelf.label || entry.displayName }}
           </button>
-        </template>
+        </SidebarNavGroup>
 
-        <!-- 配置 -->
-        <h3 class="pt-4 text-sm font-semibold text-gray-500 uppercase tracking-wider mb-1">配置</h3>
-        <router-link to="/tasks" :class="navItemClass(route.path === '/tasks')" @click="$emit('close')">
-          <Settings :class="navIconClass" /> 任务管理
-        </router-link>
-        <router-link
-          to="/tag-management"
-          :class="navItemClass(route.path === '/tag-management')"
-          @click="$emit('close')"
+        <!-- 配置（默认折叠） -->
+        <SidebarNavGroup
+          v-model="configExpanded"
+          title="配置"
+          toggle-test-id="nav-group-config-toggle"
+          :has-active-child="isConfigRouteActive"
         >
-          <Settings :class="navIconClass" /> 标签管理
-        </router-link>
-        <router-link
-          to="/sources"
-          :class="navItemClass(route.path === '/sources')"
-          data-testid="nav-sources"
-          @click="$emit('close')"
-        >
-          <Database :class="navIconClass" /> 数据源管理
-        </router-link>
-        <router-link
-          to="/settings"
-          :class="navItemClass(route.path === '/settings')"
-          data-testid="nav-settings"
-          @click="$emit('close')"
-        >
-          <SlidersHorizontal :class="navIconClass" /> 系统设置
-        </router-link>
+          <router-link
+            to="/sources"
+            :class="navItemClass(route.path === '/sources')"
+            data-testid="nav-sources"
+            @click="$emit('close')"
+          >
+            <Library :class="navIconClass" /> 书源管理
+          </router-link>
+          <router-link
+            to="/tasks"
+            :class="navItemClass(route.path === '/tasks')"
+            @click="$emit('close')"
+          >
+            <CalendarClock :class="navIconClass" /> 任务管理
+          </router-link>
+          <router-link
+            to="/tag-management"
+            :class="navItemClass(route.path === '/tag-management')"
+            @click="$emit('close')"
+          >
+            <Tags :class="navIconClass" /> 标签管理
+          </router-link>
+          <router-link
+            to="/settings"
+            :class="navItemClass(route.path === '/settings')"
+            data-testid="nav-settings"
+            @click="$emit('close')"
+          >
+            <SlidersHorizontal :class="navIconClass" /> 其他设置
+          </router-link>
+        </SidebarNavGroup>
 
-        <!-- 其他 -->
-        <h3 class="pt-4 text-sm font-semibold text-gray-500 uppercase tracking-wider mb-1">其他</h3>
-        <router-link
-          to="/failed-novels"
-          :class="navItemClass(route.path === '/failed-novels')"
-          @click="$emit('close')"
+        <!-- 其他（默认折叠） -->
+        <SidebarNavGroup
+          v-model="otherExpanded"
+          title="其他"
+          toggle-test-id="nav-group-other-toggle"
+          :has-active-child="isOtherActive"
         >
-          <AlertTriangle class="mr-3 h-5 w-5 text-gray-400 group-hover:text-gray-500" />
-          失败记录
-        </router-link>
-        <button
-          type="button"
-          @click="handleBatchClick"
-          data-testid="nav-batch-mode"
-          class="group w-full flex items-center justify-center px-3 py-2 text-sm font-medium rounded-md transition-colors"
-          :class="isNovelsRoute && isBatchMode ? 'bg-blue-500 text-white' : 'text-gray-700 hover:text-gray-900 hover:bg-gray-50'"
-        >
-          <ListChecks class="mr-3 h-5 w-5" :class="isNovelsRoute && isBatchMode ? 'text-white' : 'text-gray-400 group-hover:text-gray-500'" />
-          批量操作
-        </button>
+          <router-link
+            to="/failed-novels"
+            :class="navItemClass(route.path === '/failed-novels')"
+            @click="$emit('close')"
+          >
+            <AlertTriangle :class="navIconClass" />
+            失败记录
+          </router-link>
+          <button
+            type="button"
+            data-testid="nav-batch-mode"
+            class="group w-full flex items-center justify-center px-3 py-1.5 text-sm font-medium rounded-md transition-colors cursor-pointer"
+            :class="
+              isNovelsRoute && isBatchMode
+                ? 'bg-blue-500 text-white'
+                : 'text-gray-700 hover:text-gray-900 hover:bg-gray-50'
+            "
+            @click="handleBatchClick"
+          >
+            <ListChecks
+              class="mr-3 h-4.5 w-4.5 shrink-0"
+              :class="
+                isNovelsRoute && isBatchMode ? 'text-white' : 'text-gray-400 group-hover:text-gray-500'
+              "
+            />
+            批量操作
+          </button>
+        </SidebarNavGroup>
       </nav>
 
-      <!-- Filters -->
+      <!-- 排序 & 筛选 -->
       <template v-if="isNovelsRoute">
-        <div class="my-6 border-t border-gray-200"></div>
-        <h3 class="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-3">排序</h3>
-        <div class="space-y-3 mb-8">
-          <div class="grid grid-cols-3 gap-2">
-            <button type="button" @click="updateFilter('order_by', 'like')" :class="btnClass(filters.order_by === 'like')">点赞</button>
-            <button type="button" @click="updateFilter('order_by', 'id')" :class="btnClass(filters.order_by === 'id')">时间</button>
-            <button type="button" @click="updateFilter('order_by', 'random')" :class="btnClass(filters.order_by === 'random')" :disabled="isInCollectionView">随机</button>
+        <div class="my-4 border-t border-gray-200"></div>
+
+        <!-- 排序 -->
+        <div class="mb-5 space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-xs font-semibold text-gray-500 uppercase tracking-wider">排序</h3>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="sort-direction-toggle"
+                :disabled="filters.order_by === 'random'"
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-gray-200 bg-gray-50 text-xs font-medium text-gray-600 hover:bg-gray-100 hover:text-gray-900 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                :title="filters.order_direction === 'ASC' ? '切换为降序' : '切换为升序'"
+                @click="toggleSortDirection"
+              >
+                <ArrowUp v-if="filters.order_direction === 'ASC'" class="w-3 h-3" />
+                <ArrowDown v-else class="w-3 h-3" />
+                <span>{{ filters.order_direction === 'ASC' ? '升序' : '降序' }}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="filter-reset-btn"
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-gray-200 bg-white text-xs font-medium text-gray-600 hover:bg-gray-100 hover:text-gray-900 cursor-pointer transition-colors"
+                title="恢复随机发现默认排序与筛选"
+                @click="handleSectionClick('novels')"
+              >
+                <RotateCcw class="w-3 h-3" />
+                <span>重置</span>
+              </button>
+            </div>
           </div>
-          <div class="grid grid-cols-3 gap-2">
-            <button type="button" @click="updateFilter('order_direction', 'ASC')" :class="btnClass(filters.order_direction === 'ASC')" :disabled="filters.order_by === 'random'">升序</button>
-            <button type="button" @click="updateFilter('order_direction', 'DESC')" :class="btnClass(filters.order_direction === 'DESC')" :disabled="filters.order_by === 'random'">降序</button>
-            <button type="button" @click="handleSectionClick('novels')" :class="btnClass(false)">重置</button>
+
+          <div
+            class="bg-gray-100/90 p-1 rounded-lg grid grid-cols-3 gap-0.5"
+            role="group"
+            aria-label="排序方式"
+          >
+            <button
+              type="button"
+              data-testid="sort-by-like"
+              class="inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs transition-all cursor-pointer"
+              :class="
+                filters.order_by === 'like'
+                  ? 'bg-white text-gray-900 shadow-xs font-semibold'
+                  : 'text-gray-600 hover:text-gray-900 font-medium'
+              "
+              @click="handleSortFieldClick('like')"
+            >
+              <Heart class="w-3.5 h-3.5" />
+              <span>点赞</span>
+            </button>
+            <button
+              type="button"
+              data-testid="sort-by-id"
+              class="inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs transition-all cursor-pointer"
+              :class="
+                filters.order_by === 'id'
+                  ? 'bg-white text-gray-900 shadow-xs font-semibold'
+                  : 'text-gray-600 hover:text-gray-900 font-medium'
+              "
+              @click="handleSortFieldClick('id')"
+            >
+              <Clock class="w-3.5 h-3.5" />
+              <span>时间</span>
+            </button>
+            <button
+              type="button"
+              data-testid="sort-by-random"
+              :disabled="isInCollectionView"
+              class="inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              :class="
+                filters.order_by === 'random'
+                  ? 'bg-white text-gray-900 shadow-xs font-semibold'
+                  : 'text-gray-600 hover:text-gray-900 font-medium'
+              "
+              @click="handleSortFieldClick('random')"
+            >
+              <Shuffle class="w-3.5 h-3.5" />
+              <span>随机</span>
+            </button>
           </div>
         </div>
 
-        <h3 class="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-3">筛选</h3>
+        <!-- 筛选（最低点赞优先于最低字数） -->
+        <h3 class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2.5">筛选</h3>
         <div class="space-y-4">
-          <div>
-            <label class="flex items-center justify-between text-sm text-gray-700 mb-2">
-              <span>最低字数</span>
-              <span
-                v-if="hasCustomMinText"
-                data-testid="custom-min-text-badge"
-                class="text-xs font-normal text-blue-600"
-              >
-                当前：{{ filters.min_text }}
-              </span>
-            </label>
-            <div class="grid grid-cols-4 gap-2">
-              <button type="button" @click="updateFilter('min_text', 0)" :class="btnClass(filters.min_text === undefined || filters.min_text === 0, 'px-1')">不限</button>
-              <button type="button" @click="updateFilter('min_text', 3000)" :class="btnClass(filters.min_text === 3000, 'px-1')">3.0k</button>
-              <button type="button" @click="updateFilter('min_text', 10000)" :class="btnClass(filters.min_text === 10000, 'px-1')">10.0k</button>
-              <button type="button" @click="updateFilter('min_text', 30000)" :class="btnClass(filters.min_text === 30000, 'px-1')">30.0k</button>
-            </div>
-          </div>
-          <div>
-            <label class="flex items-center justify-between text-sm text-gray-700 mb-2">
-              <span>最低点赞</span>
-              <span
-                v-if="hasCustomMinLike"
-                data-testid="custom-min-like-badge"
-                class="text-xs font-normal text-blue-600"
-              >
-                当前：{{ filters.min_like }}
-              </span>
-            </label>
-            <div class="grid grid-cols-4 gap-2">
-              <button type="button" @click="updateFilter('min_like', 0)" :class="btnClass(filters.min_like === undefined || filters.min_like === 0, 'px-1')">不限</button>
-              <button type="button" @click="updateFilter('min_like', 500)" :class="btnClass(filters.min_like === 500, 'px-1')">500</button>
-              <button type="button" @click="updateFilter('min_like', 2500)" :class="btnClass(filters.min_like === 2500, 'px-1')">2.5k</button>
-              <button type="button" @click="updateFilter('min_like', 5000)" :class="btnClass(filters.min_like === 5000, 'px-1')">5.0k</button>
-            </div>
-          </div>
+          <SteppedFilterBar
+            label="最低点赞"
+            test-id="filter-min-like"
+            :model-value="filters.min_like"
+            :options="minLikeOptions"
+            @update:model-value="updateFilter('min_like', $event)"
+          >
+            <template #icon>
+              <Heart class="w-3.5 h-3.5 text-gray-400" />
+            </template>
+          </SteppedFilterBar>
+
+          <SteppedFilterBar
+            label="最低字数"
+            test-id="filter-min-text"
+            :model-value="filters.min_text"
+            :options="minTextOptions"
+            @update:model-value="updateFilter('min_text', $event)"
+          >
+            <template #icon>
+              <FileText class="w-3.5 h-3.5 text-gray-400" />
+            </template>
+          </SteppedFilterBar>
         </div>
       </template>
     </div>

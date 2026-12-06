@@ -346,6 +346,46 @@ describe('Phase 5 UI components', () => {
     expect(blockedTag?.classes()).toContain('line-through')
   })
 
+  it('NovelCard applies WYSIWYG ring and glow variables for default and custom likeTiers', () => {
+    const low = mount(NovelCard, {
+      props: { novel: makeSampleNovel({ like: 100 }), isActive: false },
+    })
+    expect(low.classes()).toContain('border-gray-100')
+    expect(low.attributes('style')).toBeUndefined()
+
+    const green = mount(NovelCard, {
+      props: { novel: makeSampleNovel({ like: 500 }), isActive: false },
+    })
+    expect(green.classes()).toContain('ring-2')
+    expect(green.attributes('style')).toContain('--like-ring-color: #bbf7d0')
+    expect(green.attributes('style')).toContain('--like-glow-color: rgba(187, 247, 208, 0.45)')
+
+    const yellow = mount(NovelCard, {
+      props: { novel: makeSampleNovel({ like: 2500 }), isActive: false },
+    })
+    expect(yellow.attributes('style')).toContain('--like-ring-color: #fef08a')
+    expect(yellow.attributes('style')).toContain('--like-glow-color: rgba(254, 240, 138, 0.45)')
+
+    const red = mount(NovelCard, {
+      props: { novel: makeSampleNovel({ like: 5000 }), isActive: false },
+    })
+    expect(red.attributes('style')).toContain('--like-ring-color: #fecaca')
+    expect(red.attributes('style')).toContain('--like-glow-color: rgba(254, 202, 202, 0.45)')
+
+    const custom = mount(NovelCard, {
+      props: {
+        novel: makeSampleNovel({ like: 1200 }),
+        isActive: false,
+        likeTiers: [
+          { value: 1000, color: '#aabbcc' },
+          { value: 4000, color: '#ddeeff' },
+        ],
+      },
+    })
+    expect(custom.attributes('style')).toContain('--like-ring-color: #aabbcc')
+    expect(custom.attributes('style')).toContain('--like-glow-color: rgba(170, 187, 204, 0.45)')
+  })
+
   it('TagChipInput flushes draft input on blur and via exposed flush()', async () => {
     const Host = defineComponent({
       components: { TagChipInput },

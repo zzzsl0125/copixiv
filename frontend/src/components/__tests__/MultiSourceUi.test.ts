@@ -16,7 +16,7 @@ const pixivShelf: SourceShelfDef = {
   min_text: 0,
   order_by: 'id',
   order_direction: 'DESC',
-  icon: 'sparkles',
+  icon: 'pixiv',
   intake_action: 'ref_fetch',
   intake_placeholder: '粘贴 Pixiv 小说链接或作品 ID（如 12345678）',
   intake_button_text: '抓取',
@@ -30,7 +30,7 @@ const esjShelf: SourceShelfDef = {
   min_text: 0,
   order_by: 'id',
   order_direction: 'DESC',
-  icon: 'globe',
+  icon: 'book-marked',
   intake_action: 'ref_fetch',
   intake_placeholder: '输入 ESJ 书本或章节 URL...',
   intake_button_text: '抓取 ESJ',
@@ -38,13 +38,13 @@ const esjShelf: SourceShelfDef = {
 
 const localShelf: SourceShelfDef = {
   section_id: 'source_local',
-  label: '我的上传',
+  label: 'Local',
   keyword: 'source:local;',
   min_like: 0,
   min_text: 0,
   order_by: 'id',
   order_direction: 'DESC',
-  icon: 'upload',
+  icon: 'hard-drive',
   intake_action: 'file_upload',
   intake_placeholder: '',
   intake_button_text: '上传书籍',
@@ -182,6 +182,10 @@ vi.mock('../../api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../api')>()
   return {
     ...actual,
+    systemApi: {
+      ...actual.systemApi,
+      getConfig: vi.fn(async () => ({ failed_max_retries: 3 })),
+    },
     failedNovelApi: {
       list: mocks.failedList,
       retry: mocks.failedRetry,
@@ -270,7 +274,7 @@ describe('Multi-source UI components', () => {
     expect(fallbackBadge.classes()).toContain('text-gray-700')
   })
 
-  it('SourceShelfBar supports file_upload emit and ref_fetch submission with multiline/comma refs & force flag', async () => {
+  it('SourceShelfBar supports file_upload emit and single-line ref_fetch submission with multiline/comma refs', async () => {
     const uploadWrapper = mount(SourceShelfBar, {
       props: {
         source: 'local',
@@ -296,19 +300,20 @@ describe('Multi-source UI components', () => {
       },
     })
 
+    expect(refWrapper.find('[data-testid="shelf-bar-force"]').exists()).toBe(false)
     const input = refWrapper.get('[data-testid="shelf-bar-ref-input"]')
     expect(input.attributes('placeholder')).toBe('输入 ESJ 书本或章节 URL...')
     expect(refWrapper.get('[data-testid="shelf-bar-ref-submit"]').text()).toContain('抓取 ESJ')
 
     await input.setValue('https://www.esjzone.cc/detail/100.html\n200, 300')
-    await refWrapper.get('[data-testid="shelf-bar-force"]').setValue(true)
+    await nextTick()
+    expect(refWrapper.get('[data-testid="shelf-bar-ref-submit"]').text()).toContain('(3)')
     await refWrapper.get('form').trigger('submit')
     await flushPromises()
 
     expect(mocks.fetchRefs).toHaveBeenCalledWith({
       source: 'esj',
       refs: ['https://www.esjzone.cc/detail/100.html', '200', '300'],
-      force: true,
     })
     expect(mocks.toast.success).toHaveBeenCalledWith(expect.stringContaining('#88'))
     expect((input.element as HTMLTextAreaElement).value).toBe('')
@@ -323,7 +328,7 @@ describe('Multi-source UI components', () => {
     expect((input.element as HTMLTextAreaElement).value).toBe('bad-ref')
   })
 
-  it('Sidebar renders two-group navigation (阅览 + dynamic 来源书架) and /sources link without novels collision', async () => {
+  it('Sidebar collapses 配置/其他 by default, enforces 书架/Local & 4-item config order, and renders stepped filters with 最低点赞 first', async () => {
     const router = createRouter({
       history: createMemoryHistory(),
       routes: [
@@ -345,20 +350,82 @@ describe('Multi-source UI components', () => {
 
     expect(wrapper.text()).toContain('阅览')
     expect(wrapper.text()).toContain('随机发现')
-    expect(wrapper.text()).toContain('来源书架')
-    expect(wrapper.text()).toContain('数据源管理')
-    expect(wrapper.text()).toContain('系统设置')
+    expect(wrapper.text()).toContain('书架')
+    expect(wrapper.text()).not.toContain('来源书架')
     expect(wrapper.text()).not.toContain('账号管理')
+
+    // 阅览 & 书架 start expanded; 配置 & 其他 are collapsed by default so mobile viewports surface sort & filter controls
+    const browseToggle = wrapper.get('[data-testid="nav-group-browse-toggle"]')
+    const shelvesToggle = wrapper.get('[data-testid="nav-group-shelves-toggle"]')
+    const configToggle = wrapper.get('[data-testid="nav-group-config-toggle"]')
+    const otherToggle = wrapper.get('[data-testid="nav-group-other-toggle"]')
+    expect(browseToggle.attributes('aria-expanded')).toBe('true')
+    expect(shelvesToggle.attributes('aria-expanded')).toBe('true')
+    expect(configToggle.attributes('aria-expanded')).toBe('false')
+    expect(otherToggle.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('[data-testid="nav-sources"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="nav-settings"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="nav-batch-mode"]').exists()).toBe(false)
+
+    // Toggle 阅览 and 书架 collapse/expand
+    await browseToggle.trigger('click')
+    expect(browseToggle.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('[data-testid="nav-novels"]').exists()).toBe(false)
+    await browseToggle.trigger('click')
+    expect(browseToggle.attributes('aria-expanded')).toBe('true')
+    expect(wrapper.find('[data-testid="nav-novels"]').exists()).toBe(true)
+
+    await shelvesToggle.trigger('click')
+    expect(shelvesToggle.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('[data-testid="nav-shelf-pixiv"]').exists()).toBe(false)
+    await shelvesToggle.trigger('click')
+    expect(shelvesToggle.attributes('aria-expanded')).toBe('true')
+    expect(wrapper.find('[data-testid="nav-shelf-pixiv"]').exists()).toBe(true)
+
+    // Expand 配置 and verify exact 4-item uniform order
+    await configToggle.trigger('click')
+    expect(configToggle.attributes('aria-expanded')).toBe('true')
+    const configLinks = wrapper.findAll('a').map((a) => a.text().trim())
+    expect(configLinks).toEqual(['书源管理', '任务管理', '标签管理', '其他设置'])
+    expect(wrapper.get('[data-testid="nav-sources"]').attributes('href')).toBe('/sources')
+    expect(wrapper.get('[data-testid="nav-settings"]').attributes('href')).toBe('/settings')
+
+    // Expand 其他
+    await otherToggle.trigger('click')
+    expect(otherToggle.attributes('aria-expanded')).toBe('true')
+    expect(wrapper.text()).toContain('失败记录')
+    expect(wrapper.get('[data-testid="nav-batch-mode"]').text()).toContain('批量操作')
 
     expect(wrapper.get('[data-testid="nav-shelf-pixiv"]').text()).toContain('Pixiv')
     expect(wrapper.get('[data-testid="nav-shelf-esj"]').text()).toContain('ESJ')
-    expect(wrapper.get('[data-testid="nav-shelf-local"]').text()).toContain('我的上传')
-    expect(wrapper.get('[data-testid="nav-sources"]').attributes('href')).toBe('/sources')
-    expect(wrapper.get('[data-testid="nav-settings"]').attributes('href')).toBe('/settings')
+    expect(wrapper.get('[data-testid="nav-shelf-local"]').text()).toContain('Local')
+
+    // Swapped filter order: 最低点赞 comes before 最低字数
+    const html = wrapper.html()
+    expect(html.indexOf('最低点赞')).toBeGreaterThan(-1)
+    expect(html.indexOf('最低字数')).toBeGreaterThan(-1)
+    expect(html.indexOf('最低点赞')).toBeLessThan(html.indexOf('最低字数'))
 
     // On '/', 随机发现 is active while Pixiv shelf is NOT active
     expect(wrapper.get('[data-testid="nav-novels"]').classes()).toContain('bg-gray-100')
     expect(wrapper.get('[data-testid="nav-shelf-pixiv"]').classes()).not.toContain('bg-gray-100')
+
+    // Segmented sort & stepped filter bar interactions update route query
+    await wrapper.get('[data-testid="sort-by-like"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.order_by).toBe('like')
+
+    await wrapper.get('[data-testid="sort-direction-toggle"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.order_direction).toBe('ASC')
+
+    await wrapper.get('[data-testid="filter-min-like-opt-2500"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.min_like).toBe('2500')
+
+    await wrapper.get('[data-testid="filter-min-text-opt-10000"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.min_text).toBe('10000')
 
     // Clicking Pixiv shelf navigates to /?keyword=source:pixiv; and highlights Pixiv shelf only
     await wrapper.get('[data-testid="nav-shelf-pixiv"]').trigger('click')
@@ -375,12 +442,21 @@ describe('Multi-source UI components', () => {
     expect(router.currentRoute.value.query).toEqual({ keyword: 'source:esj;' })
     expect(wrapper.get('[data-testid="nav-shelf-esj"]').classes()).toContain('bg-gray-100')
 
-    // Non-preset min_like / min_text values show current value badges in Sidebar
+    // Non-preset min_like / min_text values render silent unselected state and recover on preset click
     await router.push('/?min_like=1234&min_text=8888')
     await flushPromises()
     await nextTick()
-    expect(wrapper.get('[data-testid="custom-min-like-badge"]').text()).toContain('1234')
-    expect(wrapper.get('[data-testid="custom-min-text-badge"]').text()).toContain('8888')
+    expect(wrapper.find('[data-testid="filter-min-like-indicator"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="filter-min-text-indicator"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="filter-min-like-water"]').classes()).toContain('opacity-0')
+    expect(wrapper.get('[data-testid="filter-min-text-water"]').classes()).toContain('opacity-0')
+
+    await wrapper.get('[data-testid="filter-min-like-opt-2500"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(router.currentRoute.value.query.min_like).toBe('2500')
+    expect(wrapper.find('[data-testid="filter-min-like-indicator"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="filter-min-like-water"]').classes()).toContain('opacity-100')
   })
 
   it('FailedNovels renders multi-source rows keyed by id with source badge, source_key, and conditional external_url', async () => {

@@ -14,6 +14,7 @@ import NovelModalsHost from '../components/features/NovelModalsHost.vue'
 import {
   useBatchMode,
   useNovels,
+  useSystem,
   useToast,
   useVirtualMasonry,
 } from '../composables'
@@ -54,6 +55,7 @@ const {
 } = useNovels({ onlyBlocked: viewingExcluded })
 
 const { shelves } = useSources()
+const { likeTiers } = useSystem()
 const activeSourceShelf = computed(() => {
   const keyword = filters.value.keyword.trim()
   if (!keyword) return null
@@ -418,6 +420,7 @@ const handleNovelDeleted = (novelId: number) => {
             :novel="displayNovels[vItem.index]!"
             :is-active="activeCardId === displayNovels[vItem.index]!.id"
             :tag-preference-map="tagPreferenceMap"
+            :like-tiers="likeTiers"
             :batch-mode="batchMode"
             :batch-selected="isCardSelected(displayNovels[vItem.index]!.id)"
             @toggle-active="handleToggleActive"
