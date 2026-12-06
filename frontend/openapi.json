@@ -676,6 +676,25 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "LikeFilterTierSchema": {
+        "description": "One like-count filter & card-highlight tier.",
+        "properties": {
+          "color": {
+            "title": "Color",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "value",
+          "color"
+        ],
+        "title": "LikeFilterTierSchema",
+        "type": "object"
+      },
       "MatchIdsRequest": {
         "description": "Intersect a selection with the current search scope (scoped clear).",
         "properties": {
@@ -1785,9 +1804,15 @@
         "description": "Request payload for ``POST /api/sources/fetch``.",
         "properties": {
           "force": {
-            "default": false,
-            "title": "Force",
-            "type": "boolean"
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Force"
           },
           "refs": {
             "items": {
@@ -2072,8 +2097,22 @@
       "SystemConfigResponse": {
         "description": "Merged runtime configuration returned by ``GET/PUT /api/system/config``.",
         "properties": {
+          "author_update_cooldown_hours": {
+            "default": 23,
+            "title": "Author Update Cooldown Hours",
+            "type": "integer"
+          },
           "batch_download_naming": {
             "title": "Batch Download Naming",
+            "type": "string"
+          },
+          "default_export_format": {
+            "default": "txt",
+            "enum": [
+              "txt",
+              "prefer_epub"
+            ],
+            "title": "Default Export Format",
             "type": "string"
           },
           "default_min_like": {
@@ -2101,18 +2140,50 @@
             "title": "Default Page Size",
             "type": "integer"
           },
+          "default_task_timeout_sec": {
+            "default": 1800,
+            "title": "Default Task Timeout Sec",
+            "type": "integer"
+          },
+          "epub_stale_days": {
+            "default": 7,
+            "title": "Epub Stale Days",
+            "type": "integer"
+          },
           "exclude_blocked_tag_novels": {
             "default": true,
             "title": "Exclude Blocked Tag Novels",
             "type": "boolean"
+          },
+          "export_retention_hours": {
+            "default": 24,
+            "title": "Export Retention Hours",
+            "type": "integer"
+          },
+          "failed_max_retries": {
+            "default": 3,
+            "title": "Failed Max Retries",
+            "type": "integer"
           },
           "global_proxy_url": {
             "default": "",
             "title": "Global Proxy Url",
             "type": "string"
           },
+          "like_filter_tiers": {
+            "items": {
+              "$ref": "#/components/schemas/LikeFilterTierSchema"
+            },
+            "title": "Like Filter Tiers",
+            "type": "array"
+          },
           "runtime_info": {
             "$ref": "#/components/schemas/SystemRuntimeInfo"
+          },
+          "search_history_limit": {
+            "default": 50,
+            "title": "Search History Limit",
+            "type": "integer"
           },
           "telegram_bot_token": {
             "default": "",
@@ -2133,6 +2204,13 @@
             "default": false,
             "title": "Telegram Enabled",
             "type": "boolean"
+          },
+          "text_filter_tiers": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Text Filter Tiers",
+            "type": "array"
           }
         },
         "required": [
@@ -2145,6 +2223,17 @@
       "SystemConfigUpdate": {
         "description": "Partial update payload for ``PUT /api/system/config``.",
         "properties": {
+          "author_update_cooldown_hours": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author Update Cooldown Hours"
+          },
           "batch_download_naming": {
             "anyOf": [
               {
@@ -2166,6 +2255,21 @@
               }
             ],
             "title": "Clear Telegram Bot Token"
+          },
+          "default_export_format": {
+            "anyOf": [
+              {
+                "enum": [
+                  "txt",
+                  "prefer_epub"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Export Format"
           },
           "default_min_like": {
             "anyOf": [
@@ -2216,6 +2320,28 @@
             ],
             "title": "Default Page Size"
           },
+          "default_task_timeout_sec": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Task Timeout Sec"
+          },
+          "epub_stale_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epub Stale Days"
+          },
           "exclude_blocked_tag_novels": {
             "anyOf": [
               {
@@ -2227,6 +2353,28 @@
             ],
             "title": "Exclude Blocked Tag Novels"
           },
+          "export_retention_hours": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Export Retention Hours"
+          },
+          "failed_max_retries": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failed Max Retries"
+          },
           "global_proxy_url": {
             "anyOf": [
               {
@@ -2237,6 +2385,31 @@
               }
             ],
             "title": "Global Proxy Url"
+          },
+          "like_filter_tiers": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/LikeFilterTierSchema"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Like Filter Tiers"
+          },
+          "search_history_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Search History Limit"
           },
           "telegram_bot_token": {
             "anyOf": [
@@ -2270,6 +2443,20 @@
               }
             ],
             "title": "Telegram Enabled"
+          },
+          "text_filter_tiers": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text Filter Tiers"
           }
         },
         "title": "SystemConfigUpdate",
@@ -2278,6 +2465,13 @@
       "SystemRuntimeInfo": {
         "description": "Read-only process and deployment environment facts shown in UI.",
         "properties": {
+          "allowed_hosts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Hosts",
+            "type": "array"
+          },
           "api_key_enabled": {
             "title": "Api Key Enabled",
             "type": "boolean"
@@ -2293,6 +2487,13 @@
           "download_dir": {
             "title": "Download Dir",
             "type": "string"
+          },
+          "enabled_sources": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Enabled Sources",
+            "type": "array"
           },
           "inheriting_proxy_sources": {
             "items": {
@@ -2541,6 +2742,20 @@
             "title": "Nullable",
             "type": "boolean"
           },
+          "options": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TaskArgumentOption"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Options"
+          },
           "required": {
             "default": false,
             "title": "Required",
@@ -2563,6 +2778,23 @@
           "type"
         ],
         "title": "TaskArgumentField",
+        "type": "object"
+      },
+      "TaskArgumentOption": {
+        "properties": {
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value"
+          }
+        },
+        "required": [
+          "value",
+          "label"
+        ],
+        "title": "TaskArgumentOption",
         "type": "object"
       },
       "TaskCancelResponse": {
@@ -4830,11 +5062,17 @@
             "name": "limit",
             "required": false,
             "schema": {
-              "default": 50,
-              "maximum": 200,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
+              "anyOf": [
+                {
+                  "maximum": 200,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
             }
           },
           {

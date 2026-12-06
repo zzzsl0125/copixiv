@@ -25,6 +25,7 @@ export type {
   SourceFetchResponse,
 } from './sources'
 export type {
+  LikeFilterTier,
   SystemConfig,
   SystemConfigUpdate,
   SystemRuntimeInfo,

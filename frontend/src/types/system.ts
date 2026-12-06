@@ -3,6 +3,7 @@ import type { components } from './api.generated'
 
 type S = components['schemas']
 
+export type LikeFilterTier = S['LikeFilterTierSchema']
 export type SystemConfig = S['SystemConfigResponse']
 export type SystemConfigUpdate = S['SystemConfigUpdate']
 export type SystemRuntimeInfo = S['SystemRuntimeInfo']

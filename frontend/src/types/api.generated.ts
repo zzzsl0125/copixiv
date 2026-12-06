@@ -1543,6 +1543,16 @@ export interface components {
             detail?: components["schemas"]["ValidationError"][];
         };
         /**
+         * LikeFilterTierSchema
+         * @description One like-count filter & card-highlight tier.
+         */
+        LikeFilterTierSchema: {
+            /** Color */
+            color: string;
+            /** Value */
+            value: number;
+        };
+        /**
          * MatchIdsRequest
          * @description Intersect a selection with the current search scope (scoped clear).
          */
@@ -2059,11 +2069,8 @@ export interface components {
          * @description Request payload for ``POST /api/sources/fetch``.
          */
         SourceFetchRequest: {
-            /**
-             * Force
-             * @default false
-             */
-            force: boolean;
+            /** Force */
+            force?: boolean | null;
             /** Refs */
             refs: string[];
             /** Source */
@@ -2222,8 +2229,19 @@ export interface components {
          * @description Merged runtime configuration returned by ``GET/PUT /api/system/config``.
          */
         SystemConfigResponse: {
+            /**
+             * Author Update Cooldown Hours
+             * @default 23
+             */
+            author_update_cooldown_hours: number;
             /** Batch Download Naming */
             batch_download_naming: string;
+            /**
+             * Default Export Format
+             * @default txt
+             * @enum {string}
+             */
+            default_export_format: "txt" | "prefer_epub";
             /**
              * Default Min Like
              * @default 500
@@ -2246,16 +2264,43 @@ export interface components {
              */
             default_page_size: number;
             /**
+             * Default Task Timeout Sec
+             * @default 1800
+             */
+            default_task_timeout_sec: number;
+            /**
+             * Epub Stale Days
+             * @default 7
+             */
+            epub_stale_days: number;
+            /**
              * Exclude Blocked Tag Novels
              * @default true
              */
             exclude_blocked_tag_novels: boolean;
             /**
+             * Export Retention Hours
+             * @default 24
+             */
+            export_retention_hours: number;
+            /**
+             * Failed Max Retries
+             * @default 3
+             */
+            failed_max_retries: number;
+            /**
              * Global Proxy Url
              * @default
              */
             global_proxy_url: string;
+            /** Like Filter Tiers */
+            like_filter_tiers?: components["schemas"]["LikeFilterTierSchema"][];
             runtime_info: components["schemas"]["SystemRuntimeInfo"];
+            /**
+             * Search History Limit
+             * @default 50
+             */
+            search_history_limit: number;
             /**
              * Telegram Bot Token
              * @default
@@ -2276,16 +2321,22 @@ export interface components {
              * @default false
              */
             telegram_enabled: boolean;
+            /** Text Filter Tiers */
+            text_filter_tiers?: number[];
         };
         /**
          * SystemConfigUpdate
          * @description Partial update payload for ``PUT /api/system/config``.
          */
         SystemConfigUpdate: {
+            /** Author Update Cooldown Hours */
+            author_update_cooldown_hours?: number | null;
             /** Batch Download Naming */
             batch_download_naming?: string | null;
             /** Clear Telegram Bot Token */
             clear_telegram_bot_token?: boolean | null;
+            /** Default Export Format */
+            default_export_format?: ("txt" | "prefer_epub") | null;
             /** Default Min Like */
             default_min_like?: number | null;
             /** Default Min Text */
@@ -2294,22 +2345,38 @@ export interface components {
             default_order_by?: ("random" | "like" | "id") | null;
             /** Default Page Size */
             default_page_size?: number | null;
+            /** Default Task Timeout Sec */
+            default_task_timeout_sec?: number | null;
+            /** Epub Stale Days */
+            epub_stale_days?: number | null;
             /** Exclude Blocked Tag Novels */
             exclude_blocked_tag_novels?: boolean | null;
+            /** Export Retention Hours */
+            export_retention_hours?: number | null;
+            /** Failed Max Retries */
+            failed_max_retries?: number | null;
             /** Global Proxy Url */
             global_proxy_url?: string | null;
+            /** Like Filter Tiers */
+            like_filter_tiers?: components["schemas"]["LikeFilterTierSchema"][] | null;
+            /** Search History Limit */
+            search_history_limit?: number | null;
             /** Telegram Bot Token */
             telegram_bot_token?: string | null;
             /** Telegram Chat Id */
             telegram_chat_id?: string | null;
             /** Telegram Enabled */
             telegram_enabled?: boolean | null;
+            /** Text Filter Tiers */
+            text_filter_tiers?: number[] | null;
         };
         /**
          * SystemRuntimeInfo
          * @description Read-only process and deployment environment facts shown in UI.
          */
         SystemRuntimeInfo: {
+            /** Allowed Hosts */
+            allowed_hosts?: string[];
             /** Api Key Enabled */
             api_key_enabled: boolean;
             /** Backup Dir */
@@ -2318,6 +2385,8 @@ export interface components {
             cron_timezone: string;
             /** Download Dir */
             download_dir: string;
+            /** Enabled Sources */
+            enabled_sources?: string[];
             /** Inheriting Proxy Sources */
             inheriting_proxy_sources?: string[];
         };
@@ -2407,6 +2476,8 @@ export interface components {
              * @default false
              */
             nullable: boolean;
+            /** Options */
+            options?: components["schemas"]["TaskArgumentOption"][] | null;
             /**
              * Required
              * @default false
@@ -2417,6 +2488,13 @@ export interface components {
              * @enum {string}
              */
             type: "string" | "integer" | "number" | "boolean" | "array";
+        };
+        /** TaskArgumentOption */
+        TaskArgumentOption: {
+            /** Label */
+            label: string;
+            /** Value */
+            value: unknown;
         };
         /**
          * TaskCancelResponse
@@ -3612,7 +3690,7 @@ export interface operations {
     get_search_history_api_search_history_get: {
         parameters: {
             query?: {
-                limit?: number;
+                limit?: number | null;
                 offset?: number;
             };
             header?: never;
