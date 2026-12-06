@@ -13,7 +13,7 @@ import type {
 export const sourceApi = {
   async list(signal?: AbortSignal): Promise<SourceItem[]> {
     const res = await apiClient.GET('/api/sources', { signal })
-    return unwrap(res, '获取数据源列表失败')
+    return unwrap(res, '获取书源列表失败')
   },
 
   async updateConfig(source: string, body: SourceConfigUpdate): Promise<SourceItem> {
@@ -21,14 +21,14 @@ export const sourceApi = {
       params: { path: { source } },
       body,
     })
-    return unwrap(res, '更新数据源配置失败')
+    return unwrap(res, '更新书源配置失败')
   },
 
   async testConnection(source: string): Promise<SourceTestResult> {
     const res = await apiClient.POST('/api/sources/{source}/test', {
       params: { path: { source } },
     })
-    return unwrap(res, '测试数据源连接失败')
+    return unwrap(res, '测试书源连接失败')
   },
 
   async listCredentials(source: string, signal?: AbortSignal): Promise<SourceCredential[]> {

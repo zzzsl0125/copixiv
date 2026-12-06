@@ -509,7 +509,7 @@ async function handleSaveCredential() {
 
 <template>
   <div class="flex-1 flex flex-col min-w-0 bg-gray-50">
-    <PageHeader title="数据源管理" @toggle-sidebar="$emit('toggle-sidebar')" />
+    <PageHeader title="书源管理" @toggle-sidebar="$emit('toggle-sidebar')" />
 
     <main class="w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 flex-grow">
       <SectionHeader :show-refresh="true" :loading="loading" @refresh="void reload()">
@@ -519,7 +519,7 @@ async function handleSaveCredential() {
             :model-value="activeSourceKey"
             @update:model-value="selectSource(String($event))"
           >
-            <TabsList class="-mb-[1px] flex space-x-6 overflow-x-auto" aria-label="数据源列表">
+            <TabsList class="-mb-[1px] flex space-x-6 overflow-x-auto" aria-label="书源列表">
               <TabsTrigger
                 v-for="item in sources"
                 :key="item.source"
@@ -553,14 +553,14 @@ async function handleSaveCredential() {
         class="bg-white rounded-lg shadow border border-gray-200 p-12 flex flex-col items-center justify-center text-gray-500"
       >
         <RefreshCw class="w-6 h-6 animate-spin text-blue-500 mb-2" />
-        <span>正在加载数据源...</span>
+        <span>正在加载书源...</span>
       </div>
 
       <div
         v-else-if="!loading && sources.length === 0 && !error"
         class="bg-white rounded-lg shadow border border-gray-200 p-12 text-center text-gray-500"
       >
-        暂无已注册的数据源
+        暂无已注册的书源
       </div>
 
       <div v-else-if="activeSource" class="space-y-6">
@@ -601,11 +601,11 @@ async function handleSaveCredential() {
 
             <div class="flex flex-wrap items-center gap-4 shrink-0">
               <div class="flex items-center gap-2.5">
-                <span class="text-sm font-medium text-gray-700">启用该数据源</span>
+                <span class="text-sm font-medium text-gray-700">启用该书源</span>
                 <AppSwitch
                   :model-value="activeSource.enabled"
                   :disabled="togglingEnabled"
-                  aria-label="启用该数据源"
+                  aria-label="启用该书源"
                   data-testid="source-enabled-switch"
                   @update:model-value="handleToggleEnabled"
                 />

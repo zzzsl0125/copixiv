@@ -62,6 +62,8 @@ const previewError = ref('')
 let previewSeq = 0
 let previewAbort: AbortController | null = null
 let suppressPreviewWatch = false
+let formatTouched = false
+let namingTouched = false
 
 const totalCount = computed(() => props.novelIds.length)
 
@@ -103,6 +105,33 @@ const debouncedFetchPreview = useDebounceFn(() => {
   if (props.isOpen) void fetchPreview()
 }, 300)
 
+watch(formatMode, () => {
+  if (!suppressPreviewWatch) formatTouched = true
+})
+
+watch(namingTemplate, () => {
+  if (!suppressPreviewWatch) namingTouched = true
+})
+
+watch(systemConfig, async (cfg) => {
+  if (!props.isOpen || !cfg) return
+  let changed = false
+  suppressPreviewWatch = true
+  if (!formatTouched && cfg.default_export_format && formatMode.value !== cfg.default_export_format) {
+    formatMode.value = cfg.default_export_format
+    changed = true
+  }
+  if (!namingTouched && !namingTemplate.value && cfg.batch_download_naming) {
+    namingTemplate.value = cfg.batch_download_naming
+    changed = true
+  }
+  await nextTick()
+  suppressPreviewWatch = false
+  if (changed && totalCount.value > 0) {
+    void fetchPreview()
+  }
+})
+
 watch([namingTemplate, formatMode, () => props.novelIds], () => {
   if (suppressPreviewWatch || !props.isOpen) return
   if (totalCount.value === 0) {
@@ -122,7 +151,9 @@ watch(
   async (open) => {
     if (!open) return
     suppressPreviewWatch = true
-    formatMode.value = 'txt'
+    formatTouched = false
+    namingTouched = false
+    formatMode.value = systemConfig.value?.default_export_format ?? 'txt'
     zipName.value = '批量导出'
     namingTemplate.value = systemConfig.value?.batch_download_naming || ''
     await nextTick()
@@ -269,7 +300,7 @@ async function handleConfirm() {
           <li><code class="bg-gray-100 px-1 rounded">{date}</code> 创建日期</li>
           <li><code class="bg-gray-100 px-1 rounded">{series_name}</code> 系列名</li>
           <li><code class="bg-gray-100 px-1 rounded">{series_index}</code> 系列序号</li>
-          <li><code class="bg-gray-100 px-1 rounded">{source}</code> 数据源</li>
+          <li><code class="bg-gray-100 px-1 rounded">{source}</code> 书源</li>
         </ul>
       </div>
     </div>

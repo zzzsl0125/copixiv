@@ -200,6 +200,8 @@ function makeSystemConfig(globalProxy = 'http://127.0.0.1:7890'): SystemConfig {
   return {
     global_proxy_url: globalProxy,
     batch_download_naming: '{author_name}/{series_name}/#{series_index}_{title}_{id}',
+    default_export_format: 'txt',
+    export_retention_hours: 24,
     exclude_blocked_tag_novels: true,
     telegram_enabled: false,
     telegram_bot_token: '',
@@ -207,14 +209,27 @@ function makeSystemConfig(globalProxy = 'http://127.0.0.1:7890'): SystemConfig {
     telegram_chat_id: '',
     default_min_like: 500,
     default_min_text: 3000,
+    like_filter_tiers: [
+      { value: 500, color: '#bbf7d0' },
+      { value: 2500, color: '#fef08a' },
+      { value: 5000, color: '#fecaca' },
+    ],
+    text_filter_tiers: [3000, 10000, 30000],
     default_order_by: 'random',
     default_page_size: 30,
+    search_history_limit: 50,
+    failed_max_retries: 3,
+    author_update_cooldown_hours: 23,
+    default_task_timeout_sec: 1800,
+    epub_stale_days: 7,
     runtime_info: {
       download_dir: 'download',
       backup_dir: 'backups',
       cron_timezone: 'Asia/Shanghai',
       api_key_enabled: false,
       inheriting_proxy_sources: ['Pixiv'],
+      allowed_hosts: ['*'],
+      enabled_sources: ['Pixiv', 'Local'],
     },
   }
 }

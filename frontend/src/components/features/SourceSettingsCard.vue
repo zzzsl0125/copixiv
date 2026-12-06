@@ -458,7 +458,7 @@ async function handleRemoveKvRow(field: SettingFieldSpec, rowId: number): Promis
           to="/settings"
           class="text-blue-600 hover:text-blue-700 hover:underline font-medium"
         >
-          去系统设置修改 →
+          去其他设置修改 →
         </router-link>
       </div>
     </template>

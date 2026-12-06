@@ -42,8 +42,8 @@ export const DEFAULT_BROWSE_DEFAULTS: BrowseDefaults = {
  *
  * 阈值为什么必须随 section 走——**书架态不设门槛，浏览态才设**：
  * 服务端按 `like >= min_like` / `text >= min_text` 过滤（features/novels/repo.py:512-520），
- * 而「我的收藏 / 特别关注 / 我的上传」是「我的东西」的完整清单——首屏带门槛就是
- * 静默丢内容（本地书 `like=0`，不归零则「我的上传」恒空；特别关注曾因 500/3000
+ * 而「我的收藏 / 特别关注 / Local」是「我的东西」的完整清单——首屏带门槛就是
+ * 静默丢内容（本地书 `like=0`，不归零则「Local」恒空；特别关注曾因 500/3000
  * 藏掉 1395/4371 篇）。`novels`（小说列表）是浏览态，门槛才有筛选意义。
  *
  * 回归警示：`32a13bb` 之前，点任何书架都经 `useNovels.applySearchOrdering()` 把两个
@@ -137,7 +137,7 @@ function findMatchingShelf(
  *
  * 注意与 `resolveSection()` 的区别：后者返回 null 表示「侧边栏无高亮」，
  * 但阈值仍要有确定取值——自由搜索不能继承上一个 section 的 0/0 阈值，
- * 否则「我的上传」之后再搜别的关键词会悄悄失去 min_like 过滤。
+ * 否则「Local」之后再搜别的关键词会悄悄失去 min_like 过滤。
  */
 export function sectionFor(
   keyword: string,

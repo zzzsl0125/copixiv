@@ -49,6 +49,8 @@ function makeConfig(overrides: Partial<SystemConfig> = {}): SystemConfig {
   return {
     global_proxy_url: '',
     batch_download_naming: '{author_name}/{series_name}/#{series_index}_{title}_{id}',
+    default_export_format: 'txt',
+    export_retention_hours: 24,
     exclude_blocked_tag_novels: true,
     telegram_enabled: false,
     telegram_bot_token: '',
@@ -56,14 +58,27 @@ function makeConfig(overrides: Partial<SystemConfig> = {}): SystemConfig {
     telegram_chat_id: '',
     default_min_like: 500,
     default_min_text: 3000,
+    like_filter_tiers: [
+      { value: 500, color: '#bbf7d0' },
+      { value: 2500, color: '#fef08a' },
+      { value: 5000, color: '#fecaca' },
+    ],
+    text_filter_tiers: [3000, 10000, 30000],
     default_order_by: 'random',
     default_page_size: 30,
+    search_history_limit: 50,
+    failed_max_retries: 3,
+    author_update_cooldown_hours: 23,
+    default_task_timeout_sec: 1800,
+    epub_stale_days: 7,
     runtime_info: {
       download_dir: 'download',
       backup_dir: 'backups',
       cron_timezone: 'Asia/Shanghai',
       api_key_enabled: false,
       inheriting_proxy_sources: ['Pixiv'],
+      allowed_hosts: ['*'],
+      enabled_sources: ['Pixiv', 'Local'],
     },
     ...overrides,
   }
@@ -111,6 +126,8 @@ describe('Settings view (compact auto-save + tooltips)', () => {
           cron_timezone: 'Asia/Tokyo',
           api_key_enabled: true,
           inheriting_proxy_sources: ['Pixiv', 'ESJZone'],
+          allowed_hosts: ['reader.example.com'],
+          enabled_sources: ['Pixiv', 'ESJZone', 'Local'],
         },
       }),
     )
@@ -118,6 +135,9 @@ describe('Settings view (compact auto-save + tooltips)', () => {
     expect(wrapper.find('[data-testid="settings-proxy-card"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="settings-telegram-card"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="settings-preferences-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-export-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-crawl-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-runtime-card"]').exists()).toBe(true)
     expect(wrapper.find('button[type="submit"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('保存代理设置')
     expect(wrapper.text()).not.toContain('保存通知设置')
@@ -126,13 +146,15 @@ describe('Settings view (compact auto-save + tooltips)', () => {
     expect(wrapper.find('button[aria-label="刷新"]').exists()).toBe(false)
 
     const tooltips = wrapper.findAll('[role="tooltip"]')
-    expect(tooltips.length).toBeGreaterThanOrEqual(9)
+    expect(tooltips.length).toBeGreaterThanOrEqual(15)
 
     const runtimeCard = wrapper.get('[data-testid="settings-runtime-card"]')
     expect(runtimeCard.text()).toContain('/data/novels')
     expect(runtimeCard.text()).toContain('/data/backups')
     expect(runtimeCard.text()).toContain('Asia/Tokyo')
     expect(runtimeCard.text()).toContain('已开启')
+    expect(runtimeCard.text()).toContain('Pixiv、ESJZone、Local')
+    expect(runtimeCard.text()).toContain('reader.example.com')
     expect(wrapper.get('[data-testid="settings-proxy-card"]').text()).toContain('Pixiv、ESJZone')
 
     wrapper.unmount()
@@ -320,11 +342,168 @@ describe('Settings view (compact auto-save + tooltips)', () => {
     await flushPromises()
     expect(mocks.updateConfig).toHaveBeenLastCalledWith({ exclude_blocked_tag_novels: false })
 
+    // New modular card controls: search history limit, export format, failed retries bounds
+    const historyInput = wrapper.get('[data-testid="input-search-history-limit"]')
+    mocks.updateConfig.mockResolvedValueOnce(makeConfig({ search_history_limit: 120 }))
+    await historyInput.setValue('120')
+    await historyInput.trigger('blur')
+    await flushPromises()
+    expect(mocks.updateConfig).toHaveBeenLastCalledWith({ search_history_limit: 120 })
+
+    mocks.updateConfig.mockResolvedValueOnce(makeConfig({ default_export_format: 'prefer_epub' }))
+    await wrapper.get('[data-testid="select-default-export-format"]').setValue('prefer_epub')
+    await flushPromises()
+    expect(mocks.updateConfig).toHaveBeenLastCalledWith({ default_export_format: 'prefer_epub' })
+
+    const retriesInput = wrapper.get('[data-testid="input-failed-max-retries"]')
+    await retriesInput.setValue('25')
+    await retriesInput.trigger('blur')
+    await flushPromises()
+    expect(mocks.toast.error).toHaveBeenCalledWith(expect.stringContaining('1 ~ 20'))
+    expect(retriesInput.classes()).toContain('border-red-500')
+
+    mocks.updateConfig.mockResolvedValueOnce(makeConfig({ failed_max_retries: 5 }))
+    await retriesInput.setValue('5')
+    await retriesInput.trigger('blur')
+    await flushPromises()
+    expect(mocks.updateConfig).toHaveBeenLastCalledWith({ failed_max_retries: 5 })
+
     wrapper.unmount()
   })
 
-  it('BatchDownloadModal allows saving edited naming template as system default', async () => {
-    const initial = makeConfig()
+  it('validates and auto-saves inline-* filter tiers, previews swatches, and syncs default_min_*', async () => {
+    const { wrapper } = await mountSettings(makeConfig())
+
+    expect(wrapper.find('[data-testid="select-default-min-like"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="select-default-min-text"]').exists()).toBe(false)
+
+    const likeInput = wrapper.get('[data-testid="input-like-filter-tiers"]')
+    const textInput = wrapper.get('[data-testid="input-text-filter-tiers"]')
+
+    expect((likeInput.element as HTMLInputElement).value).toBe(
+      '*500:#bbf7d0, 2500:#fef08a, 5000:#fecaca',
+    )
+    expect((textInput.element as HTMLInputElement).value).toBe('*3000, 10000, 30000')
+    expect(wrapper.get('[data-testid="like-tiers-preview"]').text()).toContain('500 (#bbf7d0)')
+    expect(wrapper.get('[data-testid="like-tiers-preview"]').text()).toContain('默认')
+
+    // Validation rejects empty, invalid hex color, and multiple * markers
+    await likeInput.setValue('   ')
+    await likeInput.trigger('blur')
+    await flushPromises()
+    expect(likeInput.classes()).toContain('border-red-500')
+    expect(mocks.toast.error).toHaveBeenCalledWith(expect.stringContaining('不能为空'))
+
+    await likeInput.setValue('500:notacolor')
+    await likeInput.trigger('blur')
+    await flushPromises()
+    expect(likeInput.classes()).toContain('border-red-500')
+
+    await likeInput.setValue('*500:#bbf7d0, *2500:#fef08a')
+    await likeInput.trigger('blur')
+    await flushPromises()
+    expect(likeInput.classes()).toContain('border-red-500')
+    expect(mocks.toast.error).toHaveBeenCalledWith(expect.stringContaining('最多只能用 * 标记一个'))
+
+    // Moving * to another tier saves both tiers and default_min_like in one request
+    mocks.updateConfig.mockResolvedValueOnce(makeConfig({ default_min_like: 2500 }))
+    await likeInput.setValue('500:#bbf7d0, *2500:#fef08a, 5000:#fecaca')
+    await likeInput.trigger('blur')
+    await flushPromises()
+    await nextTick()
+    expect(mocks.updateConfig).toHaveBeenLastCalledWith({
+      like_filter_tiers: [
+        { value: 500, color: '#bbf7d0' },
+        { value: 2500, color: '#fef08a' },
+        { value: 5000, color: '#fecaca' },
+      ],
+      default_min_like: 2500,
+    })
+    expect((likeInput.element as HTMLInputElement).value).toBe(
+      '500:#bbf7d0, *2500:#fef08a, 5000:#fecaca',
+    )
+
+    // Removing * completely (plus unsorted + Chinese punctuation + #RGB) saves default_min_like=0
+    const nextLikeTiers = [
+      { value: 1000, color: '#aabbcc' },
+      { value: 4000, color: '#112233' },
+    ]
+    mocks.updateConfig.mockResolvedValueOnce(
+      makeConfig({
+        like_filter_tiers: nextLikeTiers,
+        default_min_like: 0,
+      }),
+    )
+    await likeInput.setValue('4000：#112233，1000：#ABC')
+    await nextTick()
+    expect(wrapper.get('[data-testid="like-tiers-preview"]').text()).toContain('1.0k (#aabbcc)')
+    expect(wrapper.get('[data-testid="like-tiers-preview"]').text()).not.toContain('默认')
+    await likeInput.trigger('blur')
+    await flushPromises()
+    await nextTick()
+
+    expect(mocks.updateConfig).toHaveBeenLastCalledWith({
+      like_filter_tiers: nextLikeTiers,
+      default_min_like: 0,
+    })
+    expect(likeInput.classes()).not.toContain('border-red-500')
+    expect((likeInput.element as HTMLInputElement).value).toBe('1000:#aabbcc, 4000:#112233')
+
+    // Text tiers: rejects empty and multiple * markers
+    await textInput.setValue('')
+    await textInput.trigger('blur')
+    await flushPromises()
+    expect(textInput.classes()).toContain('border-red-500')
+
+    await textInput.setValue('*3000, *10000')
+    await textInput.trigger('blur')
+    await flushPromises()
+    expect(textInput.classes()).toContain('border-red-500')
+    expect(mocks.toast.error).toHaveBeenCalledWith(expect.stringContaining('最多只能用 * 标记一个'))
+
+    // Moving * and removing * on text tiers
+    mocks.updateConfig.mockResolvedValueOnce(
+      makeConfig({
+        like_filter_tiers: nextLikeTiers,
+        text_filter_tiers: [5000, 15000],
+        default_min_like: 0,
+        default_min_text: 15000,
+      }),
+    )
+    await textInput.setValue('*15000，5000')
+    await textInput.trigger('blur')
+    await flushPromises()
+    await nextTick()
+    expect(mocks.updateConfig).toHaveBeenLastCalledWith({
+      text_filter_tiers: [5000, 15000],
+      default_min_text: 15000,
+    })
+    expect((textInput.element as HTMLInputElement).value).toBe('5000, *15000')
+
+    mocks.updateConfig.mockResolvedValueOnce(
+      makeConfig({
+        like_filter_tiers: nextLikeTiers,
+        text_filter_tiers: [5000, 15000],
+        default_min_like: 0,
+        default_min_text: 0,
+      }),
+    )
+    await textInput.setValue('15000, 5000')
+    await textInput.trigger('blur')
+    await flushPromises()
+    await nextTick()
+    expect(mocks.updateConfig).toHaveBeenLastCalledWith({
+      text_filter_tiers: [5000, 15000],
+      default_min_text: 0,
+    })
+    expect(textInput.classes()).not.toContain('border-red-500')
+    expect((textInput.element as HTMLInputElement).value).toBe('5000, 15000')
+
+    wrapper.unmount()
+  })
+
+  it('BatchDownloadModal initializes formatMode from system default_export_format and allows saving default naming', async () => {
+    const initial = makeConfig({ default_export_format: 'prefer_epub' })
     mocks.getConfig.mockResolvedValue(initial)
     mocks.updateConfig.mockResolvedValueOnce(
       makeConfig({ batch_download_naming: 'custom/{id}_{title}' }),
@@ -344,6 +523,10 @@ describe('Settings view (compact auto-save + tooltips)', () => {
     })
     await flushPromises()
     await nextTick()
+
+    const checkedRadio = wrapper.find('[role="radio"][aria-checked="true"]')
+    expect(checkedRadio.exists()).toBe(true)
+    expect(checkedRadio.attributes('value')).toBe('prefer_epub')
 
     expect(wrapper.find('[data-testid="save-default-naming-btn"]').exists()).toBe(false)
 

@@ -3,7 +3,7 @@ import type { UploadResponse } from '../types'
 
 export const libraryApi = {
   /**
-   * 批量上传本地书籍（我的上传）。multipart/form-data，字段名固定 `files`。
+   * 批量上传本地书籍（Local）。multipart/form-data，字段名固定 `files`。
    * 收 .txt 与 .epub（同一批可混），逐条结果在响应体里；部分成功也是 200，
    * 无文件是 400。
    */

@@ -36,7 +36,7 @@ describe('TaskEditModal method grouping, source badges, and per-task notify', ()
     mocks.getTaskMethods.mockResolvedValue([
       {
         name: 'source_fetch',
-        description: '从指定或自动识别的数据源抓取书本/系列/章节',
+        description: '从指定或自动识别的书源抓取书本/系列/章节',
         source: null,
         default_notify: true,
         arguments: [
@@ -111,7 +111,7 @@ describe('TaskEditModal method grouping, source badges, and per-task notify', ()
     await wrapper.get('select').setValue('source_fetch')
     await nextTick()
     expect(wrapper.text()).toContain('通用')
-    expect(wrapper.text()).toContain('从指定或自动识别的数据源抓取书本/系列/章节')
+    expect(wrapper.text()).toContain('从指定或自动识别的书源抓取书本/系列/章节')
 
     // Switch to a Pixiv-specific method -> Pixiv 专用 badge
     await wrapper.get('select').setValue('novel_follow')
@@ -257,5 +257,107 @@ describe('TaskEditModal method grouping, source badges, and per-task notify', ()
     await bellBtns[0]!.trigger('click')
     expect(listWrapper.emitted('toggle-notify')).toEqual([[tasks[0]]])
     listWrapper.unmount()
+  })
+
+  it('renders options dropdowns (coerced to integer) and tri-state select for nullable booleans', async () => {
+    mocks.getTaskMethods.mockResolvedValue([
+      {
+        name: 'source_fetch',
+        description: '从指定或自动识别的书源抓取书本/系列/章节',
+        source: null,
+        default_notify: true,
+        arguments: [
+          {
+            name: 'refs',
+            type: 'array',
+            required: false,
+            nullable: false,
+            default: [],
+            description: null,
+          },
+          {
+            name: 'force',
+            type: 'boolean',
+            required: false,
+            nullable: true,
+            default: null,
+            description: '留空自动判断',
+          },
+        ],
+      },
+      {
+        name: 'esj_ranking',
+        description: 'ESJ 排行榜',
+        source: 'esj',
+        default_notify: true,
+        arguments: [
+          {
+            name: 'category',
+            type: 'integer',
+            required: false,
+            nullable: false,
+            default: 2,
+            description: 'ESJ 分类',
+            options: [
+              { value: 0, label: '全部 (0)' },
+              { value: 1, label: '日轻 (1)' },
+              { value: 2, label: '原创 (2)' },
+            ],
+          },
+        ],
+      },
+    ])
+
+    const wrapper = mount(TaskEditModal, {
+      props: {
+        isOpen: true,
+        task: null,
+        loading: false,
+      },
+      global: {
+        stubs: { teleport: true },
+      },
+    })
+    await flushPromises()
+    await nextTick()
+
+    // Nullable boolean defaults to auto ("" -> null) and preserves true/false selections
+    await wrapper.get('select').setValue('source_fetch')
+    await nextTick()
+    const forceSelect = wrapper.get('[data-testid="task-arg-force"]')
+    expect((forceSelect.element as HTMLSelectElement).value).toBe('')
+
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.emitted('save')?.[0]?.[0]).toMatchObject({
+      task: 'source_fetch',
+      params: { refs: [], force: null },
+    })
+
+    await forceSelect.setValue('true')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.emitted('save')?.[1]?.[0]).toMatchObject({
+      params: { force: true },
+    })
+
+    await forceSelect.setValue('false')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.emitted('save')?.[2]?.[0]).toMatchObject({
+      params: { force: false },
+    })
+
+    // Options dropdown renders labels and coerces selected integer values cleanly
+    await wrapper.get('select').setValue('esj_ranking')
+    await nextTick()
+    const categorySelect = wrapper.get('[data-testid="task-arg-category"]')
+    const optionLabels = categorySelect.findAll('option').map((o) => o.text())
+    expect(optionLabels).toEqual(['全部 (0)', '日轻 (1)', '原创 (2)'])
+    await categorySelect.setValue('1')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.emitted('save')?.[3]?.[0]).toMatchObject({
+      task: 'esj_ranking',
+      params: { category: 1 },
+    })
+
+    wrapper.unmount()
   })
 })

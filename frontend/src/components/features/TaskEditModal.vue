@@ -110,17 +110,31 @@ const savedParams = (): Record<string, unknown> =>
     ? props.task.params
     : {}
 
-const toFormValue = (value: unknown, type: TaskArgumentField['type']): unknown => {
-  if (type === 'array') {
+const isNullableBoolArg = (arg: TaskArgumentField): boolean =>
+  arg.type === 'boolean' && Boolean(arg.nullable)
+
+const hasOptionsArg = (arg: TaskArgumentField): boolean =>
+  Boolean(arg.options && arg.options.length > 0)
+
+const toFormValue = (value: unknown, arg: TaskArgumentField): unknown => {
+  if (arg.type === 'array') {
     if (value == null) return ''
     return typeof value === 'string' ? value : JSON.stringify(value)
   }
-  if (type === 'boolean') return !!value
+  if (isNullableBoolArg(arg)) {
+    if (value === true) return 'true'
+    if (value === false) return 'false'
+    return ''
+  }
+  if (arg.type === 'boolean') return !!value
   return value == null ? '' : value
 }
 
 const defaultFormValue = (arg: TaskArgumentField): unknown => {
-  if (arg.default != null) return toFormValue(arg.default, arg.type)
+  if (isNullableBoolArg(arg)) {
+    return toFormValue(arg.default, arg)
+  }
+  if (arg.default != null) return toFormValue(arg.default, arg)
   if (arg.type === 'boolean') return false
   if (arg.type === 'array') return '[]'
   return ''
@@ -134,7 +148,7 @@ const initialDynamicParams = (taskName: string): Record<string, unknown> => {
   for (const arg of method.arguments) {
     next[arg.name] =
       current[arg.name] !== undefined
-        ? toFormValue(current[arg.name], arg.type)
+        ? toFormValue(current[arg.name], arg)
         : defaultFormValue(arg)
   }
   return next
@@ -194,6 +208,11 @@ const coerceFormValue = (arg: TaskArgumentField, value: unknown): unknown => {
     if (Array.isArray(value)) return value
     const text = typeof value === 'string' ? value.trim() : ''
     return text === '' ? [] : JSON.parse(text)
+  }
+  if (isNullableBoolArg(arg)) {
+    if (value === '' || value == null) return null
+    if (value === 'true' || value === true) return true
+    return false
   }
   if (arg.type === 'boolean') return !!value
   const text = value == null ? '' : String(value)
@@ -303,7 +322,32 @@ const handleSave = () => {
           <p v-if="arg.description" class="mt-0.5 text-xs text-gray-500">{{ arg.description }}</p>
         </div>
         <div class="w-2/3">
-          <div v-if="arg.type === 'boolean'" class="flex items-center">
+          <select
+            v-if="hasOptionsArg(arg)"
+            v-model="dynamicParams[arg.name]"
+            :data-testid="`task-arg-${arg.name}`"
+            class="block w-full border border-gray-300 rounded-md shadow-sm py-1.5 px-3 bg-white focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
+          >
+            <option v-if="arg.nullable" value="">自动（默认）</option>
+            <option
+              v-for="opt in arg.options"
+              :key="String(opt.value)"
+              :value="opt.value"
+            >
+              {{ opt.label }}
+            </option>
+          </select>
+          <select
+            v-else-if="isNullableBoolArg(arg)"
+            v-model="dynamicParams[arg.name]"
+            :data-testid="`task-arg-${arg.name}`"
+            class="block w-full border border-gray-300 rounded-md shadow-sm py-1.5 px-3 bg-white focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
+          >
+            <option value="">自动（留空默认）</option>
+            <option value="true">是 (true)</option>
+            <option value="false">否 (false)</option>
+          </select>
+          <div v-else-if="arg.type === 'boolean'" class="flex items-center">
             <AppCheckbox
               :model-value="!!dynamicParams[arg.name]"
               @update:model-value="dynamicParams[arg.name] = $event"
@@ -342,7 +386,7 @@ const handleSave = () => {
         />
         <HelpTooltip
           label="任务通知说明"
-          text="需在「系统设置」中开启 Telegram 通知渠道总开关并配置凭据后生效"
+          text="需在「其他设置」中开启 Telegram 通知渠道总开关并配置凭据后生效"
         />
       </div>
     </div>

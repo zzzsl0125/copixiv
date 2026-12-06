@@ -131,7 +131,7 @@ export function useSources() {
 
   const loading = computed(() => query.isPending.value)
   const error = computed<string | null>(() =>
-    query.error.value ? getApiErrorMessage(query.error.value, '获取数据源列表失败') : null,
+    query.error.value ? getApiErrorMessage(query.error.value, '获取书源列表失败') : null,
   )
 
   const getSource = (source: string): SourceItem | undefined =>

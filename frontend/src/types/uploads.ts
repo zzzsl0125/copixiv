@@ -1,4 +1,4 @@
-/** 本地书籍上传（我的上传）领域类型。权威：docs/LIBRARY_DESIGN.md §4/§4.1
+/** 本地书籍上传（Local）领域类型。权威：docs/LIBRARY_DESIGN.md §4/§4.1
  *  后端端点 POST /api/library/uploads（multipart，字段名 `files` 重复多次）。
  *  收 .txt 与 .epub：TXT 解码入库，EPUB 抽正文 + 保留原件。
  *
