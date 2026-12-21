@@ -1,11 +1,11 @@
 use crate::interner::StringInterner;
-use crate::model::NovelRecord;
+use crate::model::{DocKey, NovelRecord};
 use crate::storage::EngineState;
 
 impl EngineState {
     pub fn materialize_doc(&self, doc: u32) -> NovelRecord {
         let idx = doc as usize;
-        let id = self.doc_ids[idx];
+        let id = self.latest_novel_ids[idx];
         let title = self.title_arena.get_str(doc).to_owned();
         let author_id = (!self.null_author_id.contains(doc)).then(|| self.author_id[idx]);
         let an_sid = self.doc_author_name[idx];
@@ -20,15 +20,16 @@ impl EngineState {
         let text = self.texts[idx] as i64;
         let like = self.likes[idx] as i64;
         let view = self.views[idx] as i64;
-        let has_epub = self.has_epub[idx] as i32;
-        let create_time_us =
-            (!self.null_create_time.contains(doc)).then(|| self.create_time_us[idx]);
+        let has_epub = self.has_epub_bitmap.contains(doc);
+        let file_missing = self.file_missing_bitmap.contains(doc);
+        let create_time_us = self.create_time_us[idx];
         let src_sid = self.doc_source[idx];
         let source = if src_sid != StringInterner::NONE {
             self.source_interner.get_str(src_sid).to_owned()
         } else {
             "pixiv".to_string()
         };
+        let source_key = self.source_key_arena.get_str(doc).to_owned();
         let is_favourite = self.fav_bitmap.contains(doc);
         let is_special_follow = self.sf_bitmap.contains(doc);
         let tags = self
@@ -51,8 +52,10 @@ impl EngineState {
             like,
             view,
             has_epub,
+            file_missing,
             create_time_us,
             source,
+            source_key,
             is_favourite,
             is_special_follow,
             tags,
@@ -64,7 +67,19 @@ impl EngineState {
     pub fn get_novel_rows_by_ids(&self, novel_ids: &[i64]) -> Vec<NovelRecord> {
         let mut out = Vec::with_capacity(novel_ids.len());
         for &nid in novel_ids {
-            if let Some(&doc) = self.id_to_doc.get(&nid) {
+            if let Some(&doc) = self.rep_id_to_doc.get(&nid) {
+                if self.alive.contains(doc) {
+                    out.push(self.materialize_doc(doc));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn get_series_rows_by_ids(&self, series_ids: &[i64]) -> Vec<NovelRecord> {
+        let mut out = Vec::with_capacity(series_ids.len());
+        for &sid in series_ids {
+            if let Some(&doc) = self.key_to_doc.get(&DocKey::Series(sid)) {
                 if self.alive.contains(doc) {
                     out.push(self.materialize_doc(doc));
                 }

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
-from sqlalchemy import any_, func, or_, select
+from sqlalchemy import any_, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from copixiv.core.exceptions import ValidationError
@@ -25,7 +25,7 @@ from copixiv.core.sources import SourceCapability, SourceRuntimeConfig
 from copixiv.core.time import datetime_to_us, us_to_datetime
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
-from copixiv.db.novel_snapshot import fold_series_rows, pack_epub_flags, unpack_epub_flags
+from copixiv.db.novel_snapshot import fold_series_rows
 from copixiv.features.novels import field_policy
 from copixiv.features.novels.schemas import NovelBase
 from copixiv.query_engine.adapter import RustNovelQueryEngine
@@ -55,6 +55,7 @@ _STR_FILTER_COLS = frozenset(
         "author_name",
         "series_name",
         "source",
+        "source_key",
     }
 )
 _FILTERABLE_NOVEL_FIELDS = _INT_FILTER_COLS | _STR_FILTER_COLS
@@ -230,8 +231,7 @@ def _categorize_conditions(conditions) -> tuple[set[str], set[str], dict[str, st
 
 def _novel_from_record(rec: copixiv_rs.NovelRecord | SlimNovelRecord) -> NovelBase:
     """Materialize a card-projection :class:`NovelBase` directly from Rust ``NovelRecord`` or ``SlimNovelRecord``."""
-    has_epub, file_missing = unpack_epub_flags(int(rec.has_epub))
-    return NovelBase.model_construct(
+    card = NovelBase.model_construct(
         id=rec.id,
         title=rec.title,
         author_id=rec.author_id,
@@ -240,8 +240,8 @@ def _novel_from_record(rec: copixiv_rs.NovelRecord | SlimNovelRecord) -> NovelBa
         view=rec.view,
         text=rec.text,
         create_time=us_to_datetime(rec.create_time_us),
-        has_epub=has_epub,
-        file_missing=file_missing,
+        has_epub=bool(rec.has_epub),
+        file_missing=bool(rec.file_missing),
         tags=list(rec.tags),
         is_favourite=rec.is_favourite,
         is_special_follow=rec.is_special_follow,
@@ -254,6 +254,8 @@ def _novel_from_record(rec: copixiv_rs.NovelRecord | SlimNovelRecord) -> NovelBa
         is_series=bool(getattr(rec, "is_series", False)),
         chapter_count=int(getattr(rec, "chapter_count", 1)),
     )
+    card._source_key = str(getattr(rec, "source_key", "") or "")
+    return card
 
 
 def _novel_with_names_select():
@@ -278,7 +280,7 @@ def _novel_base_from_orm(
     is_special_follow: bool = False,
 ) -> NovelBase:
     """Convert an ORM ``Novel`` row into an un-folded chapter :class:`NovelBase`."""
-    return NovelBase.model_construct(
+    card = NovelBase.model_construct(
         id=int(obj.id),
         title=obj.title,
         author_id=obj.author_id,
@@ -301,6 +303,8 @@ def _novel_base_from_orm(
         is_series=False,
         chapter_count=1,
     )
+    card._source_key = str(obj.source_key or "")
+    return card
 
 
 def _novel_from_orm(
@@ -335,6 +339,12 @@ def _novel_from_orm(
     )
 
 
+def _embedded_source_key(novel: NovelBase | StoredNovel) -> str | None:
+    if isinstance(novel, StoredNovel):
+        return novel.source_key
+    return getattr(novel, "_source_key", None)
+
+
 def hydrate_novel_links(
     session: Session,
     novels: Sequence[NovelBase | StoredNovel],
@@ -342,7 +352,11 @@ def hydrate_novel_links(
     source_service: Any | None = None,
     source_registry: Any | None = None,
 ) -> None:
-    """Populate ``external_url`` and ``can_sync`` on materialized novels in-place."""
+    """Populate ``external_url`` and ``can_sync`` on materialized novels in-place.
+
+    Uses the ``source_key`` already carried by Rust ``NovelRecord`` / ORM rows for
+    zero-PG-query hydration, falling back to PG only for bare ``NovelBase`` objects.
+    """
     if not novels:
         return
 
@@ -352,37 +366,39 @@ def hydrate_novel_links(
         else (source_registry or field_policy._get_registry())
     )
 
-    extra_novel_ids = sorted(
+    fallback_novel_ids = sorted(
         {
             int(novel.id)
             for novel in novels
-            if not (getattr(novel, "is_series", False) and novel.series_id is not None)
+            if _embedded_source_key(novel) is None
+            and not (getattr(novel, "is_series", False) and novel.series_id is not None)
             and str(novel.source) != SOURCE_LOCAL
         }
     )
     novel_source_keys: dict[int, str] = {}
-    if extra_novel_ids:
+    if fallback_novel_ids:
         rows = session.execute(
             select(models.Novel.id, models.Novel.source_key).where(
-                models.Novel.id == any_(cast(Any, extra_novel_ids))
+                models.Novel.id == any_(cast(Any, fallback_novel_ids))
             )
         ).all()
         novel_source_keys = {int(nid): str(skey) for nid, skey in rows if skey}
 
-    extra_series_ids = sorted(
+    fallback_series_ids = sorted(
         {
             int(novel.series_id)
             for novel in novels
-            if getattr(novel, "is_series", False)
+            if _embedded_source_key(novel) is None
+            and getattr(novel, "is_series", False)
             and novel.series_id is not None
             and str(novel.source) != SOURCE_LOCAL
         }
     )
     series_source_keys: dict[int, str] = {}
-    if extra_series_ids:
+    if fallback_series_ids:
         srows = session.execute(
             select(models.Series.series_id, models.Series.source_key).where(
-                models.Series.series_id == any_(cast(Any, extra_series_ids))
+                models.Series.series_id == any_(cast(Any, fallback_series_ids))
             )
         ).all()
         series_source_keys = {int(sid): str(skey) for sid, skey in srows if skey}
@@ -400,12 +416,17 @@ def hydrate_novel_links(
                 )
         runtime = runtime_cache[src]
 
+        embedded = _embedded_source_key(novel)
         is_series_card = bool(getattr(novel, "is_series", False) and novel.series_id is not None)
-        if is_series_card and novel.series_id is not None:
-            skey: str | None = None if src == SOURCE_LOCAL else series_source_keys.get(int(novel.series_id))
+        if src == SOURCE_LOCAL:
+            novel.external_url = None
+        elif is_series_card and novel.series_id is not None:
+            skey: str | None = (
+                embedded if embedded is not None else series_source_keys.get(int(novel.series_id))
+            )
             novel.external_url = registry.build_external_url(src, "series", skey, runtime) if skey else None
         else:
-            skey = None if src == SOURCE_LOCAL else novel_source_keys.get(int(novel.id))
+            skey = embedded if embedded is not None else novel_source_keys.get(int(novel.id))
             novel.external_url = registry.build_external_url(src, "novel", skey, runtime) if skey else None
 
         novel.can_sync = bool(
@@ -741,73 +762,102 @@ class SQLAlchemyNovelReadRepository:
         only_blocked: bool = False,
         restrict_ids: list[int] | None = None,
     ) -> list[NovelBase]:
-        """Return filtered individual chapter cards for *series_id* directly from PostgreSQL."""
+        """Return filtered individual chapter cards for *series_id* via minimal PG SQL.
+
+        Tag and blocked-tag matching uses PostgreSQL ``LOWER()`` so case-insensitive
+        semantics strictly match the in-process Rust engine.
+        """
         tags, kw_segments, int_filters, str_filters, only_fav, only_sf = self._parse_spec_conditions(spec)
 
         setting_row = self.session.execute(
             select(models.Setting.value).where(models.Setting.key == EXCLUDE_BLOCKED_SETTING_KEY)
         ).scalar_one_or_none()
         exclude_active = resolve_exclude_blocked(spec.exclude_blocked_tags, setting_row)
-        blocked_tags = {
-            str(t)
-            for t in self.session.execute(
-                select(models.TagPreference.tag).where(
-                    models.TagPreference.preference == models.TagPreferenceORM.blocked
+        blocked_lower = sorted(
+            {
+                _ascii_lower(str(t))
+                for t in self.session.execute(
+                    select(models.TagPreference.tag).where(
+                        models.TagPreference.preference == models.TagPreferenceORM.blocked
+                    )
                 )
-            )
-            .scalars()
-            .all()
-        }
+                .scalars()
+                .all()
+                if t
+            }
+        )
 
-        if only_blocked and (not exclude_active or not blocked_tags):
+        if only_blocked and (not exclude_active or not blocked_lower):
             return []
 
         stmt = _novel_with_names_select().where(models.Novel.series_id == series_id)
-        rows = self.session.execute(stmt).all()
-        restrict_set = set(restrict_ids) if restrict_ids is not None else None
-        exclude_set = set(spec.exclude_ids) if spec.exclude_ids else None
-        low_segments = [_ascii_lower(seg) for seg in dict.fromkeys(kw_segments) if seg]
+        if restrict_ids is not None:
+            if not restrict_ids:
+                return []
+            stmt = stmt.where(models.Novel.id == any_(cast(Any, list(restrict_ids))))
+        if spec.exclude_ids:
+            stmt = stmt.where(~(models.Novel.id == any_(cast(Any, list(spec.exclude_ids)))))
+        if only_fav:
+            stmt = stmt.where(models.Novel.is_favourite.is_(True))
+        if only_sf:
+            stmt = stmt.where(models.Author.is_special_follow.is_(True))
+        if spec.min_like is not None and spec.min_like > 0:
+            stmt = stmt.where(models.Novel.likes >= spec.min_like)
+        if spec.min_text is not None and spec.min_text > 0:
+            stmt = stmt.where(models.Novel.char_count >= spec.min_text)
 
+        int_col_map: dict[str, Any] = {
+            "id": models.Novel.id,
+            "author_id": models.Novel.author_id,
+            "series_id": models.Novel.series_id,
+            "series_index": models.Novel.series_index,
+            "like": models.Novel.likes,
+            "view": models.Novel.views,
+            "text": models.Novel.char_count,
+        }
+        for field_name, val in int_filters:
+            if field_name == "has_epub":
+                if val not in (0, 1):
+                    return []
+                stmt = stmt.where(models.Novel.has_epub.is_(val == 1))
+            elif field_name == "series_id":
+                if val != series_id:
+                    return []
+            else:
+                stmt = stmt.where(int_col_map[field_name] == val)
+
+        str_col_map: dict[str, Any] = {
+            "title": models.Novel.title,
+            "author_name": models.Author.author_name,
+            "series_name": models.Series.series_name,
+            "source": models.Novel.source,
+            "source_key": models.Novel.source_key,
+        }
+        for field_name, str_val in str_filters:
+            stmt = stmt.where(str_col_map[field_name] == str_val)
+
+        for tag in tags:
+            t_col = func.unnest(models.Novel.tags).column_valued("t")
+            stmt = stmt.where(exists(select(1).where(func.lower(t_col) == _ascii_lower(tag))))
+
+        if blocked_lower:
+            b_col = func.unnest(models.Novel.tags).column_valued("t")
+            has_blocked_expr = exists(select(1).where(func.lower(b_col) == any_(cast(Any, blocked_lower))))
+            if only_blocked:
+                stmt = stmt.where(has_blocked_expr)
+            elif exclude_active:
+                stmt = stmt.where(~has_blocked_expr)
+
+        rows = self.session.execute(stmt).all()
+        low_segments = [_ascii_lower(seg) for seg in dict.fromkeys(kw_segments) if seg]
         matched: list[NovelBase] = []
         for obj, author_name, series_name, is_sf in rows:
-            nid = int(obj.id)
-            if restrict_set is not None and nid not in restrict_set:
-                continue
-            if exclude_set is not None and nid in exclude_set:
-                continue
-            if only_fav and not obj.is_favourite:
-                continue
-            if only_sf and not is_sf:
-                continue
-
             card = _novel_base_from_orm(
                 obj,
                 author_name=author_name,
                 series_name=series_name,
                 is_special_follow=bool(is_sf),
             )
-
-            if any(getattr(card, field) != val for field, val in int_filters):
-                continue
-            if any((getattr(card, field) or "") != val for field, val in str_filters):
-                continue
-
-            card_tags = set(card.tags)
-            if tags and not all(t in card_tags for t in tags):
-                continue
-
-            has_blocked = bool(blocked_tags and any(t in blocked_tags for t in card.tags))
-            if only_blocked:
-                if not has_blocked:
-                    continue
-            elif exclude_active and has_blocked:
-                continue
-
-            if spec.min_like is not None and spec.min_like > 0 and card.like < spec.min_like:
-                continue
-            if spec.min_text is not None and spec.min_text > 0 and card.text < spec.min_text:
-                continue
-
             if low_segments:
                 fields = [
                     _ascii_lower(card.title),
@@ -817,7 +867,6 @@ class SQLAlchemyNovelReadRepository:
                 ]
                 if not all(any(seg in f for f in fields) for seg in low_segments):
                     continue
-
             matched.append(card)
         return matched
 
@@ -1101,6 +1150,7 @@ class SQLAlchemyNovelReadRepository:
                 models.Series.author_id,
                 models.Author.author_name,
                 func.coalesce(models.Author.is_special_follow, False),
+                models.Series.source_key,
             )
             .select_from(models.Series)
             .outerjoin(models.Author, models.Author.author_id == models.Series.author_id)
@@ -1123,6 +1173,7 @@ class SQLAlchemyNovelReadRepository:
                 models.Novel.file_missing,
                 models.Novel.create_time,
                 models.Novel.source,
+                models.Novel.source_key,
                 models.Novel.is_favourite,
                 func.coalesce(models.Author.is_special_follow, False),
                 models.Novel.tags,
@@ -1136,35 +1187,39 @@ class SQLAlchemyNovelReadRepository:
         if not rows:
             return None
 
-        chapter_tuples = [
+        chapter_records = [
             SlimNovelRecord(
-                int(r[0]),
-                r[1],
-                r[2],
-                r[3],
-                r[4],
-                r[5],
-                r[6],
-                int(r[7]),
-                int(r[8]),
-                int(r[9]),
-                pack_epub_flags(bool(r[10]), bool(r[11])),
-                datetime_to_us(r[12]),
-                r[13],
-                bool(r[14]),
-                bool(r[15]),
-                list(r[16]) if r[16] else [],
-                1,
+                id=int(r[0]),
+                title=r[1],
+                author_id=r[2],
+                author_name=r[3],
+                series_id=r[4],
+                series_name=r[5],
+                series_index=r[6],
+                text=int(r[7]),
+                like=int(r[8]),
+                view=int(r[9]),
+                has_epub=bool(r[10]),
+                file_missing=bool(r[11]),
+                create_time_us=int(datetime_to_us(r[12]) or 0),
+                source=str(r[13]),
+                source_key=str(r[14] or ""),
+                is_favourite=bool(r[15]),
+                is_special_follow=bool(r[16]),
+                tags=list(r[17]) if r[17] else [],
+                chapter_count=1,
+                is_series=False,
             )
             for r in rows
         ]
         folded = fold_series_rows(
             series_id,
-            chapter_tuples,
+            chapter_records,
             series_name=srow[0] if srow is not None else None,
             series_author_id=srow[1] if srow is not None else None,
             series_author_name=srow[2] if srow is not None else None,
             series_author_sf=bool(srow[3]) if srow is not None else None,
+            series_source_key=str(srow[4]) if srow is not None and srow[4] else None,
         )
         return _novel_from_record(folded)
 

@@ -481,12 +481,19 @@ class SQLAlchemyNovelWriteRepository:
         ).all()
         deleted_ids = [row.id for row in rows]
         deleted_series_ids = {int(row.series_id) for row in rows if row.series_id is not None}
+        deleted_series_sources = {
+            int(row.series_id): str(row.source) for row in rows if row.series_id is not None and row.source
+        }
         source_key_pairs = [(row.source, row.source_key) for row in rows if row.source and row.source_key]
         self._cleanup_failed_novels(deleted_ids, source_key_pairs)
         if deleted_ids:
             engine_delta.record_novel_deletes(self.session, deleted_ids)
         if deleted_series_ids:
-            engine_delta.record_series_dirty(self.session, deleted_series_ids)
+            engine_delta.record_series_dirty(
+                self.session,
+                deleted_series_ids,
+                series_sources=deleted_series_sources,
+            )
         self.session.flush()
         paths = [row.path for row in rows if row.path]
         return len(deleted_ids), paths

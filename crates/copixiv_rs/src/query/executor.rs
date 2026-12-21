@@ -2,7 +2,7 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashSet;
 
-use crate::filter::{HotTrack, NumericRankItem, QueryFilter, SortAxis, TrackCursor};
+use crate::filter::{CanonNumKey, HotTrack, NumericRankItem, QueryFilter, SortAxis, TrackCursor};
 use crate::model::QueryPage;
 use crate::query::mask::CandidateMask;
 use crate::query::planner::ResidualMatcher;
@@ -96,7 +96,6 @@ impl EngineState {
             }
         }
 
-        // Choose the narrowest pre-sorted slice when clean `Like`/`Text` bounds beat scanning `base_bm`.
         let like_slice = (min_like > 0 && !self.tracks_dirty[HotTrack::Like as usize]).then(|| {
             let end = self.min_bound_track_end(HotTrack::Like, min_like, 0);
             &self.tracks[HotTrack::Like as usize][..end]
@@ -151,7 +150,10 @@ impl EngineState {
         let min_like = filter.min_like.unwrap_or(0);
         let min_text = filter.min_text.unwrap_or(0);
         let bm = self.verify_all_matching(&mask, min_like, min_text, &matchers);
-        let mut ids: Vec<i64> = bm.iter().map(|d| self.doc_ids[d as usize]).collect();
+        let mut ids: Vec<i64> = bm
+            .iter()
+            .map(|d| self.latest_novel_ids[d as usize])
+            .collect();
         ids.par_sort_unstable();
         ids
     }
@@ -163,7 +165,7 @@ impl EngineState {
         let mut docs: Vec<u32> = Vec::with_capacity(novel_ids.len());
         let mut seen = FxHashSet::with_capacity_and_hasher(novel_ids.len(), Default::default());
         for &nid in novel_ids {
-            if let Some(&doc) = self.id_to_doc.get(&nid) {
+            if let Some(&doc) = self.rep_id_to_doc.get(&nid) {
                 if self.alive.contains(doc) && seen.insert(doc) {
                     docs.push(doc);
                 }
@@ -180,7 +182,9 @@ impl EngineState {
                 }
             });
         }
-        docs.into_iter().map(|d| self.doc_ids[d as usize]).collect()
+        docs.into_iter()
+            .map(|d| self.latest_novel_ids[d as usize])
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -205,21 +209,21 @@ impl EngineState {
         match axis {
             SortAxis::Random => {
                 let (seed, rand_cursor) = match cursor {
-                    Some(TrackCursor::Random(s, h, cid)) => (*s, Some((*h, *cid))),
+                    Some(TrackCursor::Random(s, h, ctie)) => (*s, Some((*h, *ctie))),
                     None => (fresh_seed(), None),
                     Some(_) => return Err("Expected Random cursor".into()),
                 };
 
-                let total_slots = self.doc_ids.len() as u64;
+                let total_slots = self.doc_keys.len() as u64;
                 let cand_len = base_bm.len();
                 let (hits, has_more) = if limit == 0 || cand_len < 8192 {
-                    top_k_random_bitmap(base_bm, &self.doc_ids, seed, rand_cursor, limit, |d| {
+                    top_k_random_bitmap(base_bm, &self.doc_keys, seed, rand_cursor, limit, |d| {
                         self.doc_passes_inline(d, min_like, min_text, &matchers)
                     })
                 } else if cand_len.saturating_mul(2) >= total_slots {
                     top_k_random_parallel(
-                        self.doc_ids.len() as u32,
-                        &self.doc_ids,
+                        self.doc_keys.len() as u32,
+                        &self.doc_keys,
                         seed,
                         rand_cursor,
                         limit,
@@ -230,14 +234,14 @@ impl EngineState {
                     )
                 } else {
                     let docs: Vec<u32> = base_bm.iter().collect();
-                    top_k_random_slice(&docs, &self.doc_ids, seed, rand_cursor, limit, |d| {
+                    top_k_random_slice(&docs, &self.doc_keys, seed, rand_cursor, limit, |d| {
                         self.doc_passes_inline(d, min_like, min_text, &matchers)
                     })
                 };
 
                 let rand_out = if has_more && !hits.is_empty() {
-                    let (last_h, last_id, _) = hits[hits.len() - 1];
-                    Some((hex16_encode(seed), hex16_encode(last_h), last_id))
+                    let (last_h, last_tie, _) = hits[hits.len() - 1];
+                    Some((hex16_encode(seed), hex16_encode(last_h), last_tie))
                 } else {
                     None
                 };
@@ -263,20 +267,7 @@ impl EngineState {
             }
             SortAxis::Numeric(field) => {
                 let cursor_key = match cursor {
-                    Some(TrackCursor::Int(v_opt, cid)) => {
-                        let (is_null, cmp_val) = match v_opt {
-                            None => (true, 0i128),
-                            Some(v) => {
-                                let cv = if field == crate::filter::NumericField::AbsId {
-                                    cid.unsigned_abs() as i128
-                                } else {
-                                    *v as i128
-                                };
-                                (false, cv)
-                            }
-                        };
-                        Some(crate::filter::CanonNumKey::from_val(is_null, cmp_val, *cid))
-                    }
+                    Some(TrackCursor::Int(v, cid)) => Some(CanonNumKey::new(*v, *cid)),
                     None => None,
                     Some(_) => return Err("Expected integer/datetime cursor".into()),
                 };
@@ -339,7 +330,6 @@ impl EngineState {
                         }
                     }
                 } else {
-                    let null_end = track.partition_point(|&doc| self.field_is_null(field, doc));
                     let threshold_end = match hot {
                         HotTrack::Like if min_like > 0 => {
                             self.min_bound_track_end(HotTrack::Like, min_like, 0)
@@ -349,82 +339,19 @@ impl EngineState {
                         }
                         _ => track.len(),
                     };
-
-                    match cursor_key {
-                        Some(ckey) => 'asc_cur: {
-                            if ckey.is_null_rev == std::cmp::Reverse(false) {
-                                let cursor_end = track
-                                    .partition_point(|&doc| self.numeric_key(field, doc) < ckey);
-                                let end = cursor_end.min(threshold_end);
-                                if null_end < end {
-                                    for &doc in track[null_end..end].iter().rev() {
-                                        if (matches!(mask, CandidateMask::AllAlive)
-                                            || base_bm.contains(doc))
-                                            && self.doc_passes_inline(
-                                                doc, min_like, min_text, &matchers,
-                                            )
-                                        {
-                                            out.push(doc);
-                                            if out.len() > limit {
-                                                break 'asc_cur;
-                                            }
-                                        }
-                                    }
-                                }
-                                for &doc in track[..null_end].iter().rev() {
-                                    if (matches!(mask, CandidateMask::AllAlive)
-                                        || base_bm.contains(doc))
-                                        && self
-                                            .doc_passes_inline(doc, min_like, min_text, &matchers)
-                                    {
-                                        out.push(doc);
-                                        if out.len() > limit {
-                                            break 'asc_cur;
-                                        }
-                                    }
-                                }
-                            } else {
-                                let null_cursor_end = track[..null_end]
-                                    .partition_point(|&doc| self.numeric_key(field, doc) < ckey);
-                                for &doc in track[..null_cursor_end].iter().rev() {
-                                    if (matches!(mask, CandidateMask::AllAlive)
-                                        || base_bm.contains(doc))
-                                        && self
-                                            .doc_passes_inline(doc, min_like, min_text, &matchers)
-                                    {
-                                        out.push(doc);
-                                        if out.len() > limit {
-                                            break 'asc_cur;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        None => 'asc_outer: {
-                            if null_end < threshold_end {
-                                for &doc in track[null_end..threshold_end].iter().rev() {
-                                    if (matches!(mask, CandidateMask::AllAlive)
-                                        || base_bm.contains(doc))
-                                        && self
-                                            .doc_passes_inline(doc, min_like, min_text, &matchers)
-                                    {
-                                        out.push(doc);
-                                        if out.len() > limit {
-                                            break 'asc_outer;
-                                        }
-                                    }
-                                }
-                            }
-                            for &doc in track[..null_end].iter().rev() {
-                                if (matches!(mask, CandidateMask::AllAlive)
-                                    || base_bm.contains(doc))
-                                    && self.doc_passes_inline(doc, min_like, min_text, &matchers)
-                                {
-                                    out.push(doc);
-                                    if out.len() > limit {
-                                        break 'asc_outer;
-                                    }
-                                }
+                    let end = match cursor_key {
+                        None => threshold_end,
+                        Some(ckey) => track
+                            .partition_point(|&doc| self.numeric_key(field, doc) < ckey)
+                            .min(threshold_end),
+                    };
+                    for &doc in track[..end].iter().rev() {
+                        if (matches!(mask, CandidateMask::AllAlive) || base_bm.contains(doc))
+                            && self.doc_passes_inline(doc, min_like, min_text, &matchers)
+                        {
+                            out.push(doc);
+                            if out.len() > limit {
+                                break;
                             }
                         }
                     }

@@ -14,6 +14,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     computed_field,
     field_validator,
 )
@@ -61,6 +62,7 @@ class NovelBase(BaseModel):
     can_sync: bool = False
     is_series: bool = False
     chapter_count: int = 1
+    _source_key: str | None = PrivateAttr(default=None)
     model_config = ConfigDict(from_attributes=True)
 
     @computed_field  # type: ignore[prop-decorator]

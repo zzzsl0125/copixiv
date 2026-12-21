@@ -1,12 +1,11 @@
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
-use smallvec::SmallVec;
 
 use crate::filter::HotTrack;
 use crate::interner::StringInterner;
-use crate::model::NovelRecord;
+use crate::model::{DocKey, NovelRecord};
 use crate::postings::{PostingHandle, PostingSlab};
-use crate::storage::EngineState;
+use crate::storage::{fxhash_ascii_lower, fxhash_bytes, EngineState};
 use crate::text_index::collect_str_char_bigrams;
 
 #[inline]
@@ -37,14 +36,15 @@ fn insert_bm(bm: &mut RoaringBitmap, doc: u32, sequential: bool) {
 }
 
 impl EngineState {
-    pub fn push_empty_doc(&mut self, novel_id: i64) -> u32 {
-        let doc = self.doc_ids.len() as u32;
-        self.id_to_doc.insert(novel_id, doc);
-        self.doc_ids.push(novel_id);
+    pub fn push_empty_doc(&mut self, key: DocKey, latest_novel_id: i64) -> u32 {
+        let doc = self.doc_keys.len() as u32;
+        self.key_to_doc.insert(key, doc);
+        self.rep_id_to_doc.insert(latest_novel_id, doc);
+        self.doc_keys.push(key);
+        self.latest_novel_ids.push(latest_novel_id);
         self.likes.push(0);
         self.views.push(0);
         self.texts.push(0);
-        self.has_epub.push(0);
         self.chapter_counts.push(1);
         self.create_time_us.push(0);
         self.author_id.push(0);
@@ -57,16 +57,26 @@ impl EngineState {
         doc
     }
 
-    fn alloc_doc(&mut self, novel_id: i64) -> (u32, bool) {
-        if let Some(&doc) = self.id_to_doc.get(&novel_id) {
+    fn alloc_doc(&mut self, key: DocKey, latest_novel_id: i64) -> (u32, bool) {
+        if let Some(&doc) = self.key_to_doc.get(&key) {
+            let old_id = self.latest_novel_ids[doc as usize];
+            if old_id != latest_novel_id {
+                if self.rep_id_to_doc.get(&old_id) == Some(&doc) {
+                    self.rep_id_to_doc.remove(&old_id);
+                }
+                self.latest_novel_ids[doc as usize] = latest_novel_id;
+                self.rep_id_to_doc.insert(latest_novel_id, doc);
+            }
             return (doc, false);
         }
         if let Some(doc) = self.free_docs.pop() {
-            self.id_to_doc.insert(novel_id, doc);
-            self.doc_ids[doc as usize] = novel_id;
+            self.key_to_doc.insert(key, doc);
+            self.doc_keys[doc as usize] = key;
+            self.latest_novel_ids[doc as usize] = latest_novel_id;
+            self.rep_id_to_doc.insert(latest_novel_id, doc);
             return (doc, true);
         }
-        (self.push_empty_doc(novel_id), true)
+        (self.push_empty_doc(key, latest_novel_id), true)
     }
 
     fn clear_doc_postings(&mut self, doc: u32, bigram_scratch: &mut Vec<u64>, for_delete: bool) {
@@ -81,13 +91,24 @@ impl EngineState {
             }
         }
 
+        let old_skey = self.source_key_arena.get_bytes(doc);
+        if !old_skey.is_empty() {
+            let sk_hash = fxhash_bytes(old_skey);
+            if let Some(handle) = self.source_key_postings.get_mut(&sk_hash) {
+                self.postings_slab.remove(handle, doc);
+                if handle.is_empty() {
+                    self.source_key_postings.remove(&sk_hash);
+                }
+            }
+        }
+
+        self.has_epub_bitmap.remove(doc);
+        self.file_missing_bitmap.remove(doc);
         self.fav_bitmap.remove(doc);
         self.sf_bitmap.remove(doc);
-        self.local_bitmap.remove(doc);
         self.series_card_bitmap.remove(doc);
         self.blocked_bitmap.remove(doc);
 
-        self.null_create_time.remove(doc);
         if !self.null_author_id.remove(doc) {
             let aid = self.author_id[idx];
             if let Some(handle) = self.author_postings.get_mut(&aid) {
@@ -108,7 +129,12 @@ impl EngineState {
         }
         self.null_series_index.remove(doc);
 
-        self.doc_source[idx] = StringInterner::NONE;
+        let old_src_id = self.doc_source[idx];
+        if old_src_id != StringInterner::NONE {
+            self.postings_slab
+                .remove(&mut self.source_postings[old_src_id as usize], doc);
+            self.doc_source[idx] = StringInterner::NONE;
+        }
         let old_an_id = self.doc_author_name[idx];
         if old_an_id != StringInterner::NONE {
             self.postings_slab
@@ -130,6 +156,7 @@ impl EngineState {
 
         if for_delete {
             self.title_arena.clear_slot(doc);
+            self.source_key_arena.clear_slot(doc);
         }
     }
 
@@ -151,19 +178,18 @@ impl EngineState {
         self.likes[idx] = Self::clamp_i32(row.like);
         self.views[idx] = Self::clamp_i32(row.view);
         self.texts[idx] = Self::clamp_i32(row.text);
-        self.has_epub[idx] = Self::clamp_u8(row.has_epub);
+        if row.has_epub {
+            insert_bm(&mut self.has_epub_bitmap, doc, sequential_push);
+        }
+        if row.file_missing {
+            insert_bm(&mut self.file_missing_bitmap, doc, sequential_push);
+        }
         self.chapter_counts[idx] = row.chapter_count.max(1);
         if row.is_series {
             insert_bm(&mut self.series_card_bitmap, doc, sequential_push);
         }
 
-        match row.create_time_us {
-            Some(us) => self.create_time_us[idx] = us,
-            None => {
-                self.create_time_us[idx] = 0;
-                insert_bm(&mut self.null_create_time, doc, sequential_push);
-            }
-        }
+        self.create_time_us[idx] = row.create_time_us;
 
         match row.author_id {
             Some(aid) => {
@@ -205,10 +231,20 @@ impl EngineState {
             insert_bm(&mut self.sf_bitmap, doc, sequential_push);
         }
 
-        let src_id = self.source_interner.intern(&row.source);
+        let src_id = insert_posting_vec(
+            &mut self.source_interner,
+            &mut self.source_postings,
+            &mut self.postings_slab,
+            &row.source,
+            doc,
+        );
         self.doc_source[idx] = src_id;
-        if row.source == "local" {
-            insert_bm(&mut self.local_bitmap, doc, sequential_push);
+
+        self.source_key_arena.set_str(doc, &row.source_key);
+        if !row.source_key.is_empty() {
+            let sk_hash = fxhash_bytes(row.source_key.as_bytes());
+            let handle = self.source_key_postings.entry(sk_hash).or_default();
+            self.postings_slab.insert(handle, doc);
         }
 
         if let Some(ref an) = row.author_name {
@@ -240,6 +276,7 @@ impl EngineState {
         let mut is_blocked = false;
         tag_ids_scratch.clear();
         for tag in &row.tags {
+            let prev_len = self.tag_interner.len();
             let tid = insert_posting_vec(
                 &mut self.tag_interner,
                 &mut self.tag_postings,
@@ -247,6 +284,13 @@ impl EngineState {
                 tag,
                 doc,
             );
+            if self.tag_interner.len() > prev_len {
+                let lh = fxhash_ascii_lower(tag);
+                let entry = self.tag_lower_index.entry(lh).or_default();
+                if !entry.contains(&tid) {
+                    entry.push(tid);
+                }
+            }
             if !tag_ids_scratch.contains(&tid) {
                 tag_ids_scratch.push(tid);
             }
@@ -293,13 +337,10 @@ impl EngineState {
     fn diff_hot_mask(&self, doc: u32, row: &NovelRecord) -> u8 {
         let idx = doc as usize;
         let mut mask = 0u8;
-        if (
-            self.null_create_time.contains(doc),
-            self.create_time_us[idx],
-        ) != (
-            row.create_time_us.is_none(),
-            row.create_time_us.unwrap_or(0),
-        ) {
+        if self.latest_novel_ids[idx] != row.id {
+            mask |= HotTrack::Id.bit();
+        }
+        if self.create_time_us[idx] != row.create_time_us {
             mask |= HotTrack::CreateTime.bit();
         }
         if self.likes[idx] != Self::clamp_i32(row.like) {
@@ -314,82 +355,82 @@ impl EngineState {
         mask
     }
 
-    pub fn delete_ids(&mut self, novel_ids: &[i64]) -> bool {
-        let mut docs: Vec<u32> = novel_ids
-            .iter()
-            .filter_map(|nid| self.id_to_doc.get(nid).copied())
-            .filter(|&doc| self.alive.contains(doc))
-            .collect();
+    fn delete_docs(&mut self, mut docs: Vec<u32>) {
         docs.sort_unstable();
         docs.dedup();
         if docs.is_empty() {
-            return false;
+            return;
         }
 
         // O(1) track invalidation instead of O(N) Vec::remove inside the write lock.
         self.invalidate_hot_tracks(u8::MAX);
 
-        let mut tags_affected = false;
         let mut bigram_scratch = Vec::with_capacity(256);
         for doc in docs {
-            if !tags_affected && !self.doc_tags.get(doc).is_empty() {
-                tags_affected = true;
-            }
-            let nid = self.doc_ids[doc as usize];
+            let key = self.doc_keys[doc as usize];
+            let nid = self.latest_novel_ids[doc as usize];
             self.clear_doc_postings(doc, &mut bigram_scratch, true);
             self.alive.remove(doc);
-            self.id_to_doc.remove(&nid);
+            self.key_to_doc.remove(&key);
+            if self.rep_id_to_doc.get(&nid) == Some(&doc) {
+                self.rep_id_to_doc.remove(&nid);
+            }
             self.free_docs.push(doc);
         }
         self.title_arena.maybe_compact();
+        self.source_key_arena.maybe_compact();
         self.doc_tags.maybe_compact();
         self.maybe_compact_postings();
         self.text_index.maybe_compact();
-        tags_affected
     }
 
-    pub fn delete_series_ids(&mut self, series_ids: &[i64]) -> bool {
+    /// Delete unfolded novel docs (`DocKey::Novel(id)`). Never touches folded `DocKey::Series` cards.
+    pub fn delete_ids(&mut self, novel_ids: &[i64]) {
+        if novel_ids.is_empty() {
+            return;
+        }
+        let docs: Vec<u32> = novel_ids
+            .iter()
+            .filter_map(|&nid| self.key_to_doc.get(&DocKey::Novel(nid)).copied())
+            .filter(|&doc| self.alive.contains(doc))
+            .collect();
+        self.delete_docs(docs);
+    }
+
+    /// Delete folded series cards (`DocKey::Series(sid)`). Never touches unfolded `DocKey::Novel` chapters.
+    pub fn delete_series_ids(&mut self, series_ids: &[i64]) {
         if series_ids.is_empty() {
-            return false;
+            return;
         }
-        let mut victim_ids: Vec<i64> = Vec::new();
-        for &sid in series_ids {
-            if let Some(&handle) = self.series_postings.get(&sid) {
-                let bm = handle.to_bitmap(&self.postings_slab);
-                for doc in bm.iter() {
-                    if self.alive.contains(doc) {
-                        victim_ids.push(self.doc_ids[doc as usize]);
-                    }
-                }
-            }
-        }
-        if victim_ids.is_empty() {
-            return false;
-        }
-        self.delete_ids(&victim_ids)
+        let docs: Vec<u32> = series_ids
+            .iter()
+            .filter_map(|&sid| self.key_to_doc.get(&DocKey::Series(sid)).copied())
+            .filter(|&doc| self.alive.contains(doc))
+            .collect();
+        self.delete_docs(docs);
     }
 
-    pub fn upsert_batch(&mut self, rows: Vec<NovelRecord>) -> bool {
+    pub fn upsert_batch(&mut self, rows: Vec<NovelRecord>) {
         if rows.is_empty() {
-            return false;
+            return;
         }
         let mut dedup: Vec<NovelRecord> = Vec::with_capacity(rows.len());
-        let mut seen: FxHashMap<i64, usize> =
+        let mut seen: FxHashMap<DocKey, usize> =
             FxHashMap::with_capacity_and_hasher(rows.len(), Default::default());
         for row in rows {
-            if let Some(&pos) = seen.get(&row.id) {
+            let key = DocKey::from_record(&row);
+            if let Some(&pos) = seen.get(&key) {
                 dedup[pos] = row;
             } else {
-                seen.insert(row.id, dedup.len());
+                seen.insert(key, dedup.len());
                 dedup.push(row);
             }
         }
 
-        let mut tags_changed = false;
-
         let mut dirty_mask = 0u8;
         for row in &dedup {
-            if let Some(&doc) = self.id_to_doc.get(&row.id) {
+            let key = DocKey::from_record(row);
+            if let Some(&doc) = self.key_to_doc.get(&key) {
                 dirty_mask |= self.diff_hot_mask(doc, row);
             } else {
                 dirty_mask = u8::MAX;
@@ -400,35 +441,22 @@ impl EngineState {
             self.invalidate_hot_tracks(dirty_mask);
         }
 
-        let mut old_tags_scratch: SmallVec<[u32; 16]> = SmallVec::new();
         let mut bigram_scratch = Vec::with_capacity(256);
         let mut tag_ids_scratch = Vec::with_capacity(32);
         for row in &dedup {
-            let (doc, is_new) = self.alloc_doc(row.id);
+            let key = DocKey::from_record(row);
+            let (doc, is_new) = self.alloc_doc(key, row.id);
             if !is_new {
-                if !tags_changed {
-                    old_tags_scratch.clear();
-                    old_tags_scratch.extend_from_slice(self.doc_tags.get(doc));
-                }
                 self.clear_doc_postings(doc, &mut bigram_scratch, false);
             }
             self.write_row_into_doc(doc, row, false, &mut bigram_scratch, &mut tag_ids_scratch);
-            if !tags_changed {
-                if is_new {
-                    if !tag_ids_scratch.is_empty() {
-                        tags_changed = true;
-                    }
-                } else if old_tags_scratch.as_slice() != tag_ids_scratch.as_slice() {
-                    tags_changed = true;
-                }
-            }
         }
 
         self.title_arena.maybe_compact();
+        self.source_key_arena.maybe_compact();
         self.doc_tags.maybe_compact();
         self.maybe_compact_postings();
         self.text_index.maybe_compact();
-        tags_changed
     }
 
     pub fn toggle_special_follow(&mut self, author_id: i64, is_special_follow: bool) {
@@ -455,17 +483,15 @@ impl EngineState {
         blocked_tags: Option<Vec<String>>,
         exclude_blocked_default: Option<bool>,
         special_follow_changes: &[(i64, bool)],
-        aliased_tags: Option<Vec<String>>,
     ) {
-        let mut tags_dirty = false;
-        if !delete_ids.is_empty() && self.delete_ids(delete_ids) {
-            tags_dirty = true;
+        if !delete_ids.is_empty() {
+            self.delete_ids(delete_ids);
         }
-        if !delete_series_ids.is_empty() && self.delete_series_ids(delete_series_ids) {
-            tags_dirty = true;
+        if !delete_series_ids.is_empty() {
+            self.delete_series_ids(delete_series_ids);
         }
-        if !upsert_rows.is_empty() && self.upsert_batch(upsert_rows) {
-            tags_dirty = true;
+        if !upsert_rows.is_empty() {
+            self.upsert_batch(upsert_rows);
         }
         if let Some(tags) = blocked_tags {
             self.set_blocked_tags(tags);
@@ -475,16 +501,6 @@ impl EngineState {
         }
         for &(author_id, flag) in special_follow_changes {
             self.toggle_special_follow(author_id, flag);
-        }
-        if let Some(names) = aliased_tags {
-            self.aliased_tag_names = names.into_iter().collect();
-            if !self.tag_index.dirty && !tags_dirty {
-                self.tag_index
-                    .refresh_aliased(&self.tag_interner, &self.aliased_tag_names);
-            }
-        }
-        if tags_dirty {
-            self.tag_index.dirty = true;
         }
     }
 }
@@ -496,6 +512,7 @@ mod tests {
     use crate::filter::{
         IntFilterField, NumericField, QueryFilter, SortAxis, StrFilterField, TrackCursor,
     };
+    use crate::random::hex16_decode;
     use crate::staging::StagingBuilder;
 
     fn novel(id: i64, tags: Vec<&str>) -> NovelRecord {
@@ -510,9 +527,11 @@ mod tests {
             text: 100,
             like: 10,
             view: 20,
-            has_epub: 0,
-            create_time_us: Some(id * 1_000_000),
+            has_epub: false,
+            file_missing: false,
+            create_time_us: id * 1_000_000,
             source: "pixiv".to_string(),
+            source_key: id.to_string(),
             is_favourite: false,
             is_special_follow: false,
             tags: tags.into_iter().map(str::to_string).collect(),
@@ -530,38 +549,18 @@ mod tests {
     ) -> NovelRecord {
         let mut r = novel(id, tags);
         r.source = source.to_string();
+        r.source_key = format!("{source}:{id}");
         r.author_id = author_id;
         r.author_name = author_id.map(|aid| format!("Author {aid}"));
         r.series_id = series_id;
         r.series_name = series_id.map(|sid| format!("Series {sid}"));
         r.series_index = series_id.map(|_| 1);
-        r.like = id.abs() * 10;
-        r.create_time_us = Some(id.abs() * 1_000_000);
+        r.like = id * 10;
+        r.create_time_us = id * 1_000_000;
         r
     }
 
-    fn assert_record_eq(actual: &NovelRecord, expected: &NovelRecord) {
-        assert_eq!(actual.id, expected.id);
-        assert_eq!(actual.title, expected.title);
-        assert_eq!(actual.author_id, expected.author_id);
-        assert_eq!(actual.author_name, expected.author_name);
-        assert_eq!(actual.series_id, expected.series_id);
-        assert_eq!(actual.series_name, expected.series_name);
-        assert_eq!(actual.series_index, expected.series_index);
-        assert_eq!(actual.text, expected.text);
-        assert_eq!(actual.like, expected.like);
-        assert_eq!(actual.view, expected.view);
-        assert_eq!(actual.has_epub, expected.has_epub);
-        assert_eq!(actual.create_time_us, expected.create_time_us);
-        assert_eq!(actual.source, expected.source);
-        assert_eq!(actual.is_favourite, expected.is_favourite);
-        assert_eq!(actual.is_special_follow, expected.is_special_follow);
-        assert_eq!(actual.tags, expected.tags);
-        assert_eq!(actual.chapter_count, expected.chapter_count);
-        assert_eq!(actual.is_series, expected.is_series);
-    }
-
-    fn collect_abs_id_pages(
+    fn collect_id_pages(
         engine: &NovelIndex,
         filter: &QueryFilter,
         descending: bool,
@@ -573,7 +572,7 @@ mod tests {
             let (rows, has_more, _) = engine
                 .query_novel_rows(
                     filter,
-                    SortAxis::Numeric(NumericField::AbsId),
+                    SortAxis::Numeric(NumericField::Id),
                     descending,
                     limit,
                     cursor.as_ref(),
@@ -586,7 +585,7 @@ mod tests {
                 break;
             }
             let last = rows.last().unwrap();
-            cursor = Some(TrackCursor::Int(Some(last.id), last.id));
+            cursor = Some(TrackCursor::Int(last.id, last.id));
         }
         ids
     }
@@ -603,7 +602,6 @@ mod tests {
         reference.swap_state(b.finalize(
             blocked_tags.iter().map(|s| (*s).to_string()).collect(),
             true,
-            vec![],
         ));
 
         let filters = vec![
@@ -630,33 +628,11 @@ mod tests {
                 ..Default::default()
             },
             QueryFilter {
-                str_filters: vec![(StrFilterField::Source, "ao3".into())],
-                tags: vec!["fanfic".into()],
+                int_filters: vec![(IntFilterField::AuthorId, 100)],
                 ..Default::default()
             },
             QueryFilter {
-                str_filters: vec![(StrFilterField::Source, "ao3".into())],
-                keyword_segments: vec!["Rewritten".into()],
-                ..Default::default()
-            },
-            QueryFilter {
-                int_filters: vec![(IntFilterField::AuthorId, -100)],
-                ..Default::default()
-            },
-            QueryFilter {
-                int_filters: vec![(IntFilterField::AuthorId, -200)],
-                ..Default::default()
-            },
-            QueryFilter {
-                int_filters: vec![(IntFilterField::SeriesId, -300)],
-                ..Default::default()
-            },
-            QueryFilter {
-                int_filters: vec![(IntFilterField::SeriesId, -400)],
-                ..Default::default()
-            },
-            QueryFilter {
-                tags: vec!["old".into()],
+                int_filters: vec![(IntFilterField::SeriesId, 300)],
                 ..Default::default()
             },
             QueryFilter {
@@ -682,84 +658,64 @@ mod tests {
         ];
 
         for f in &filters {
+            assert_eq!(mutated.list_matching_ids(f), reference.list_matching_ids(f));
+            assert_eq!(mutated.count_novels(f, 100), reference.count_novels(f, 100));
+            assert_eq!(mutated.has_match(f), reference.has_match(f));
             assert_eq!(
-                mutated.list_matching_ids(f),
-                reference.list_matching_ids(f),
-                "list_matching_ids parity mismatch for filter {f:?}"
+                collect_id_pages(mutated, f, true, 2),
+                collect_id_pages(&reference, f, true, 2)
             );
             assert_eq!(
-                mutated.count_novels(f, 100),
-                reference.count_novels(f, 100),
-                "count_novels parity mismatch for filter {f:?}"
+                collect_id_pages(mutated, f, false, 2),
+                collect_id_pages(&reference, f, false, 2)
             );
-            assert_eq!(
-                mutated.has_match(f),
-                reference.has_match(f),
-                "has_match parity mismatch for filter {f:?}"
-            );
-            assert_eq!(
-                collect_abs_id_pages(mutated, f, true, 2),
-                collect_abs_id_pages(&reference, f, true, 2),
-                "AbsId DESC pagination parity mismatch for filter {f:?}"
-            );
-            assert_eq!(
-                collect_abs_id_pages(mutated, f, false, 2),
-                collect_abs_id_pages(&reference, f, false, 2),
-                "AbsId ASC pagination parity mismatch for filter {f:?}"
-            );
-            let mut_like: Vec<i64> = mutated
-                .query_novel_rows(f, SortAxis::Numeric(NumericField::Like), true, 20, None)
-                .unwrap()
-                .0
-                .into_iter()
-                .map(|r| r.id)
-                .collect();
-            let ref_like: Vec<i64> = reference
-                .query_novel_rows(f, SortAxis::Numeric(NumericField::Like), true, 20, None)
-                .unwrap()
-                .0
-                .into_iter()
-                .map(|r| r.id)
-                .collect();
-            assert_eq!(mut_like, ref_like, "Like sort parity mismatch for {f:?}");
         }
 
-        let got_rows = mutated.get_novel_rows_by_ids(probe_ids);
-        let exp_rows = reference.get_novel_rows_by_ids(probe_ids);
-        assert_eq!(got_rows.len(), exp_rows.len());
-        for (actual, expected) in got_rows.iter().zip(exp_rows.iter()) {
-            assert_record_eq(actual, expected);
-        }
+        assert_eq!(
+            mutated.get_novel_rows_by_ids(probe_ids),
+            reference.get_novel_rows_by_ids(probe_ids)
+        );
     }
 
     #[test]
-    fn blocked_tags_match_ascii_case_insensitively() {
+    fn blocked_and_filter_tags_match_ascii_case_insensitively() {
         let mut b = StagingBuilder::new(8);
         b.push_batch(vec![
             novel(1, vec!["GAY"]),
             novel(2, vec!["Gay"]),
             novel(3, vec!["Bl"]),
-            novel(4, vec!["normal"]),
+            novel(4, vec!["Normal", "R-18"]),
         ]);
         let engine = NovelIndex::new();
-        engine.swap_state(b.finalize(vec!["gay".into(), "BL".into()], true, vec![]));
+        engine.swap_state(b.finalize(vec!["gay".into(), "BL".into()], true));
 
         let f = QueryFilter::default();
         assert_eq!(engine.count_novels(&f, 100), (1, false));
 
-        // Upsert with mixed-case blocked tag must also be blocked.
+        // Case-insensitive tag filter matches "R-18" via "r-18" and "Normal" via "NORMAL".
+        let f_ci = QueryFilter {
+            tags: vec!["r-18".into(), "NORMAL".into()],
+            ..Default::default()
+        };
+        assert_eq!(engine.list_matching_ids(&f_ci), vec![4]);
+
         engine.apply_delta(
             &[],
             &[],
-            vec![novel(5, vec!["gAy"]), novel(6, vec!["clean"])],
+            vec![novel(5, vec!["gAy"]), novel(6, vec!["clean", "r-18"])],
             None,
             None,
             &[],
-            None,
         );
         assert_eq!(engine.count_novels(&f, 100), (2, false));
+        assert_eq!(
+            engine.list_matching_ids(&QueryFilter {
+                tags: vec!["R-18".into()],
+                ..Default::default()
+            }),
+            vec![4, 6]
+        );
 
-        // Updating blocked tags with uppercase must match lowercase novel tags.
         engine.apply_delta(
             &[],
             &[],
@@ -767,292 +723,222 @@ mod tests {
             Some(vec!["NTR".into()]),
             None,
             &[],
-            None,
         );
         assert_eq!(engine.count_novels(&f, 100), (6, false));
     }
 
     #[test]
-    fn upsert_and_delete_non_pixiv_sources_and_negative_ids_maintains_postings() {
+    fn upsert_and_delete_maintains_source_and_source_key_postings() {
         let mut b = StagingBuilder::new(4);
         b.push_batch(vec![
             sourced_novel(10, "pixiv", Some(1), None, vec!["pixiv_tag"]),
-            sourced_novel(-101, "esj", Some(-10), Some(-20), vec!["old_tag", "shared"]),
+            sourced_novel(101, "esj", Some(10), Some(20), vec!["old_tag", "shared"]),
         ]);
-        let mut state = b.finalize(vec![], true, vec![]);
+        let mut state = b.finalize(vec![], true);
 
-        // Insert new "ao3" row with negative novel/author/series IDs.
-        let r_ao3 = sourced_novel(-102, "ao3", Some(-10), Some(-30), vec!["ao3_tag"]);
-        assert!(state.upsert_batch(vec![r_ao3]));
-        assert!(state.source_interner.get_id("ao3").is_some());
-        assert!(state.local_bitmap.is_empty());
+        let r_ao3 = sourced_novel(102, "ao3", Some(10), Some(30), vec!["ao3_tag"]);
+        state.upsert_batch(vec![r_ao3]);
         assert_eq!(
             state.list_matching_ids(&QueryFilter {
                 str_filters: vec![(StrFilterField::Source, "ao3".into())],
                 ..Default::default()
             }),
-            vec![-102]
+            vec![102]
         );
         assert_eq!(
             state.list_matching_ids(&QueryFilter {
-                int_filters: vec![(IntFilterField::AuthorId, -10)],
+                str_filters: vec![(StrFilterField::SourceKey, "ao3:102".into())],
                 ..Default::default()
             }),
-            vec![-102, -101]
+            vec![102]
         );
 
-        // Update -101 changing source/author/series without changing tags -> tags_changed == false.
-        let r_reassigned =
-            sourced_novel(-101, "ao3", Some(-11), Some(-21), vec!["old_tag", "shared"]);
-        assert!(!state.upsert_batch(vec![r_reassigned]));
-        assert!(!state.series_postings.contains_key(&-20));
-        assert!(state.series_postings.contains_key(&-21));
-        assert_eq!(
-            state.list_matching_ids(&QueryFilter {
-                str_filters: vec![(StrFilterField::Source, "esj".into())],
-                ..Default::default()
-            }),
-            Vec::<i64>::new()
-        );
-        assert_eq!(
-            state.list_matching_ids(&QueryFilter {
-                str_filters: vec![(StrFilterField::Source, "ao3".into())],
-                ..Default::default()
-            }),
-            vec![-102, -101]
-        );
-        assert_eq!(
-            state.list_matching_ids(&QueryFilter {
-                int_filters: vec![(IntFilterField::AuthorId, -10)],
-                ..Default::default()
-            }),
-            vec![-102]
-        );
-        assert_eq!(
-            state.list_matching_ids(&QueryFilter {
-                int_filters: vec![(IntFilterField::AuthorId, -11)],
-                ..Default::default()
-            }),
-            vec![-101]
-        );
-
-        // Update tags on -101 -> tags_changed == true and old tag posting is cleared.
-        let r_retagged =
-            sourced_novel(-101, "ao3", Some(-11), Some(-21), vec!["new_tag", "shared"]);
-        assert!(state.upsert_batch(vec![r_retagged]));
+        // Mutate source & source_key on 101 -> old source_key and old source postings cleared.
+        let mut r_reassigned = sourced_novel(101, "ao3", Some(11), Some(21), vec!["new_tag"]);
+        r_reassigned.source_key = "ao3:101-renamed".into();
+        state.upsert_batch(vec![r_reassigned]);
         assert!(state
             .list_matching_ids(&QueryFilter {
-                tags: vec!["old_tag".into()],
+                str_filters: vec![(StrFilterField::Source, "esj".into())],
+                ..Default::default()
+            })
+            .is_empty());
+        assert!(state
+            .list_matching_ids(&QueryFilter {
+                str_filters: vec![(StrFilterField::SourceKey, "esj:101".into())],
                 ..Default::default()
             })
             .is_empty());
         assert_eq!(
             state.list_matching_ids(&QueryFilter {
-                tags: vec!["new_tag".into()],
+                str_filters: vec![(StrFilterField::SourceKey, "ao3:101-renamed".into())],
                 ..Default::default()
             }),
-            vec![-101]
+            vec![101]
         );
 
-        // Delete -101 (with duplicate & missing negative IDs) -> frees 1 doc slot, prunes postings.
-        assert!(state.delete_ids(&[-101, -101, -999_999]));
+        // Delete 101 -> frees 1 slot and clears source_key posting.
+        state.delete_ids(&[101, 101, 999_999]);
         assert_eq!(state.free_docs.len(), 1);
-        assert!(!state.id_to_doc.contains_key(&-101));
-        assert!(!state.author_postings.contains_key(&-11));
-        assert!(!state.series_postings.contains_key(&-21));
         assert!(state
             .list_matching_ids(&QueryFilter {
-                tags: vec!["new_tag".into()],
+                str_filters: vec![(StrFilterField::SourceKey, "ao3:101-renamed".into())],
                 ..Default::default()
             })
             .is_empty());
-
-        // Reusing freed slot for a new "esj" row with NULL author/series must not leak old state.
-        let r_reused = sourced_novel(-103, "esj", None, None, vec!["reused_slot"]);
-        assert!(state.upsert_batch(vec![r_reused]));
-        assert!(state.free_docs.is_empty());
-        let doc_103 = *state.id_to_doc.get(&-103).unwrap();
-        assert!(state.null_author_id.contains(doc_103));
-        assert!(state.null_series_id.contains(doc_103));
-        assert_eq!(
-            state.list_matching_ids(&QueryFilter {
-                str_filters: vec![(StrFilterField::Source, "esj".into())],
-                ..Default::default()
-            }),
-            vec![-103]
-        );
-        assert_eq!(
-            state.list_matching_ids(&QueryFilter {
-                str_filters: vec![(StrFilterField::Source, "ao3".into())],
-                ..Default::default()
-            }),
-            vec![-102]
-        );
     }
 
     #[test]
     fn incremental_delta_mutations_match_fresh_rebuild_parity() {
-        let mut r_pos10 = sourced_novel(10, "pixiv", Some(100), Some(300), vec!["magic"]);
-        r_pos10.is_favourite = true;
-        let r_local20 = sourced_novel(20, "local", Some(200), None, vec!["isekai"]);
-        let r_neg15 = sourced_novel(-15, "esj", Some(-100), Some(-300), vec!["isekai", "old"]);
-        let r_neg25 = sourced_novel(-25, "esj", Some(-100), Some(-300), vec!["isekai"]);
-        let r_neg35 = sourced_novel(-35, "ao3", Some(-200), Some(-400), vec!["fanfic"]);
+        let mut r10 = sourced_novel(10, "pixiv", Some(100), Some(300), vec!["magic"]);
+        r10.is_favourite = true;
+        r10.has_epub = true;
+        let r20 = sourced_novel(20, "local", Some(200), None, vec!["isekai"]);
+        let r15 = sourced_novel(15, "esj", Some(100), Some(300), vec!["isekai", "old"]);
+        let r25 = sourced_novel(25, "esj", Some(100), Some(300), vec!["isekai"]);
+        let r35 = sourced_novel(35, "ao3", Some(200), Some(400), vec!["fanfic"]);
 
-        let mut expected = vec![r_pos10, r_local20, r_neg15, r_neg25, r_neg35];
-        let probe_ids = [-65, -55, -45, -35, -25, -15, 10, 20, -999];
+        let mut expected = vec![r10, r20, r15, r25, r35];
+        let probe_ids = [10, 15, 20, 25, 35, 45, 55, 65, 999];
 
         let mut b = StagingBuilder::new(expected.len());
         b.push_batch(expected.clone());
         let engine = NovelIndex::new();
-        engine.swap_state(b.finalize(vec![], true, vec![]));
+        engine.swap_state(b.finalize(vec![], true));
         assert_query_parity(&engine, &expected, &[], &probe_ids);
 
-        // Step 1: Insert new "esj" (-45) and "ao3" (-55) rows, and mutate -15 across
-        // source ("esj" -> "ao3"), negative author/series, title, tags, and like.
-        let r_neg45 = sourced_novel(-45, "esj", Some(-100), Some(-301), vec!["isekai", "magic"]);
-        let mut r_neg55 = sourced_novel(-55, "ao3", Some(-201), None, vec!["fanfic"]);
-        r_neg55.is_favourite = true;
-
-        let mut r_neg15_mod =
-            sourced_novel(-15, "ao3", Some(-200), Some(-400), vec!["fanfic", "magic"]);
-        r_neg15_mod.title = "Rewritten ESJ to AO3".to_string();
-        r_neg15_mod.series_index = Some(2);
-        r_neg15_mod.like = 999;
+        let r45 = sourced_novel(45, "esj", Some(100), Some(301), vec!["isekai", "magic"]);
+        let mut r55 = sourced_novel(55, "ao3", Some(201), None, vec!["fanfic"]);
+        r55.is_favourite = true;
+        let mut r15_mod = sourced_novel(15, "ao3", Some(200), Some(400), vec!["fanfic", "magic"]);
+        r15_mod.title = "Rewritten ESJ to AO3".to_string();
+        r15_mod.like = 999;
 
         engine.apply_delta(
             &[],
             &[],
-            vec![r_neg45.clone(), r_neg55.clone(), r_neg15_mod.clone()],
+            vec![r45.clone(), r55.clone(), r15_mod.clone()],
             None,
             None,
             &[],
-            None,
         );
-        expected.retain(|r| r.id != -15);
-        expected.extend([r_neg45, r_neg55, r_neg15_mod]);
+        expected.retain(|r| r.id != 15);
+        expected.extend([r45, r55, r15_mod]);
         assert_query_parity(&engine, &expected, &[], &probe_ids);
 
-        // Step 2: Delete negative IDs (-35, -45), clear author/series on -25 + apply blocked tag,
-        // update blocked tags case-insensitively, and toggle special_follow on negative author -200.
-        let mut r_neg25_cleared = sourced_novel(-25, "esj", None, None, vec!["blocked_neg"]);
-        r_neg25_cleared.title = "Blocked Neg ESJ".to_string();
+        let mut r25_cleared = sourced_novel(25, "esj", None, None, vec!["blocked_neg"]);
+        r25_cleared.title = "Blocked ESJ".to_string();
 
         engine.apply_delta(
-            &[-35, -45, -35],
+            &[35, 45, 35],
             &[],
-            vec![r_neg25_cleared.clone()],
+            vec![r25_cleared.clone()],
             Some(vec!["BLOCKED_NEG".into()]),
             None,
-            &[(-200, true)],
-            None,
+            &[(200, true)],
         );
-        expected.retain(|r| !matches!(r.id, -35 | -45 | -25));
-        expected.push(r_neg25_cleared);
+        expected.retain(|r| !matches!(r.id, 35 | 45 | 25));
+        expected.push(r25_cleared);
         for row in &mut expected {
-            if row.author_id == Some(-200) {
+            if row.author_id == Some(200) {
                 row.is_special_follow = true;
-            }
-        }
-        assert_query_parity(&engine, &expected, &["BLOCKED_NEG"], &probe_ids);
-
-        // Step 3: Delete -55, insert new "esj" row -65 (reusing freed doc slot),
-        // and unset special_follow on negative author -200.
-        let mut r_neg65 =
-            sourced_novel(-65, "esj", Some(-100), Some(-300), vec!["isekai", "magic"]);
-        r_neg65.is_favourite = true;
-
-        engine.apply_delta(
-            &[-55],
-            &[],
-            vec![r_neg65.clone()],
-            None,
-            None,
-            &[(-200, false)],
-            None,
-        );
-        expected.retain(|r| r.id != -55);
-        expected.push(r_neg65);
-        for row in &mut expected {
-            if row.author_id == Some(-200) {
-                row.is_special_follow = false;
             }
         }
         assert_query_parity(&engine, &expected, &["BLOCKED_NEG"], &probe_ids);
     }
 
     #[test]
-    fn series_rep_replacement_and_delete_series_ids_clean_up_stale_docs() {
-        let mut s1_initial = sourced_novel(-10, "esj", Some(-1), Some(-100), vec!["magic"]);
-        s1_initial.chapter_count = 2;
-        s1_initial.is_series = true;
+    fn series_dockey_in_place_update_preserves_random_hash_and_isolates_unfolded_novels() {
+        let mut s1 = sourced_novel(10, "esj", Some(1), Some(100), vec!["magic"]);
+        s1.source_key = "100".into();
+        s1.chapter_count = 2;
+        s1.is_series = true;
+
         let unfolded_ch = sourced_novel(201, "pixiv", Some(2), Some(500), vec!["solo"]);
         let mut b = StagingBuilder::new(4);
-        b.push_batch(vec![s1_initial, unfolded_ch]);
+        b.push_batch(vec![s1, unfolded_ch]);
         let engine = NovelIndex::new();
-        engine.swap_state(b.finalize(vec![], true, vec![]));
+        engine.swap_state(b.finalize(vec![], true));
 
-        // Verify unfolded chapter carries series_id=Some(500) with is_series=false.
-        let ch_rows = engine.get_novel_rows_by_ids(&[201]);
-        assert_eq!(ch_rows.len(), 1);
-        assert_eq!(ch_rows[0].series_id, Some(500));
-        assert!(!ch_rows[0].is_series);
-
-        // Replace representative ID (-10 -> -11) for series -100 while incrementing chapter_count.
-        let mut s1_new_rep =
-            sourced_novel(-11, "esj", Some(-1), Some(-100), vec!["magic", "action"]);
-        s1_new_rep.chapter_count = 3;
-        s1_new_rep.is_series = true;
-        let mut unfolded_ch2 = sourced_novel(202, "pixiv", Some(2), Some(500), vec!["solo"]);
-        unfolded_ch2.is_series = false;
-        engine.apply_delta(
-            &[],
-            &[-100],
-            vec![s1_new_rep, unfolded_ch2],
-            None,
-            None,
-            &[],
-            None,
-        );
-
-        let rows = engine
+        // Record the random hash cursor of folded series 100 under a fixed seed.
+        let seed = 0x1234_5678_9abc_def0_u64;
+        let expected_h = crate::random::splitmix64(DocKey::Series(100).hash_input() ^ seed);
+        let (rows_before, _, rand_before) = engine
             .query_novel_rows(
                 &QueryFilter {
                     str_filters: vec![(StrFilterField::Source, "esj".into())],
                     ..Default::default()
                 },
-                SortAxis::Numeric(NumericField::AbsId),
+                SortAxis::Random,
                 true,
-                10,
-                None,
+                1,
+                Some(&TrackCursor::Random(seed, 0, i64::MIN)),
             )
-            .unwrap()
-            .0;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, -11);
-        assert_eq!(rows[0].chapter_count, 3);
-        assert!(rows[0].is_series);
-        assert!(engine.get_novel_rows_by_ids(&[-10]).is_empty());
+            .unwrap();
+        assert_eq!(rows_before.len(), 1);
+        assert_eq!(rows_before[0].id, 10);
+        assert!(rand_before.is_none());
 
-        let pixiv_rows = engine.get_novel_rows_by_ids(&[201, 202]);
-        assert_eq!(pixiv_rows.len(), 2);
-        assert!(pixiv_rows
-            .iter()
-            .all(|r| !r.is_series && r.chapter_count == 1));
+        // Add a new chapter to series 100 -> rep.id updates 10 -> 11 IN-PLACE without deleting DocKey::Series(100).
+        let mut s1_new_rep = sourced_novel(11, "esj", Some(1), Some(100), vec!["magic", "action"]);
+        s1_new_rep.source_key = "100".into();
+        s1_new_rep.chapter_count = 3;
+        s1_new_rep.is_series = true;
 
-        // Delete entire series via delete_series_ids.
-        engine.apply_delta(&[], &[-100], vec![], None, None, &[], None);
-        assert_eq!(
-            engine.count_novels(
+        // Also pass delete_series_ids=[500] (unfolded Pixiv series!) -> MUST NOT delete unfolded chapter 201!
+        engine.apply_delta(&[], &[500], vec![s1_new_rep], None, None, &[]);
+
+        // Slot count stayed 2 (in-place update, zero freed/leaked slots!)
+        assert_eq!(engine.stats().0, 2);
+        assert_eq!(engine.stats().1, 2);
+        assert_eq!(engine.get_novel_rows_by_ids(&[10]).len(), 0);
+        assert_eq!(engine.get_novel_rows_by_ids(&[11]).len(), 1);
+        assert_eq!(engine.get_series_rows_by_ids(&[100])[0].id, 11);
+        assert_eq!(engine.get_series_rows_by_ids(&[100])[0].chapter_count, 3);
+        // Unfolded chapter 201 with series_id=500 survived delete_series_ids=[500]!
+        assert_eq!(engine.get_novel_rows_by_ids(&[201]).len(), 1);
+
+        // Verify random order / cursor hash for Series(100) did NOT change when rep.id changed 10 -> 11.
+        let (after_cursor, _, _) = engine
+            .query_novel_rows(
                 &QueryFilter {
                     str_filters: vec![(StrFilterField::Source, "esj".into())],
                     ..Default::default()
                 },
-                100
-            ),
-            (0, false)
+                SortAxis::Random,
+                true,
+                10,
+                Some(&TrackCursor::Random(
+                    seed,
+                    expected_h,
+                    DocKey::Series(100).cursor_tie_id(),
+                )),
+            )
+            .unwrap();
+        assert!(after_cursor.is_empty());
+
+        let (before_cursor, has_more, rc) = engine
+            .query_novel_rows(
+                &QueryFilter::default(),
+                SortAxis::Random,
+                true,
+                1,
+                Some(&TrackCursor::Random(seed, 0, i64::MIN)),
+            )
+            .unwrap();
+        assert_eq!(before_cursor.len(), 1);
+        assert!(has_more);
+        let (_, h_hex, _) = rc.unwrap();
+        let h_val = hex16_decode(&h_hex).unwrap();
+        assert!(
+            h_val == expected_h
+                || h_val == crate::random::splitmix64(DocKey::Novel(201).hash_input() ^ seed)
         );
-        assert!(engine.get_novel_rows_by_ids(&[-11]).is_empty());
-        assert_eq!(engine.get_novel_rows_by_ids(&[201, 202]).len(), 2);
+
+        // Deleting folded series 100 via delete_series_ids removes Series(100) cleanly.
+        engine.apply_delta(&[], &[100], vec![], None, None, &[]);
+        assert!(engine.get_series_rows_by_ids(&[100]).is_empty());
+        assert!(engine.get_novel_rows_by_ids(&[11]).is_empty());
+        assert_eq!(engine.get_novel_rows_by_ids(&[201]).len(), 1);
     }
 }

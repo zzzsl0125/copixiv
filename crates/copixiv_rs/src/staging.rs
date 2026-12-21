@@ -1,7 +1,7 @@
 use rayon::prelude::*;
 
 use crate::filter::HotTrack;
-use crate::model::NovelRecord;
+use crate::model::{DocKey, NovelRecord};
 use crate::storage::EngineState;
 
 /// Staged snapshot builder used at startup / full reload without holding engine locks.
@@ -22,10 +22,11 @@ impl StagingBuilder {
 
     pub fn push_batch(&mut self, rows: Vec<NovelRecord>) {
         for row in &rows {
-            if self.state.id_to_doc.contains_key(&row.id) {
+            let key = DocKey::from_record(row);
+            if self.state.key_to_doc.contains_key(&key) {
                 continue;
             }
-            let doc = self.state.push_empty_doc(row.id);
+            let doc = self.state.push_empty_doc(key, row.id);
             self.state.write_row_into_doc(
                 doc,
                 row,
@@ -40,15 +41,12 @@ impl StagingBuilder {
         mut self,
         blocked_tags: Vec<String>,
         exclude_blocked_default: bool,
-        aliased_tags: Vec<String>,
     ) -> EngineState {
         self.state.blocked_tag_names = blocked_tags.into_iter().collect();
         self.state.exclude_blocked_default = exclude_blocked_default;
-        self.state.aliased_tag_names = aliased_tags.into_iter().collect();
         self.state.recompute_blocked_bitmap();
 
-        // Build hot numeric tracks in parallel before atomic swap; `tag_index`
-        // derives lazily from `tag_interner` + `tag_postings` on first query.
+        // Build hot numeric tracks in parallel before atomic swap.
         let built_tracks: Vec<(HotTrack, Vec<u32>)> = HotTrack::ALL
             .par_iter()
             .map(|&hot| (hot, self.state.build_track(hot)))

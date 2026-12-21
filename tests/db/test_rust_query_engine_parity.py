@@ -27,7 +27,6 @@ from copixiv.db.novel_snapshot import (
     PgSnapshotStore,
     fetch_folded_sources,
     fold_series_rows,
-    pack_epub_flags,
 )
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
@@ -132,10 +131,11 @@ def _slim_to_oracle_dict(rec: SlimNovelRecord, *, is_series: bool) -> dict[str, 
         "text": rec.text,
         "like": rec.like,
         "view": rec.view,
-        "has_epub": bool(rec.has_epub & 1),
-        "file_missing": bool(rec.has_epub & 2),
+        "has_epub": rec.has_epub,
+        "file_missing": rec.file_missing,
         "create_time": us_to_datetime(rec.create_time_us),
         "source": rec.source,
+        "source_key": rec.source_key,
         "is_favourite": rec.is_favourite,
         "is_special_follow": rec.is_special_follow,
         "tags": list(rec.tags),
@@ -158,9 +158,10 @@ def _load_db_truth(session) -> tuple[list[dict[str, Any]], set[str], bool]:
             models.Series.series_name,
             models.Series.author_id,
             models.Series.source,
+            models.Series.source_key,
         )
     ).all()
-    series_meta = {int(sid): (sname, aid, str(src)) for sid, sname, aid, src in series_rows}
+    series_meta = {int(sid): (sname, aid, str(src), skey) for sid, sname, aid, src, skey in series_rows}
 
     blocked = set(
         session.execute(
@@ -181,26 +182,28 @@ def _load_db_truth(session) -> tuple[list[dict[str, Any]], set[str], bool]:
     grouped: dict[int, list[SlimNovelRecord]] = {}
     for n in novels:
         rec = SlimNovelRecord(
-            int(n.id),
-            n.title,
-            n.author_id,
-            author_names.get(n.author_id) if n.author_id is not None else None,
-            n.series_id,
-            series_meta[int(n.series_id)][0]
+            id=int(n.id),
+            title=n.title,
+            author_id=n.author_id,
+            author_name=author_names.get(n.author_id) if n.author_id is not None else None,
+            series_id=n.series_id,
+            series_name=series_meta[int(n.series_id)][0]
             if n.series_id is not None and int(n.series_id) in series_meta
             else None,
-            n.series_index,
-            int(n.char_count),
-            int(n.likes),
-            int(n.views),
-            pack_epub_flags(bool(n.has_epub), bool(n.file_missing)),
-            datetime_to_us(n.create_time),
-            n.source,
-            bool(n.is_favourite),
-            (n.author_id in sf_authors) if n.author_id is not None else False,
-            list(n.tags or []),
-            1,
-            False,
+            series_index=n.series_index,
+            text=int(n.char_count),
+            like=int(n.likes),
+            view=int(n.views),
+            has_epub=bool(n.has_epub),
+            file_missing=bool(n.file_missing),
+            create_time_us=int(datetime_to_us(n.create_time) or 0),
+            source=str(n.source),
+            source_key=str(n.source_key or ""),
+            is_favourite=bool(n.is_favourite),
+            is_special_follow=(n.author_id in sf_authors) if n.author_id is not None else False,
+            tags=list(n.tags or []),
+            chapter_count=1,
+            is_series=False,
         )
         sid = int(n.series_id) if n.series_id is not None else None
         series_source = series_meta[sid][2] if sid is not None and sid in series_meta else str(n.source)
@@ -211,7 +214,7 @@ def _load_db_truth(session) -> tuple[list[dict[str, Any]], set[str], bool]:
 
     folded_rows: list[dict[str, Any]] = list(standalone_rows)
     for sid, chapters in sorted(grouped.items()):
-        sname, s_aid, _ = series_meta.get(sid, (None, None, ""))
+        sname, s_aid, _, s_key = series_meta.get(sid, (None, None, "", None))
         s_aname = author_names.get(s_aid) if s_aid is not None else None
         s_sf = (s_aid in sf_authors) if s_aid is not None else None
         folded = fold_series_rows(
@@ -221,6 +224,7 @@ def _load_db_truth(session) -> tuple[list[dict[str, Any]], set[str], bool]:
             series_author_id=s_aid,
             series_author_name=s_aname,
             series_author_sf=s_sf,
+            series_source_key=s_key,
         )
         folded_rows.append(_slim_to_oracle_dict(folded, is_series=True))
 
@@ -254,7 +258,7 @@ def _oracle_filter(
             if not isinstance(v, str) or not v.strip():
                 continue
             if k == "tags":
-                if v not in row["tags"]:
+                if _ascii_lower(v) not in {_ascii_lower(t) for t in row["tags"]}:
                     skip = True
                     break
             elif k == "keyword":
@@ -281,7 +285,11 @@ def _oracle_filter(
                 if not row["is_special_follow"]:
                     skip = True
                     break
-            elif k in ("id", "author_id", "series_id", "series_index", "like", "view", "text", "has_epub"):
+            elif k == "has_epub":
+                if (1 if row["has_epub"] else 0) != int(v):
+                    skip = True
+                    break
+            elif k in ("id", "author_id", "series_id", "series_index", "like", "view", "text"):
                 if row[k] != int(v):
                     skip = True
                     break
@@ -292,7 +300,7 @@ def _oracle_filter(
         if skip:
             continue
 
-        has_blocked = bool(set(row["tags"]) & blocked)
+        has_blocked = bool({_ascii_lower(t) for t in row["tags"]} & {_ascii_lower(t) for t in blocked})
         if count_blocked:
             if not (exclude_active and has_blocked):
                 continue
@@ -791,9 +799,10 @@ def test_concurrent_readers_writers_and_self_healing_rebuild(committed_session_f
                 create_time=datetime(2025, 6, 2, 12, 0, tzinfo=UTC),
             )
         )
+    assert eng2.wait_for_rebuild(timeout=10.0) is True
     assert eng2.needs_rebuild() is True
 
-    # Next commit succeeds in full self-healing rebuild and clears needs_rebuild
+    # Next commit succeeds in full self-healing background rebuild and clears needs_rebuild
     with committed_session_factory() as s, s.begin():
         s.add(
             models.Novel(
@@ -804,6 +813,7 @@ def test_concurrent_readers_writers_and_self_healing_rebuild(committed_session_f
                 create_time=datetime(2025, 6, 2, 12, 0, tzinfo=UTC),
             )
         )
+    assert eng2.wait_for_rebuild(timeout=10.0) is True
     assert eng2.needs_rebuild() is False
     with committed_session_factory() as s:
         assert set(

@@ -10,18 +10,18 @@ mod query;
 mod random;
 mod staging;
 mod storage;
-mod tag_index;
 mod text_index;
 mod tracks;
 
 use parking_lot::Mutex;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
 
 use crate::engine::NovelIndex;
-use crate::filter::{IntFilterField, QueryFilter, SortAxis, StrFilterField, TrackCursor};
-use crate::model::{NovelRecord, QueryPage, TagCandidate, TagSuggestItem};
+use crate::filter::{
+    IntFilterField, NumericField, QueryFilter, SortAxis, StrFilterField, TrackCursor,
+};
+use crate::model::{NovelRecord, NovelRecordInput, QueryPage};
 use crate::random::hex16_decode;
 use crate::staging::StagingBuilder;
 
@@ -30,43 +30,12 @@ fn extract_rows(rows: &Bound<'_, PyAny>) -> PyResult<Vec<NovelRecord>> {
     let mut out = Vec::with_capacity(cap);
     for item in rows.try_iter()? {
         let obj = item?;
-        let tup = obj.downcast_into::<PyTuple>()?;
-        if tup.len() < 16 || tup.len() > 18 {
-            return Err(PyValueError::new_err(format!(
-                "Expected 16-, 17-, or 18-tuple novel row, got len={}",
-                tup.len()
-            )));
+        if let Ok(rec) = obj.extract::<PyRef<'_, NovelRecord>>() {
+            out.push(rec.clone());
+        } else {
+            let input: NovelRecordInput = obj.extract()?;
+            out.push(input.into());
         }
-        let chapter_count = if tup.len() >= 17 {
-            tup.get_borrowed_item(16)?.extract()?
-        } else {
-            1
-        };
-        let is_series = if tup.len() == 18 {
-            tup.get_borrowed_item(17)?.extract()?
-        } else {
-            false
-        };
-        out.push(NovelRecord {
-            id: tup.get_borrowed_item(0)?.extract()?,
-            title: tup.get_borrowed_item(1)?.extract()?,
-            author_id: tup.get_borrowed_item(2)?.extract()?,
-            author_name: tup.get_borrowed_item(3)?.extract()?,
-            series_id: tup.get_borrowed_item(4)?.extract()?,
-            series_name: tup.get_borrowed_item(5)?.extract()?,
-            series_index: tup.get_borrowed_item(6)?.extract()?,
-            text: tup.get_borrowed_item(7)?.extract()?,
-            like: tup.get_borrowed_item(8)?.extract()?,
-            view: tup.get_borrowed_item(9)?.extract()?,
-            has_epub: tup.get_borrowed_item(10)?.extract()?,
-            create_time_us: tup.get_borrowed_item(11)?.extract()?,
-            source: tup.get_borrowed_item(12)?.extract()?,
-            is_favourite: tup.get_borrowed_item(13)?.extract()?,
-            is_special_follow: tup.get_borrowed_item(14)?.extract()?,
-            tags: tup.get_borrowed_item(15)?.extract()?,
-            chapter_count,
-            is_series,
-        });
     }
     Ok(out)
 }
@@ -191,6 +160,10 @@ impl PyNovelQueryEngine {
         self.index.mark_needs_rebuild();
     }
 
+    fn needs_interner_compaction(&self) -> bool {
+        self.index.needs_interner_compaction()
+    }
+
     fn stats(&self) -> (usize, usize, usize, bool, usize, bool) {
         self.index.stats()
     }
@@ -199,11 +172,14 @@ impl PyNovelQueryEngine {
         self.index.memory_breakdown()
     }
 
+    fn tag_counts(&self, py: Python<'_>) -> Vec<(i64, String, i32)> {
+        py.allow_threads(|| self.index.tag_counts())
+    }
+
     #[pyo3(signature = (
         staging,
         blocked_tags = vec![],
         exclude_blocked_default = true,
-        aliased_tags = vec![],
     ))]
     fn swap_from_staging(
         &self,
@@ -211,7 +187,6 @@ impl PyNovelQueryEngine {
         staging: &PyStagingEngine,
         blocked_tags: Vec<String>,
         exclude_blocked_default: bool,
-        aliased_tags: Vec<String>,
     ) -> PyResult<()> {
         let builder = staging
             .builder
@@ -219,7 +194,7 @@ impl PyNovelQueryEngine {
             .take()
             .ok_or_else(|| PyValueError::new_err("StagingEngine already finalized"))?;
         py.allow_threads(|| {
-            let state = builder.finalize(blocked_tags, exclude_blocked_default, aliased_tags);
+            let state = builder.finalize(blocked_tags, exclude_blocked_default);
             self.index.swap_state(state);
         });
         Ok(())
@@ -232,7 +207,6 @@ impl PyNovelQueryEngine {
         blocked_tags = None,
         exclude_blocked_default = None,
         special_follow_changes = vec![],
-        aliased_tags = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn apply_delta(
@@ -244,7 +218,6 @@ impl PyNovelQueryEngine {
         blocked_tags: Option<Vec<String>>,
         exclude_blocked_default: Option<bool>,
         special_follow_changes: Vec<(i64, bool)>,
-        aliased_tags: Option<Vec<String>>,
     ) -> PyResult<()> {
         let parsed_rows = match upsert_rows {
             Some(rows) => extract_rows(rows)?,
@@ -258,7 +231,6 @@ impl PyNovelQueryEngine {
                 blocked_tags,
                 exclude_blocked_default,
                 &special_follow_changes,
-                aliased_tags,
             );
         });
         Ok(())
@@ -302,6 +274,10 @@ impl PyNovelQueryEngine {
         py.allow_threads(|| self.index.get_novel_rows_by_ids(&novel_ids))
     }
 
+    fn get_series_rows_by_ids(&self, py: Python<'_>, series_ids: Vec<i64>) -> Vec<NovelRecord> {
+        py.allow_threads(|| self.index.get_series_rows_by_ids(&series_ids))
+    }
+
     fn count_novels(&self, py: Python<'_>, filter: &PyQueryFilter, cap: usize) -> (usize, bool) {
         let filter_ref = &filter.inner;
         py.allow_threads(|| self.index.count_novels(filter_ref, cap))
@@ -328,20 +304,6 @@ impl PyNovelQueryEngine {
         let axis = SortAxis::parse(order_by).map_err(PyValueError::new_err)?;
         Ok(py.allow_threads(|| self.index.sort_ids(&novel_ids, axis, descending)))
     }
-
-    #[pyo3(signature = (limit = 5, offset = 0, target_tag = None))]
-    fn suggest_tag_aliases(
-        &self,
-        py: Python<'_>,
-        limit: usize,
-        offset: i64,
-        target_tag: Option<String>,
-    ) -> (Vec<TagSuggestItem>, Option<i64>) {
-        py.allow_threads(|| {
-            self.index
-                .suggest_tag_aliases(limit, offset, target_tag.as_deref())
-        })
-    }
 }
 
 fn build_cursor(
@@ -355,10 +317,12 @@ fn build_cursor(
         return Ok(None);
     };
     match axis {
-        SortAxis::Numeric(crate::filter::NumericField::AbsId) => {
-            Ok(Some(TrackCursor::Int(Some(cid), cid)))
+        SortAxis::Numeric(NumericField::Id) => Ok(Some(TrackCursor::Int(cid, cid))),
+        SortAxis::Numeric(_) => {
+            let val = cursor_int
+                .ok_or_else(|| "Cursor missing numeric value for sort axis".to_string())?;
+            Ok(Some(TrackCursor::Int(val, cid)))
         }
-        SortAxis::Numeric(_) => Ok(Some(TrackCursor::Int(cursor_int, cid))),
         SortAxis::Random => {
             let sh = random_seed_hex
                 .as_deref()
@@ -382,7 +346,5 @@ fn copixiv_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStagingEngine>()?;
     m.add_class::<PyNovelQueryEngine>()?;
     m.add_class::<NovelRecord>()?;
-    m.add_class::<TagCandidate>()?;
-    m.add_class::<TagSuggestItem>()?;
     Ok(())
 }

@@ -3,7 +3,7 @@ use std::cmp::{Ordering, Reverse};
 /// Hot numeric sort axes kept pre-sorted in `EngineState::tracks`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotTrack {
-    AbsId = 0,
+    Id = 0,
     CreateTime = 1,
     Like = 2,
     View = 3,
@@ -14,7 +14,7 @@ impl HotTrack {
     pub const COUNT: usize = 5;
 
     pub const ALL: [HotTrack; Self::COUNT] = [
-        Self::AbsId,
+        Self::Id,
         Self::CreateTime,
         Self::Like,
         Self::View,
@@ -29,7 +29,7 @@ impl HotTrack {
     #[inline]
     pub const fn field(self) -> NumericField {
         match self {
-            Self::AbsId => NumericField::AbsId,
+            Self::Id => NumericField::Id,
             Self::CreateTime => NumericField::CreateTime,
             Self::Like => NumericField::Like,
             Self::View => NumericField::View,
@@ -40,7 +40,7 @@ impl HotTrack {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumericField {
-    AbsId = 0,
+    Id = 0,
     CreateTime = 1,
     Like = 2,
     View = 3,
@@ -51,7 +51,7 @@ impl NumericField {
     #[inline]
     pub const fn hot_track(self) -> HotTrack {
         match self {
-            Self::AbsId => HotTrack::AbsId,
+            Self::Id => HotTrack::Id,
             Self::CreateTime => HotTrack::CreateTime,
             Self::Like => HotTrack::Like,
             Self::View => HotTrack::View,
@@ -70,7 +70,7 @@ pub enum SortAxis {
 impl SortAxis {
     pub fn parse(name: &str) -> Result<Self, String> {
         match name {
-            "id" => Ok(Self::Numeric(NumericField::AbsId)),
+            "id" => Ok(Self::Numeric(NumericField::Id)),
             "create_time" => Ok(Self::Numeric(NumericField::CreateTime)),
             "like" => Ok(Self::Numeric(NumericField::Like)),
             "view" => Ok(Self::Numeric(NumericField::View)),
@@ -116,6 +116,7 @@ pub enum StrFilterField {
     AuthorName,
     SeriesName,
     Source,
+    SourceKey,
 }
 
 impl StrFilterField {
@@ -125,6 +126,7 @@ impl StrFilterField {
             "author_name" => Ok(Self::AuthorName),
             "series_name" => Ok(Self::SeriesName),
             "source" => Ok(Self::Source),
+            "source_key" => Ok(Self::SourceKey),
             other => Err(format!("Unsupported str filter field: {other}")),
         }
     }
@@ -150,25 +152,23 @@ pub struct QueryFilter {
 
 #[derive(Clone, Debug)]
 pub enum TrackCursor {
-    Int(Option<i64>, i64),
-    Random(u64, u64, i64), // (seed, h, id)
+    Int(i64, i64),         // (field_val, novel_id)
+    Random(u64, u64, i64), // (seed, h, cursor_tie_id)
 }
 
-/// Canonical numeric sort key in `DESC NULLS FIRST, id DESC` order:
-/// smaller `(Reverse(is_null), Reverse(val_i128), Reverse(id))` sorts EARLIER.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Canonical numeric sort key in `val DESC, id DESC` order:
+/// smaller `(Reverse(val), Reverse(id))` sorts EARLIER.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CanonNumKey {
-    pub is_null_rev: Reverse<bool>,
-    pub val_rev: Reverse<i128>,
+    pub val_rev: Reverse<i64>,
     pub id_rev: Reverse<i64>,
 }
 
 impl CanonNumKey {
     #[inline]
-    pub fn from_val(is_null: bool, val: i128, novel_id: i64) -> Self {
+    pub const fn new(val: i64, novel_id: i64) -> Self {
         Self {
-            is_null_rev: Reverse(is_null),
-            val_rev: Reverse(if is_null { 0 } else { val }),
+            val_rev: Reverse(val),
             id_rev: Reverse(novel_id),
         }
     }

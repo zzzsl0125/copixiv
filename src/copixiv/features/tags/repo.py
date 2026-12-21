@@ -15,6 +15,7 @@ from copixiv.core.exceptions import ValidationError
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
 from copixiv.db.base import delete_by_id, reorder_rows
+from copixiv.features.tags.suggestions import suggest_tag_aliases_from_counts
 from copixiv.query_engine.adapter import RustNovelQueryEngine
 
 
@@ -145,8 +146,6 @@ class SQLAlchemyTagRepository:
             self.session.execute(_delete(models.TagAlias).where(models.TagAlias.id.in_(ids))),
         ).rowcount
         self.session.flush()
-        if deleted:
-            engine_delta.record_aliases_dirty(self.session)
         return int(deleted or 0)
 
     def delete_aliases_by_target(self, target_name: str) -> int:
@@ -156,8 +155,6 @@ class SQLAlchemyTagRepository:
             self.session.execute(_delete(models.TagAlias).where(models.TagAlias.target == target_name)),
         ).rowcount
         self.session.flush()
-        if deleted:
-            engine_delta.record_aliases_dirty(self.session)
         return int(deleted or 0)
 
     # ------------------------------------------------------------------
@@ -170,7 +167,7 @@ class SQLAlchemyTagRepository:
         offset: int = 0,
         target_tag: str | None = None,
     ) -> dict:
-        """Suggest alias mappings using the in-process Rust ``TagIndex``."""
+        """Suggest alias mappings on-demand from Rust ``tag_counts()`` + DB aliases."""
         return suggest_tag_aliases(
             self.session,
             limit=limit,
@@ -185,7 +182,7 @@ class SQLAlchemyTagRepository:
 
 
 # ---------------------------------------------------------------------------
-# Tag alias suggestions (Rust TagIndex)
+# Tag alias suggestions (on-demand Python over Rust tag_counts)
 # ---------------------------------------------------------------------------
 
 
@@ -200,6 +197,15 @@ def _require_engine(
     return eng
 
 
+def _fetch_aliased_tag_names(session: Session) -> set[str]:
+    rows = session.execute(select(models.TagAlias.source, models.TagAlias.target)).all()
+    names: set[str] = set()
+    for src, tgt in rows:
+        names.add(str(src))
+        names.add(str(tgt))
+    return names
+
+
 def suggest_tag_aliases(
     session: Session,
     *,
@@ -208,35 +214,17 @@ def suggest_tag_aliases(
     target_tag: str | None = None,
     query_engine: RustNovelQueryEngine | None = None,
 ) -> dict:
-    """Suggest tag alias groupings using the in-process Rust engine."""
+    """Suggest tag alias groupings on-demand from Rust ``tag_counts()`` + DB ``tag_alias``."""
     eng = _require_engine(session, query_engine)
-    items_rs, next_cursor = eng.suggest_tag_aliases(
+    tag_counts = eng.tag_counts()
+    aliased_tags = _fetch_aliased_tag_names(session)
+    return suggest_tag_aliases_from_counts(
+        tag_counts,
+        aliased_tags,
         limit=limit,
         offset=int(offset or 0),
         target_tag=target_tag,
     )
-    items = [
-        {
-            "target": {
-                "id": item.target.id,
-                "name": item.target.name,
-                "reference_count": item.target.reference_count,
-            },
-            "candidates": [
-                {
-                    "id": cand.id,
-                    "name": cand.name,
-                    "reference_count": cand.reference_count,
-                }
-                for cand in item.candidates
-            ],
-        }
-        for item in items_rs
-    ]
-    return {
-        "items": items,
-        "next_cursor": next_cursor,
-    }
 
 
 # ---------------------------------------------------------------------------

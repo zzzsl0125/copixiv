@@ -263,7 +263,20 @@ class SQLAlchemyAuthorRepository:
 
         check_series = affected_series_ids | owned_series_ids
         if check_series:
-            engine_delta.record_series_dirty(self.session, check_series)
+            series_sources = {
+                int(sid): str(src)
+                for sid, src in self.session.execute(
+                    _select(models.Series.series_id, models.Series.source).where(
+                        models.Series.series_id.in_(check_series)
+                    )
+                ).all()
+                if src
+            }
+            engine_delta.record_series_dirty(
+                self.session,
+                check_series,
+                series_sources=series_sources,
+            )
             non_empty_series = set(
                 self.session.execute(
                     _select(models.Novel.series_id).where(models.Novel.series_id.in_(check_series)).distinct()

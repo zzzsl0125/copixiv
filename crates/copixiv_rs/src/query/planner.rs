@@ -1,12 +1,13 @@
 use std::cmp::Reverse;
 
 use roaring::RoaringBitmap;
+use smallvec::SmallVec;
 
 use crate::filter::{IntFilterField, QueryFilter, StrFilterField};
 use crate::interner::StringInterner;
 use crate::postings::PostingHandle;
 use crate::query::mask::CandidateMask;
-use crate::storage::EngineState;
+use crate::storage::{fxhash_ascii_lower, fxhash_bytes, EngineState};
 use crate::text_index::{collect_query_char_bigrams, contains_ascii_ci, SegmentMatcher};
 
 const PRECOMPUTE_INTERNER_THRESHOLD: u64 = 512;
@@ -157,7 +158,7 @@ impl EngineState {
         if let Some(ref rids) = filter.restrict_ids {
             let mut bm = RoaringBitmap::new();
             for nid in rids {
-                if let Some(&doc) = self.id_to_doc.get(nid) {
+                if let Some(&doc) = self.rep_id_to_doc.get(nid) {
                     if self.alive.contains(doc) {
                         bm.insert(doc);
                     }
@@ -172,7 +173,7 @@ impl EngineState {
         for &(field, val) in &filter.int_filters {
             match field {
                 IntFilterField::Id => {
-                    let Some(&doc) = self.id_to_doc.get(&val) else {
+                    let Some(&doc) = self.rep_id_to_doc.get(&val) else {
                         return (CandidateMask::Bitmap(RoaringBitmap::new()), Vec::new());
                     };
                     if !self.alive.contains(doc) || !mask.contains(doc) {
@@ -194,8 +195,12 @@ impl EngineState {
                     };
                     mask.intersect_posting(h, &self.postings_slab);
                 }
-                IntFilterField::HasEpub
-                | IntFilterField::Like
+                IntFilterField::HasEpub => match val {
+                    1 => mask.intersect_bm(&self.has_epub_bitmap),
+                    0 => mask.subtract_bm(&self.has_epub_bitmap, &self.alive),
+                    _ => return (CandidateMask::Bitmap(RoaringBitmap::new()), Vec::new()),
+                },
+                IntFilterField::Like
                 | IntFilterField::View
                 | IntFilterField::Text
                 | IntFilterField::SeriesIndex => {}
@@ -226,10 +231,34 @@ impl EngineState {
         }
 
         for tag in &filter.tags {
-            let Some(tid) = self.tag_interner.get_id(tag) else {
+            let lh = fxhash_ascii_lower(tag);
+            let Some(tids) = self.tag_lower_index.get(&lh) else {
                 return (CandidateMask::Bitmap(RoaringBitmap::new()), Vec::new());
             };
-            mask.intersect_posting(self.tag_postings[tid as usize], &self.postings_slab);
+            let mut matched_tids: SmallVec<[u32; 2]> = SmallVec::new();
+            for &tid in tids {
+                if self.tag_interner.get_str(tid).eq_ignore_ascii_case(tag) {
+                    let h = self.tag_postings[tid as usize];
+                    if !h.is_empty() {
+                        matched_tids.push(tid);
+                    }
+                }
+            }
+            if matched_tids.is_empty() {
+                return (CandidateMask::Bitmap(RoaringBitmap::new()), Vec::new());
+            }
+            if matched_tids.len() == 1 {
+                mask.intersect_posting(
+                    self.tag_postings[matched_tids[0] as usize],
+                    &self.postings_slab,
+                );
+            } else {
+                let mut tag_bm = RoaringBitmap::new();
+                for tid in matched_tids {
+                    self.tag_postings[tid as usize].union_into(&self.postings_slab, &mut tag_bm);
+                }
+                mask.intersect_bm(&tag_bm);
+            }
             if mask.is_empty(&self.alive) {
                 return (mask, Vec::new());
             }
@@ -238,26 +267,29 @@ impl EngineState {
         for (field, val) in &filter.str_filters {
             match field {
                 StrFilterField::Source => {
-                    if val == "local" {
-                        mask.intersect_bm(&self.local_bitmap);
-                    } else {
-                        let Some(id) = self.source_interner.get_id(val) else {
-                            return (CandidateMask::Bitmap(RoaringBitmap::new()), Vec::new());
-                        };
-                        if val == "pixiv"
-                            && self.source_interner.len() <= 2
-                            && self.source_interner.get_id("local").is_some()
+                    let Some(id) = self.source_interner.get_id(val) else {
+                        return (CandidateMask::Bitmap(RoaringBitmap::new()), Vec::new());
+                    };
+                    mask.intersect_posting(self.source_postings[id as usize], &self.postings_slab);
+                }
+                StrFilterField::SourceKey => {
+                    if val.is_empty() {
+                        return (CandidateMask::Bitmap(RoaringBitmap::new()), Vec::new());
+                    }
+                    let sk_hash = fxhash_bytes(val.as_bytes());
+                    let Some(&h) = self.source_key_postings.get(&sk_hash) else {
+                        return (CandidateMask::Bitmap(RoaringBitmap::new()), Vec::new());
+                    };
+                    let mut exact = RoaringBitmap::new();
+                    for doc in h.iter(&self.postings_slab) {
+                        if self.alive.contains(doc)
+                            && mask.contains(doc)
+                            && self.source_key_arena.get_str(doc) == val
                         {
-                            mask.subtract_bm(&self.local_bitmap, &self.alive);
-                        } else {
-                            let filtered: RoaringBitmap = mask
-                                .as_bitmap(&self.alive)
-                                .iter()
-                                .filter(|&d| self.doc_source[d as usize] == id)
-                                .collect();
-                            mask = CandidateMask::Bitmap(filtered);
+                            exact.insert(doc);
                         }
                     }
+                    mask = CandidateMask::Bitmap(exact);
                 }
                 StrFilterField::AuthorName => {
                     let Some(id) = self.author_name_interner.get_id(val) else {
@@ -306,17 +338,6 @@ impl EngineState {
 
         for &(field, val) in &filter.int_filters {
             match field {
-                IntFilterField::HasEpub => {
-                    let Ok(val_u8) = u8::try_from(val) else {
-                        return (CandidateMask::Bitmap(RoaringBitmap::new()), Vec::new());
-                    };
-                    let filtered: RoaringBitmap = mask
-                        .as_bitmap(&self.alive)
-                        .iter()
-                        .filter(|&d| self.has_epub[d as usize] == val_u8)
-                        .collect();
-                    mask = CandidateMask::Bitmap(filtered);
-                }
                 IntFilterField::Like => {
                     let filtered: RoaringBitmap = mask
                         .as_bitmap(&self.alive)
@@ -352,7 +373,10 @@ impl EngineState {
                         .collect();
                     mask = CandidateMask::Bitmap(filtered);
                 }
-                _ => {}
+                IntFilterField::Id
+                | IntFilterField::AuthorId
+                | IntFilterField::SeriesId
+                | IntFilterField::HasEpub => {}
             }
             if mask.is_empty(&self.alive) {
                 return (mask, Vec::new());
@@ -370,7 +394,7 @@ impl EngineState {
             if !ex.is_empty() {
                 let mut ex_bm = RoaringBitmap::new();
                 for nid in ex {
-                    if let Some(&doc) = self.id_to_doc.get(nid) {
+                    if let Some(&doc) = self.rep_id_to_doc.get(nid) {
                         ex_bm.insert(doc);
                     }
                 }

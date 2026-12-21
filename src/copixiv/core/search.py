@@ -64,6 +64,7 @@ VALID_DSL_FIELDS: frozenset[str] = frozenset(
         "author_name",
         "series_name",
         "source",
+        "source_key",
         "tags",
         "keyword",
         "is_favourite",

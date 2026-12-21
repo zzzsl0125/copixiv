@@ -4,7 +4,7 @@ use crate::filter::{CanonNumKey, HotTrack};
 use crate::storage::EngineState;
 
 impl EngineState {
-    /// Build a sorted track (`DESC NULLS FIRST, id DESC`) using only `&self`
+    /// Build a sorted track (`val DESC, id DESC`) using only `&self`
     /// so readers stay unblocked under `RwLock::upgradable_read`.
     pub fn build_track(&self, hot: HotTrack) -> Vec<u32> {
         let field = hot.field();

@@ -1,47 +1,67 @@
+use std::hash::Hasher;
 use std::mem::size_of;
 
 use roaring::RoaringBitmap;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use smallvec::SmallVec;
 
 use crate::arena::{PackedArena, PackedU32Arena};
 use crate::filter::{CanonNumKey, HotTrack, NumericField};
 use crate::interner::StringInterner;
+use crate::model::DocKey;
 use crate::postings::{PostingHandle, PostingSlab};
-use crate::tag_index::TagIndex;
 use crate::text_index::CharBigramIndex;
 
-/// Compact in-memory storage state for all indexed novels and tags.
+#[inline]
+pub fn fxhash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = FxHasher::default();
+    h.write(bytes);
+    h.finish()
+}
+
+#[inline]
+pub fn fxhash_ascii_lower(s: &str) -> u64 {
+    let mut h = FxHasher::default();
+    for &b in s.as_bytes() {
+        h.write_u8(b.to_ascii_lowercase());
+    }
+    h.finish()
+}
+
+/// Compact in-memory storage state for all indexed novels and series cards.
 pub struct EngineState {
     pub initialized: bool,
     pub needs_rebuild: bool,
 
-    pub id_to_doc: FxHashMap<i64, u32>,
-    pub doc_ids: Vec<i64>,
+    // Stable typed document key (`DocKey::Novel` / `DocKey::Series`) + mutable representative novel ID.
+    pub key_to_doc: FxHashMap<DocKey, u32>,
+    pub rep_id_to_doc: FxHashMap<i64, u32>,
+    pub doc_keys: Vec<DocKey>,
+    pub latest_novel_ids: Vec<i64>,
     pub alive: RoaringBitmap,
     pub free_docs: Vec<u32>,
 
-    // Narrowed numeric columns (32-bit integers + 8-bit enum match PG column widths).
+    // Narrowed numeric columns (non-null in v3).
     pub likes: Vec<i32>,
     pub views: Vec<i32>,
     pub texts: Vec<i32>,
-    pub has_epub: Vec<u8>,
     pub chapter_counts: Vec<i32>,
     pub create_time_us: Vec<i64>,
     pub author_id: Vec<i64>,
     pub series_id: Vec<i64>,
     pub series_index: Vec<i32>,
-    pub null_create_time: RoaringBitmap,
     pub null_author_id: RoaringBitmap,
     pub null_series_id: RoaringBitmap,
     pub null_series_index: RoaringBitmap,
 
     // Flags & follow state
+    pub has_epub_bitmap: RoaringBitmap,
+    pub file_missing_bitmap: RoaringBitmap,
     pub fav_bitmap: RoaringBitmap,
     pub sf_bitmap: RoaringBitmap,
-    pub local_bitmap: RoaringBitmap,
     pub series_card_bitmap: RoaringBitmap,
 
-    // Block / default settings
+    // Block / default settings (stored ASCII-lowercased)
     pub blocked_tag_names: FxHashSet<String>,
     pub blocked_bitmap: RoaringBitmap,
     pub exclude_blocked_default: bool,
@@ -50,13 +70,18 @@ pub struct EngineState {
     pub postings_slab: PostingSlab,
     pub tag_interner: StringInterner,
     pub tag_postings: Vec<PostingHandle>,
+    pub tag_lower_index: FxHashMap<u64, SmallVec<[u32; 2]>>,
     pub doc_tags: PackedU32Arena,
 
     pub author_postings: FxHashMap<i64, PostingHandle>,
     pub series_postings: FxHashMap<i64, PostingHandle>,
 
     pub source_interner: StringInterner,
+    pub source_postings: Vec<PostingHandle>,
     pub doc_source: Vec<u32>,
+
+    pub source_key_arena: PackedArena,
+    pub source_key_postings: FxHashMap<u64, PostingHandle>,
 
     pub author_name_interner: StringInterner,
     pub author_name_postings: Vec<PostingHandle>,
@@ -70,13 +95,9 @@ pub struct EngineState {
     pub title_arena: PackedArena,
     pub text_index: CharBigramIndex,
 
-    // Hot pre-sorted tracks (`DESC NULLS FIRST, id DESC`)
+    // Hot pre-sorted tracks (`val DESC, id DESC`)
     pub tracks: [Vec<u32>; HotTrack::COUNT],
     pub tracks_dirty: [bool; HotTrack::COUNT],
-
-    // In-process tag similarity index (lazily derived from tag_interner + tag_postings)
-    pub aliased_tag_names: FxHashSet<String>,
-    pub tag_index: TagIndex,
 }
 
 impl Default for EngineState {
@@ -90,26 +111,27 @@ impl EngineState {
         Self {
             initialized: false,
             needs_rebuild: false,
-            id_to_doc: FxHashMap::with_capacity_and_hasher(docs, Default::default()),
-            doc_ids: Vec::with_capacity(docs),
+            key_to_doc: FxHashMap::with_capacity_and_hasher(docs, Default::default()),
+            rep_id_to_doc: FxHashMap::with_capacity_and_hasher(docs, Default::default()),
+            doc_keys: Vec::with_capacity(docs),
+            latest_novel_ids: Vec::with_capacity(docs),
             alive: RoaringBitmap::new(),
             free_docs: Vec::new(),
             likes: Vec::with_capacity(docs),
             views: Vec::with_capacity(docs),
             texts: Vec::with_capacity(docs),
-            has_epub: Vec::with_capacity(docs),
             chapter_counts: Vec::with_capacity(docs),
             create_time_us: Vec::with_capacity(docs),
             author_id: Vec::with_capacity(docs),
             series_id: Vec::with_capacity(docs),
             series_index: Vec::with_capacity(docs),
-            null_create_time: RoaringBitmap::new(),
             null_author_id: RoaringBitmap::new(),
             null_series_id: RoaringBitmap::new(),
             null_series_index: RoaringBitmap::new(),
+            has_epub_bitmap: RoaringBitmap::new(),
+            file_missing_bitmap: RoaringBitmap::new(),
             fav_bitmap: RoaringBitmap::new(),
             sf_bitmap: RoaringBitmap::new(),
-            local_bitmap: RoaringBitmap::new(),
             series_card_bitmap: RoaringBitmap::new(),
             blocked_tag_names: FxHashSet::default(),
             blocked_bitmap: RoaringBitmap::new(),
@@ -117,11 +139,15 @@ impl EngineState {
             postings_slab: PostingSlab::new(),
             tag_interner: StringInterner::new(),
             tag_postings: Vec::new(),
+            tag_lower_index: FxHashMap::default(),
             doc_tags: PackedU32Arena::with_capacity(docs, docs.saturating_mul(12)),
             author_postings: FxHashMap::default(),
             series_postings: FxHashMap::default(),
             source_interner: StringInterner::new(),
+            source_postings: Vec::new(),
             doc_source: Vec::with_capacity(docs),
+            source_key_arena: PackedArena::with_capacity(docs, docs.saturating_mul(12)),
+            source_key_postings: FxHashMap::with_capacity_and_hasher(docs, Default::default()),
             author_name_interner: StringInterner::new(),
             author_name_postings: Vec::new(),
             doc_author_name: Vec::with_capacity(docs),
@@ -132,8 +158,6 @@ impl EngineState {
             text_index: CharBigramIndex::with_capacity(docs.saturating_mul(2)),
             tracks: std::array::from_fn(|_| Vec::new()),
             tracks_dirty: [true; HotTrack::COUNT],
-            aliased_tag_names: FxHashSet::default(),
-            tag_index: TagIndex::default(),
         }
     }
 
@@ -143,33 +167,57 @@ impl EngineState {
     }
 
     #[inline]
-    pub fn clamp_u8(val: i32) -> u8 {
-        val.clamp(0, u8::MAX as i32) as u8
-    }
-
-    #[inline]
     pub fn numeric_key(&self, field: NumericField, doc: u32) -> CanonNumKey {
         let idx = doc as usize;
-        let nid = self.doc_ids[idx];
+        let nid = self.latest_novel_ids[idx];
         match field {
-            NumericField::AbsId => CanonNumKey::from_val(false, nid.unsigned_abs() as i128, nid),
-            NumericField::CreateTime => CanonNumKey::from_val(
-                self.null_create_time.contains(doc),
-                self.create_time_us[idx] as i128,
-                nid,
-            ),
-            NumericField::Like => CanonNumKey::from_val(false, self.likes[idx] as i128, nid),
-            NumericField::View => CanonNumKey::from_val(false, self.views[idx] as i128, nid),
-            NumericField::Text => CanonNumKey::from_val(false, self.texts[idx] as i128, nid),
+            NumericField::Id => CanonNumKey::new(nid, nid),
+            NumericField::CreateTime => CanonNumKey::new(self.create_time_us[idx], nid),
+            NumericField::Like => CanonNumKey::new(self.likes[idx] as i64, nid),
+            NumericField::View => CanonNumKey::new(self.views[idx] as i64, nid),
+            NumericField::Text => CanonNumKey::new(self.texts[idx] as i64, nid),
         }
     }
 
-    #[inline]
-    pub fn field_is_null(&self, field: NumericField, doc: u32) -> bool {
-        match field {
-            NumericField::CreateTime => self.null_create_time.contains(doc),
-            _ => false,
+    /// Return `(tag_id, tag_name, ref_count)` for every live tag (`ref_count > 0`).
+    /// Used by Python's on-demand tag alias suggester.
+    pub fn tag_counts(&self) -> Vec<(i64, String, i32)> {
+        let total = self.tag_postings.len().min(self.tag_interner.len());
+        let mut out = Vec::with_capacity(total);
+        for (tid, handle) in self.tag_postings.iter().enumerate().take(total) {
+            let rc = handle.len(&self.postings_slab) as i32;
+            if rc > 0 {
+                out.push((
+                    (tid as i64) + 1,
+                    self.tag_interner.get_str(tid as u32).to_owned(),
+                    rc,
+                ));
+            }
         }
+        out
+    }
+
+    /// Heuristic signal that append-only `StringInterner`s have accumulated stale entries
+    /// and should be compacted via a background `StagingEngine` rebuild.
+    pub fn needs_interner_compaction(&self) -> bool {
+        let live_tags = self.tag_postings.iter().filter(|h| !h.is_empty()).count();
+        if self.tag_interner.len() > live_tags.saturating_mul(2).saturating_add(4096) {
+            return true;
+        }
+        let live_authors = self
+            .author_name_postings
+            .iter()
+            .filter(|h| !h.is_empty())
+            .count();
+        if self.author_name_interner.len() > live_authors.saturating_mul(2).saturating_add(2048) {
+            return true;
+        }
+        let live_series = self
+            .series_name_postings
+            .iter()
+            .filter(|h| !h.is_empty())
+            .count();
+        self.series_name_interner.len() > live_series.saturating_mul(2).saturating_add(2048)
     }
 
     pub fn compact_postings(&mut self) {
@@ -178,6 +226,8 @@ impl EngineState {
                 .iter_mut()
                 .chain(self.author_postings.values_mut())
                 .chain(self.series_postings.values_mut())
+                .chain(self.source_postings.iter_mut())
+                .chain(self.source_key_postings.values_mut())
                 .chain(self.author_name_postings.iter_mut())
                 .chain(self.series_name_postings.iter_mut()),
         );
@@ -189,6 +239,8 @@ impl EngineState {
                 .iter_mut()
                 .chain(self.author_postings.values_mut())
                 .chain(self.series_postings.values_mut())
+                .chain(self.source_postings.iter_mut())
+                .chain(self.source_key_postings.values_mut())
                 .chain(self.author_name_postings.iter_mut())
                 .chain(self.series_name_postings.iter_mut()),
         );
@@ -198,14 +250,16 @@ impl EngineState {
         self.compact_postings();
         self.text_index.compact_and_shrink();
         self.title_arena.shrink_to_fit();
+        self.source_key_arena.shrink_to_fit();
         self.doc_tags.shrink_to_fit();
 
-        self.id_to_doc.shrink_to_fit();
-        self.doc_ids.shrink_to_fit();
+        self.key_to_doc.shrink_to_fit();
+        self.rep_id_to_doc.shrink_to_fit();
+        self.doc_keys.shrink_to_fit();
+        self.latest_novel_ids.shrink_to_fit();
         self.likes.shrink_to_fit();
         self.views.shrink_to_fit();
         self.texts.shrink_to_fit();
-        self.has_epub.shrink_to_fit();
         self.chapter_counts.shrink_to_fit();
         self.create_time_us.shrink_to_fit();
         self.author_id.shrink_to_fit();
@@ -215,8 +269,11 @@ impl EngineState {
         self.doc_author_name.shrink_to_fit();
         self.doc_series_name.shrink_to_fit();
         self.tag_postings.shrink_to_fit();
+        self.tag_lower_index.shrink_to_fit();
         self.author_postings.shrink_to_fit();
         self.series_postings.shrink_to_fit();
+        self.source_postings.shrink_to_fit();
+        self.source_key_postings.shrink_to_fit();
         self.author_name_postings.shrink_to_fit();
         self.series_name_postings.shrink_to_fit();
         for track in &mut self.tracks {
@@ -225,12 +282,14 @@ impl EngineState {
     }
 
     pub fn memory_breakdown(&self) -> Vec<(String, usize, usize)> {
-        let id_map_bytes = self.id_to_doc.capacity() * (size_of::<i64>() + size_of::<u32>() + 1);
-        let scalar_cols = self.doc_ids.capacity() * 8
+        let key_map_bytes = self.key_to_doc.capacity()
+            * (size_of::<DocKey>() + size_of::<u32>() + 1)
+            + self.rep_id_to_doc.capacity() * (size_of::<i64>() + size_of::<u32>() + 1);
+        let scalar_cols = self.doc_keys.capacity() * size_of::<DocKey>()
+            + self.latest_novel_ids.capacity() * 8
             + self.likes.capacity() * 4
             + self.views.capacity() * 4
             + self.texts.capacity() * 4
-            + self.has_epub.capacity()
             + self.chapter_counts.capacity() * 4
             + self.create_time_us.capacity() * 8
             + self.author_id.capacity() * 8
@@ -242,11 +301,18 @@ impl EngineState {
         let tracks_bytes: usize = self.tracks.iter().map(|t| t.capacity() * 4).sum();
         let title_arena_bytes =
             self.title_arena.data.capacity() + self.title_arena.slots.capacity() * 8;
+        let source_key_arena_bytes =
+            self.source_key_arena.data.capacity() + self.source_key_arena.slots.capacity() * 8;
         let doc_tags_bytes = self.doc_tags.data.capacity() * 4 + self.doc_tags.slots.capacity() * 8;
 
         let posting_handles_bytes = self.tag_postings.capacity() * size_of::<PostingHandle>()
+            + self.tag_lower_index.capacity()
+                * (size_of::<u64>() + size_of::<SmallVec<[u32; 2]>>() + 1)
             + self.author_postings.capacity() * (size_of::<i64>() + size_of::<PostingHandle>() + 1)
             + self.series_postings.capacity() * (size_of::<i64>() + size_of::<PostingHandle>() + 1)
+            + self.source_postings.capacity() * size_of::<PostingHandle>()
+            + self.source_key_postings.capacity()
+                * (size_of::<u64>() + size_of::<PostingHandle>() + 1)
             + self.author_name_postings.capacity() * size_of::<PostingHandle>()
             + self.series_name_postings.capacity() * size_of::<PostingHandle>();
         let slab_bytes = self.postings_slab.approx_heap_bytes();
@@ -255,27 +321,31 @@ impl EngineState {
             + self.series_name_interner.approx_bytes()
             + self.source_interner.approx_bytes();
         let text_bytes = self.text_index.approx_heap_bytes();
-        let tag_index_bytes = self.tag_index.approx_bytes();
 
         let misc_bms = self.alive.serialized_size()
-            + self.null_create_time.serialized_size()
             + self.null_author_id.serialized_size()
             + self.null_series_id.serialized_size()
             + self.null_series_index.serialized_size()
+            + self.has_epub_bitmap.serialized_size()
+            + self.file_missing_bitmap.serialized_size()
             + self.fav_bitmap.serialized_size()
             + self.sf_bitmap.serialized_size()
-            + self.local_bitmap.serialized_size()
             + self.series_card_bitmap.serialized_size()
             + self.blocked_bitmap.serialized_size();
 
         vec![
-            ("id_to_doc".into(), self.id_to_doc.len(), id_map_bytes),
-            ("scalar_cols".into(), self.doc_ids.len(), scalar_cols),
+            ("key_maps".into(), self.key_to_doc.len(), key_map_bytes),
+            ("scalar_cols".into(), self.doc_keys.len(), scalar_cols),
             ("hot_tracks".into(), self.tracks.len(), tracks_bytes),
             (
                 "title_arena".into(),
                 self.title_arena.data.len(),
                 title_arena_bytes,
+            ),
+            (
+                "source_key_arena".into(),
+                self.source_key_arena.data.len(),
+                source_key_arena_bytes,
             ),
             ("doc_tags".into(), self.doc_tags.data.len(), doc_tags_bytes),
             ("posting_handles".into(), 0, posting_handles_bytes),
@@ -285,11 +355,6 @@ impl EngineState {
                 "text_index".into(),
                 self.text_index.postings.len(),
                 text_bytes,
-            ),
-            (
-                "tag_index".into(),
-                self.tag_index.tag_count(),
-                tag_index_bytes,
             ),
             ("misc_bitmaps".into(), 0, misc_bms),
         ]

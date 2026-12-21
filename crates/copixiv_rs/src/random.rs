@@ -3,6 +3,8 @@ use std::collections::BinaryHeap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
+use crate::model::DocKey;
+
 /// SplitMix64 mixing function for stateless per-request random permutation.
 #[inline]
 pub fn splitmix64(mut x: u64) -> u64 {
@@ -47,26 +49,27 @@ fn push_bounded(heap: &mut BinaryHeap<(u64, i64, u32)>, limit: usize, item: (u64
 #[inline]
 fn eval_candidate(
     doc: u32,
-    novel_id: i64,
+    key: DocKey,
     seed: u64,
     cursor: Option<(u64, i64)>,
     limit: usize,
     heap: &mut BinaryHeap<(u64, i64, u32)>,
 ) {
-    let h = splitmix64((novel_id as u64) ^ seed);
-    if let Some((ch, cid)) = cursor {
-        if (h, novel_id) <= (ch, cid) {
+    let h = splitmix64(key.hash_input() ^ seed);
+    let tie = key.cursor_tie_id();
+    if let Some((ch, ctie)) = cursor {
+        if (h, tie) <= (ch, ctie) {
             return;
         }
     }
-    push_bounded(heap, limit, (h, novel_id, doc));
+    push_bounded(heap, limit, (h, tie, doc));
 }
 
-/// Select the smallest `limit` `(hash, novel_id, doc)` tuples from `bitmap`
+/// Select the smallest `limit` `(hash, tie_id, doc)` tuples from `bitmap`
 /// (optionally gated by `pred`) without materializing/sorting the full corpus.
 pub fn top_k_random_bitmap<F>(
     bitmap: &RoaringBitmap,
-    doc_ids: &[i64],
+    doc_keys: &[DocKey],
     seed: u64,
     cursor: Option<(u64, i64)>,
     limit: usize,
@@ -76,14 +79,14 @@ where
     F: FnMut(u32) -> bool,
 {
     if limit == 0 {
-        // Still detect whether at least one candidate exists after cursor.
         for doc in bitmap.iter() {
             if !pred(doc) {
                 continue;
             }
-            let nid = doc_ids[doc as usize];
-            let h = splitmix64((nid as u64) ^ seed);
-            if cursor.is_none_or(|(ch, cid)| (h, nid) > (ch, cid)) {
+            let key = doc_keys[doc as usize];
+            let h = splitmix64(key.hash_input() ^ seed);
+            let tie = key.cursor_tie_id();
+            if cursor.is_none_or(|(ch, ctie)| (h, tie) > (ch, ctie)) {
                 return (Vec::new(), true);
             }
         }
@@ -95,7 +98,7 @@ where
         if !pred(doc) {
             continue;
         }
-        eval_candidate(doc, doc_ids[doc as usize], seed, cursor, limit, &mut heap);
+        eval_candidate(doc, doc_keys[doc as usize], seed, cursor, limit, &mut heap);
     }
 
     let has_more = heap.len() > limit;
@@ -105,11 +108,9 @@ where
 }
 
 /// Parallel fused chunked Top-K over dense slot space `0..total_slots`.
-/// Handles both unfiltered large corpora and expensive inline predicates
-/// (such as 1-byte keyword substring scans) in a single lock-free pass.
 pub fn top_k_random_parallel<F>(
     total_slots: u32,
-    doc_ids: &[i64],
+    doc_keys: &[DocKey],
     seed: u64,
     cursor: Option<(u64, i64)>,
     limit: usize,
@@ -133,7 +134,7 @@ where
                 if !pred(doc) {
                     continue;
                 }
-                eval_candidate(doc, doc_ids[doc as usize], seed, cursor, limit, &mut heap);
+                eval_candidate(doc, doc_keys[doc as usize], seed, cursor, limit, &mut heap);
             }
             heap
         })
@@ -154,11 +155,9 @@ where
 }
 
 /// Parallel top-K over an arbitrary pre-extracted slice of candidate doc slots.
-/// Avoids scanning sparse `0..total_slots` when candidate count is medium/large
-/// but sparse relative to total slots.
 pub fn top_k_random_slice<F>(
     docs: &[u32],
-    doc_ids: &[i64],
+    doc_keys: &[DocKey],
     seed: u64,
     cursor: Option<(u64, i64)>,
     limit: usize,
@@ -179,7 +178,7 @@ where
                 if !pred(doc) {
                     continue;
                 }
-                eval_candidate(doc, doc_ids[doc as usize], seed, cursor, limit, &mut heap);
+                eval_candidate(doc, doc_keys[doc as usize], seed, cursor, limit, &mut heap);
             }
             heap
         })
@@ -199,10 +198,7 @@ where
     (sorted, has_more)
 }
 
-/// Generic bounded top-K helper for unindexed string sort axes (`title`, `author_name`, `series_name`).
-/// Keeps `limit + 1` earliest entries according to `item` `Ord`, using `Reverse` on outer heap?
-/// NOTE: callers supply an `Ord` type where **smaller = earlier in output**, so `BinaryHeap`
-/// keeps the `limit + 1` smallest items (worst of the kept items sits at `.peek()`).
+/// Generic bounded top-K helper keeping the `limit + 1` smallest items according to `Ord`.
 pub fn collect_top_k<T: Ord, I: Iterator<Item = T>>(iter: I, limit: usize) -> (Vec<T>, bool) {
     if limit == 0 {
         let mut iter = iter;

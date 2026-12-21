@@ -11,6 +11,7 @@ import pytest
 from copixiv.core.search import normalize_search_segments
 from copixiv.core.snapshot_types import SlimNovelRecord
 from copixiv.core.time import datetime_to_us, us_to_datetime
+from copixiv.features.tags.suggestions import suggest_tag_aliases_from_counts
 from copixiv.query_engine.adapter import RustNovelQueryEngine
 from copixiv.query_engine.port import EngineCursor, EngineQuery
 
@@ -27,9 +28,11 @@ def _row(
     text: int = 1000,
     like: int = 10,
     view: int = 100,
-    has_epub: int = 0,
-    create_time_us: int | None = 1_700_000_000_000_000,
+    has_epub: bool = False,
+    file_missing: bool = False,
+    create_time_us: int = 1_700_000_000_000_000,
     source: str = "pixiv",
+    source_key: str | None = None,
     is_favourite: bool = False,
     is_special_follow: bool = False,
     tags: list[str] | None = None,
@@ -37,24 +40,26 @@ def _row(
     is_series: bool = False,
 ) -> SlimNovelRecord:
     return SlimNovelRecord(
-        novel_id,
-        title,
-        author_id,
-        author_name,
-        series_id,
-        series_name,
-        series_index,
-        text,
-        like,
-        view,
-        has_epub,
-        create_time_us,
-        source,
-        is_favourite,
-        is_special_follow,
-        tags or [],
-        chapter_count,
-        is_series,
+        id=novel_id,
+        title=title,
+        author_id=author_id,
+        author_name=author_name,
+        series_id=series_id,
+        series_name=series_name,
+        series_index=series_index,
+        text=text,
+        like=like,
+        view=view,
+        has_epub=has_epub,
+        file_missing=file_missing,
+        create_time_us=create_time_us,
+        source=source,
+        source_key=source_key if source_key is not None else str(novel_id),
+        is_favourite=is_favourite,
+        is_special_follow=is_special_follow,
+        tags=tags or [],
+        chapter_count=chapter_count,
+        is_series=is_series,
     )
 
 
@@ -110,33 +115,49 @@ def test_ascii_only_case_fold_cjk_and_empty_segments():
     assert eng.list_matching_ids(EngineQuery(keyword_segments=("a",))) == [1, 3]
     # Joined fields match series_name + tags together
     assert eng.list_matching_ids(EngineQuery(keyword_segments=("bob", "arc", "r-18"))) == [3]
+    # Case-insensitive exact tag filter
+    assert eng.list_matching_ids(EngineQuery(tags=("r-18",))) == [3]
 
 
-def test_abs_id_null_sort_order_and_js_safe_random_cursor():
+def test_id_create_time_sort_order_source_key_and_js_safe_random_cursor():
     rows = [
-        _row(-200, title="Local200", like=10, create_time_us=None, source="local"),
-        _row(100, title="Pixiv100", like=20, create_time_us=1000),
-        _row(200, title="Pixiv200", like=20, create_time_us=None),
-        _row(300, title="Pixiv300", like=50, create_time_us=5000),
+        _row(
+            100,
+            title="Pixiv100",
+            like=20,
+            create_time_us=1000,
+            has_epub=True,
+            source="pixiv",
+            source_key="100",
+        ),
+        _row(
+            200,
+            title="Local200",
+            like=10,
+            create_time_us=3000,
+            file_missing=True,
+            source="local",
+            source_key="local-200",
+        ),
+        _row(250, title="Pixiv250", like=20, create_time_us=3000, source="pixiv", source_key="250"),
+        _row(300, title="Pixiv300", like=50, create_time_us=5000, source="pixiv", source_key="300"),
     ]
     eng = _build_engine(rows)
     q = EngineQuery()
 
-    # abs(id) DESC -> 300, +200, -200, 100
     assert [r.id for r in eng.query_novel_rows(q, order_by="id", descending=True, limit=10).rows] == [
         300,
+        250,
         200,
-        -200,
         100,
     ]
     assert [r.id for r in eng.query_novel_rows(q, order_by="id", descending=False, limit=10).rows] == [
         100,
-        -200,
         200,
+        250,
         300,
     ]
 
-    # PG NULLS FIRST on DESC, NULLS LAST on ASC for create_time
     assert [
         r.id
         for r in eng.query_novel_rows(
@@ -145,7 +166,7 @@ def test_abs_id_null_sort_order_and_js_safe_random_cursor():
             descending=True,
             limit=10,
         ).rows
-    ] == [200, -200, 300, 100]
+    ] == [300, 250, 200, 100]
     assert [
         r.id
         for r in eng.query_novel_rows(
@@ -154,9 +175,8 @@ def test_abs_id_null_sort_order_and_js_safe_random_cursor():
             descending=False,
             limit=10,
         ).rows
-    ] == [100, 300, -200, 200]
+    ] == [100, 200, 250, 300]
 
-    # Keyset create_time cursor preserves PG NULLS FIRST (DESC) and NULLS LAST (ASC)
     assert [
         r.id
         for r in eng.query_novel_rows(
@@ -164,19 +184,9 @@ def test_abs_id_null_sort_order_and_js_safe_random_cursor():
             order_by="create_time",
             descending=True,
             limit=10,
-            cursor=EngineCursor(cursor_id=300, cursor_int=5000),
+            cursor=EngineCursor(cursor_id=250, cursor_int=3000),
         ).rows
-    ] == [100]
-    assert [
-        r.id
-        for r in eng.query_novel_rows(
-            q,
-            order_by="create_time",
-            descending=True,
-            limit=10,
-            cursor=EngineCursor(cursor_id=200, cursor_int=None),
-        ).rows
-    ] == [-200, 300, 100]
+    ] == [200, 100]
     assert [
         r.id
         for r in eng.query_novel_rows(
@@ -184,19 +194,14 @@ def test_abs_id_null_sort_order_and_js_safe_random_cursor():
             order_by="create_time",
             descending=False,
             limit=10,
-            cursor=EngineCursor(cursor_id=100, cursor_int=1000),
+            cursor=EngineCursor(cursor_id=200, cursor_int=3000),
         ).rows
-    ] == [300, -200, 200]
-    assert [
-        r.id
-        for r in eng.query_novel_rows(
-            q,
-            order_by="create_time",
-            descending=False,
-            limit=10,
-            cursor=EngineCursor(cursor_id=-200, cursor_int=None),
-        ).rows
-    ] == [200]
+    ] == [250, 300]
+
+    # Exact source_key filter & boolean has_epub filter
+    assert eng.list_matching_ids(EngineQuery(str_filters=(("source_key", "local-200"),))) == [200]
+    assert eng.list_matching_ids(EngineQuery(int_filters=(("has_epub", 1),))) == [100]
+    assert eng.list_matching_ids(EngineQuery(int_filters=(("has_epub", 0),))) == [200, 250, 300]
 
     # Stateless true-random walk produces hex cursors (JS safe) and covers all 4 rows cleanly.
     seen: list[int] = []
@@ -220,17 +225,19 @@ def test_abs_id_null_sort_order_and_js_safe_random_cursor():
             random_h_hex=rc["h"],
         )
     assert len(seen) == 4
-    assert set(seen) == {-200, 100, 200, 300}
+    assert set(seen) == {100, 200, 250, 300}
 
     # Direct row lookup by IDs preserves caller order & attributes.
-    by_ids = eng.get_novel_rows_by_ids([-200, 999, 300])
-    assert [(r.id, r.title, r.source, r.create_time_us) for r in by_ids] == [
-        (-200, "Local200", "local", None),
-        (300, "Pixiv300", "pixiv", 5000),
+    by_ids = eng.get_novel_rows_by_ids([200, 999, 100])
+    assert [
+        (r.id, r.title, r.source, r.source_key, r.has_epub, r.file_missing, r.create_time_us) for r in by_ids
+    ] == [
+        (200, "Local200", "local", "local-200", False, True, 3000),
+        (100, "Pixiv100", "pixiv", "100", True, False, 1000),
     ]
 
 
-def test_tag_suggestions_rebuild_flag_and_memory_breakdown():
+def test_tag_counts_suggestions_rebuild_flag_and_memory_breakdown():
     eng = RustNovelQueryEngine()
     stg = eng.create_staging(capacity=2)
     stg.push_batch(
@@ -239,21 +246,22 @@ def test_tag_suggestions_rebuild_flag_and_memory_breakdown():
             _row(2, title="Book 2", tags=["百合", "百合漫画"]),
         ]
     )
-    eng.swap_from_staging(
-        stg,
-        [],
-        True,
-        aliased_tags=[],
-    )
+    eng.swap_from_staging(stg, [], True)
     assert eng.needs_rebuild() is False
-    items, next_off = eng.suggest_tag_aliases(limit=5, offset=0, target_tag="百合")
-    assert next_off is None
-    assert len(items) == 1
-    assert items[0].target.reference_count == 2
-    assert items[0].target.id > 0
-    assert [(c.name, c.reference_count) for c in items[0].candidates] == [("百合漫画", 1)]
+
+    res = suggest_tag_aliases_from_counts(eng.tag_counts(), [], limit=5, offset=0, target_tag="百合")
+    assert res["next_cursor"] is None
+    assert len(res["items"]) == 1
+    assert res["items"][0]["target"]["reference_count"] == 2
+    assert res["items"][0]["target"]["id"] > 0
+    assert [(c["name"], c["reference_count"]) for c in res["items"][0]["candidates"]] == [("百合漫画", 1)]
+
     breakdown = eng.memory_breakdown()
-    assert any(name == "postings_slab" for name, _, _ in breakdown)
+    names = {name for name, _, _ in breakdown}
+    assert "postings_slab" in names
+    assert "source_key_arena" in names
+    assert "tag_index" not in names
+
     eng.mark_needs_rebuild()
     assert eng.needs_rebuild() is True
 
@@ -274,43 +282,47 @@ def test_lazy_rust_import_allows_pure_python_boot(monkeypatch: pytest.MonkeyPatc
         reloaded_adapter.RustNovelQueryEngine()
 
 
-def test_is_series_flag_roundtrips_through_staging_and_delta():
+def test_series_dockey_roundtrips_in_place_and_keeps_random_cursor_stable():
     unfolded_ch = _row(101, series_id=10, series_name="Unfolded", chapter_count=1, is_series=False)
     folded_book = _row(
-        -202,
+        202,
         source="esj",
-        series_id=-20,
+        source_key="20",
+        series_id=20,
         series_name="Folded",
         chapter_count=1,
         is_series=True,
     )
     eng = _build_engine([unfolded_ch, folded_book])
 
-    initial = {r.id: r for r in eng.get_novel_rows_by_ids([101, -202])}
+    initial = {r.id: r for r in eng.get_novel_rows_by_ids([101, 202])}
     assert initial[101].series_id == 10
     assert initial[101].is_series is False
-    assert initial[101].chapter_count == 1
-    assert initial[-202].series_id == -20
-    assert initial[-202].is_series is True
-    assert initial[-202].chapter_count == 1
+    assert initial[202].series_id == 20
+    assert initial[202].is_series is True
+    assert initial[202].source_key == "20"
 
+    # Update folded series 20 in-place with a new representative chapter 203 (NO delete_series_ids needed!)
+    # Also pass delete_series_ids=[10] (unfolded series) -> must NOT remove unfolded chapter 101!
     eng.apply_delta(
         upsert_rows=[
             _row(102, series_id=10, series_name="Unfolded", chapter_count=1, is_series=False),
             _row(
-                -203,
+                203,
                 source="esj",
-                series_id=-20,
+                source_key="20",
+                series_id=20,
                 series_name="Folded",
                 chapter_count=2,
                 is_series=True,
             ),
         ],
-        delete_series_ids=[-20],
+        delete_series_ids=[10],
     )
-    updated = {r.id: r for r in eng.get_novel_rows_by_ids([101, 102, -202, -203])}
-    assert set(updated) == {101, 102, -203}
+    updated = {r.id: r for r in eng.get_novel_rows_by_ids([101, 102, 202, 203])}
+    assert set(updated) == {101, 102, 203}
     assert updated[101].is_series is False
     assert updated[102].is_series is False
-    assert updated[-203].is_series is True
-    assert updated[-203].chapter_count == 2
+    assert updated[203].is_series is True
+    assert updated[203].chapter_count == 2
+    assert eng.get_series_rows_by_ids([20])[0].id == 203

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from copixiv.core.exceptions import ValidationError
 from copixiv.core.snapshot_types import SlimNovelRecord
@@ -52,6 +52,20 @@ class RustNovelQueryEngine:
     def __init__(self) -> None:
         self._ext = _rust_module()
         self._rs = self._ext.NovelQueryEngine()
+        self._rebuilder: Any | None = None
+
+    def attach_rebuilder(self, rebuilder: Any | None) -> None:
+        """Bind a background rebuild worker managed by ``query_engine.sync``."""
+        self._rebuilder = rebuilder
+
+    def is_rebuilding(self) -> bool:
+        return bool(self._rebuilder is not None and self._rebuilder.is_busy())
+
+    def wait_for_rebuild(self, timeout: float = 60.0) -> bool:
+        """Block until any scheduled/in-flight background rebuild completes."""
+        if self._rebuilder is None:
+            return True
+        return bool(self._rebuilder.wait(timeout=timeout))
 
     def ready(self) -> bool:
         return self._rs.ready()
@@ -62,11 +76,17 @@ class RustNovelQueryEngine:
     def mark_needs_rebuild(self) -> None:
         self._rs.mark_needs_rebuild()
 
+    def needs_interner_compaction(self) -> bool:
+        return self._rs.needs_interner_compaction()
+
     def stats(self) -> tuple[int, int, int, bool, int, bool]:
         return self._rs.stats()
 
     def memory_breakdown(self) -> list[tuple[str, int, int]]:
         return self._rs.memory_breakdown()
+
+    def tag_counts(self) -> list[tuple[int, str, int]]:
+        return self._rs.tag_counts()
 
     def create_staging(self, capacity: int = 0) -> copixiv_rs.StagingEngine:
         return self._ext.StagingEngine(capacity=capacity)
@@ -76,13 +96,11 @@ class RustNovelQueryEngine:
         staging: copixiv_rs.StagingEngine,
         blocked_tags: list[str],
         exclude_blocked_default: bool,
-        aliased_tags: list[str] | None = None,
     ) -> None:
         self._rs.swap_from_staging(
             staging,
             blocked_tags,
             exclude_blocked_default,
-            list(aliased_tags) if aliased_tags is not None else [],
         )
 
     def apply_delta(
@@ -94,7 +112,6 @@ class RustNovelQueryEngine:
         blocked_tags: Sequence[str] | None = None,
         exclude_blocked_default: bool | None = None,
         special_follow_changes: Sequence[tuple[int, bool]] = (),
-        aliased_tags: Sequence[str] | None = None,
     ) -> None:
         self._rs.apply_delta(
             delete_ids=list(delete_ids),
@@ -103,7 +120,6 @@ class RustNovelQueryEngine:
             blocked_tags=list(blocked_tags) if blocked_tags is not None else None,
             exclude_blocked_default=exclude_blocked_default,
             special_follow_changes=list(special_follow_changes),
-            aliased_tags=list(aliased_tags) if aliased_tags is not None else None,
         )
 
     def query_novel_rows(
@@ -131,8 +147,8 @@ class RustNovelQueryEngine:
 
         rand_cursor = None
         if rand_tuple is not None:
-            seed_hex, h_hex, last_id = rand_tuple
-            rand_cursor = {"seed": seed_hex, "h": h_hex, "id": last_id}
+            seed_hex, h_hex, last_tie_id = rand_tuple
+            rand_cursor = {"seed": seed_hex, "h": h_hex, "id": last_tie_id}
         return EnginePageRowsResult(
             rows=list(rows),
             has_more=has_more,
@@ -141,6 +157,9 @@ class RustNovelQueryEngine:
 
     def get_novel_rows_by_ids(self, novel_ids: list[int]) -> list[copixiv_rs.NovelRecord]:
         return list(self._rs.get_novel_rows_by_ids(novel_ids))
+
+    def get_series_rows_by_ids(self, series_ids: list[int]) -> list[copixiv_rs.NovelRecord]:
+        return list(self._rs.get_series_rows_by_ids(series_ids))
 
     def count_novels(self, query: EngineQuery, *, cap: int) -> EngineCountResult:
         matched, truncated = self._rs.count_novels(_to_rust_filter(self._ext, query), cap)
@@ -163,17 +182,3 @@ class RustNovelQueryEngine:
             return self._rs.sort_ids(novel_ids, order_by=order_by, descending=descending)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
-
-    def suggest_tag_aliases(
-        self,
-        *,
-        limit: int = 5,
-        offset: int = 0,
-        target_tag: str | None = None,
-    ) -> tuple[list[copixiv_rs.TagSuggestItem], int | None]:
-        items, next_cursor = self._rs.suggest_tag_aliases(
-            limit=limit,
-            offset=offset,
-            target_tag=target_tag,
-        )
-        return list(items), (int(next_cursor) if next_cursor is not None else None)

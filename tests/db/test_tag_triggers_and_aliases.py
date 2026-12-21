@@ -254,11 +254,12 @@ def test_suggest_aliases_end_to_end_via_rust_tag_index(uow: SqlUnitOfWork):
             "aliased_src",
         ]
 
-        # needs_rebuild() self-heals on an empty committed transaction and on read entrypoints
+        # needs_rebuild() self-heals asynchronously on commit and synchronously on read entrypoints
         eng = uow.session.info["query_engine"]
         eng.mark_needs_rebuild()
         assert eng.needs_rebuild() is True
 
+    assert eng.wait_for_rebuild(timeout=10.0) is True
     assert eng.needs_rebuild() is False
 
     with uow.begin():

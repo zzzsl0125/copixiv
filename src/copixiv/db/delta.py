@@ -6,7 +6,7 @@ or ``copixiv.features`` exists.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,7 +24,12 @@ _SESSION_COMMITTED_KEY = "_engine_tx_committed"
 _SESSION_HOOK_KEY = "_query_engine_sync_hook"
 
 _REGISTERED_RUNTIME: dict[
-    int, tuple[Callable[[PendingEngineDelta], None], list[tuple[str, Callable[..., Any]]]]
+    int,
+    tuple[
+        Callable[[PendingEngineDelta], None],
+        list[tuple[str, Callable[..., Any]]],
+        Callable[[], None] | None,
+    ],
 ] = {}
 
 
@@ -34,8 +39,10 @@ class PendingEngineDelta:
 
     novel_ids: set[int] = field(default_factory=set)
     series_ids: set[int] = field(default_factory=set)
+    series_sources: dict[int, str] = field(default_factory=dict)
+    series_name_changed_ids: set[int] = field(default_factory=set)
     author_ids: set[int] = field(default_factory=set)
-    aliases_dirty: bool = False
+    author_name_changed_ids: set[int] = field(default_factory=set)
     blocked_tags_dirty: bool = False
     exclude_setting_dirty: bool = False
     rebuild_required: bool = False
@@ -44,8 +51,9 @@ class PendingEngineDelta:
         return (
             not self.novel_ids
             and not self.series_ids
+            and not self.series_name_changed_ids
             and not self.author_ids
-            and not self.aliases_dirty
+            and not self.author_name_changed_ids
             and not self.blocked_tags_dirty
             and not self.exclude_setting_dirty
             and not self.rebuild_required
@@ -56,6 +64,8 @@ def attach_engine_runtime(
     session_factory: sessionmaker,
     engine: Any,
     post_commit_hook: Callable[[PendingEngineDelta], None],
+    *,
+    on_detach: Callable[[], None] | None = None,
 ) -> None:
     """Bind ``engine`` and four transaction lifecycle listeners to ``session_factory``."""
     detach_engine_runtime(session_factory)
@@ -101,7 +111,7 @@ def attach_engine_runtime(
     ]
     for event_name, fn in listeners:
         event.listen(session_factory, event_name, fn)
-    _REGISTERED_RUNTIME[id(session_factory)] = (post_commit_hook, listeners)
+    _REGISTERED_RUNTIME[id(session_factory)] = (post_commit_hook, listeners, on_detach)
 
 
 def detach_engine_runtime(session_factory: sessionmaker) -> None:
@@ -113,10 +123,12 @@ def detach_engine_runtime(session_factory: sessionmaker) -> None:
         session_factory.configure(info=existing_info)
     registered = _REGISTERED_RUNTIME.pop(id(session_factory), None)
     if registered is not None:
-        _, listeners = registered
+        _, listeners, on_detach = registered
         for event_name, fn in listeners:
             if event.contains(session_factory, event_name, fn):
                 event.remove(session_factory, event_name, fn)
+        if on_detach is not None:
+            on_detach()
 
 
 def get_attached_engine(session_factory: sessionmaker) -> Any | None:
@@ -171,17 +183,29 @@ def _collect_flushed_orm_deltas(session: Session) -> None:
                             pending.series_ids.add(int(old_sid))
             elif isinstance(obj, models.Series):
                 if obj.series_id is not None:
-                    pending.series_ids.add(int(obj.series_id))
+                    sid = int(obj.series_id)
+                    pending.series_ids.add(sid)
+                    if obj.source:
+                        pending.series_sources[sid] = str(obj.source)
+                    if bucket_name == "dirty":
+                        insp = sa_inspect(obj)
+                        if insp.attrs.series_name.history.has_changes():
+                            pending.series_name_changed_ids.add(sid)
+                    elif bucket_name == "deleted":
+                        pending.series_name_changed_ids.add(sid)
             elif isinstance(obj, models.Author):
                 if obj.author_id is not None:
+                    aid = int(obj.author_id)
                     if bucket_name in ("new", "deleted"):
-                        pending.author_ids.add(int(obj.author_id))
+                        pending.author_ids.add(aid)
+                        if bucket_name == "deleted":
+                            pending.author_name_changed_ids.add(aid)
                     else:
-                        hist = sa_inspect(obj).attrs.is_special_follow.history
-                        if hist.has_changes():
-                            pending.author_ids.add(int(obj.author_id))
-            elif isinstance(obj, models.TagAlias):
-                pending.aliases_dirty = True
+                        insp = sa_inspect(obj)
+                        if insp.attrs.is_special_follow.history.has_changes():
+                            pending.author_ids.add(aid)
+                        if insp.attrs.author_name.history.has_changes():
+                            pending.author_name_changed_ids.add(aid)
             elif isinstance(obj, models.TagPreference):
                 if _tag_preference_affects_blocked(obj, bucket_name):
                     pending.blocked_tags_dirty = True
@@ -224,10 +248,19 @@ def record_novel_upserts(session: Session | None, novel_ids: Iterable[int]) -> N
 record_novel_deletes = record_novel_upserts
 
 
-def record_series_dirty(session: Session | None, series_ids: Iterable[int | None]) -> None:
+def record_series_dirty(
+    session: Session | None,
+    series_ids: Iterable[int | None],
+    *,
+    series_sources: Mapping[int, str] | None = None,
+) -> None:
     pending = get_or_create_pending_delta(session)
     if pending is not None:
         pending.series_ids.update(int(sid) for sid in series_ids if sid is not None)
+        if series_sources:
+            for sid, src in series_sources.items():
+                if src:
+                    pending.series_sources[int(sid)] = str(src)
 
 
 def record_authors_dirty(session: Session | None, author_ids: Iterable[int]) -> None:
@@ -236,10 +269,10 @@ def record_authors_dirty(session: Session | None, author_ids: Iterable[int]) -> 
         pending.author_ids.update(int(aid) for aid in author_ids)
 
 
-def record_aliases_dirty(session: Session | None) -> None:
+def record_author_names_dirty(session: Session | None, author_ids: Iterable[int]) -> None:
     pending = get_or_create_pending_delta(session)
     if pending is not None:
-        pending.aliases_dirty = True
+        pending.author_name_changed_ids.update(int(aid) for aid in author_ids)
 
 
 def record_exclude_setting_dirty(session: Session | None) -> None:
@@ -255,17 +288,23 @@ def record_rebuild_required(session: Session | None) -> None:
 
 
 def sync_engine_if_needed(session: Session | None, engine: Any | None = None) -> None:
-    """Trigger the registered rebuild hook if *engine* is marked ``needs_rebuild``."""
+    """Ensure any scheduled or pending background rebuild has completed before reading."""
     if session is None:
         return
     eng = engine if engine is not None else session.info.get(SESSION_ENGINE_KEY)
     if eng is None:
         return
-    if not eng.needs_rebuild():
+    is_rebuilding = bool(getattr(eng, "is_rebuilding", lambda: False)())
+    needs_rebuild = bool(eng.needs_rebuild())
+    if not needs_rebuild and not is_rebuilding:
         return
-    hook = session.info.get(_SESSION_HOOK_KEY)
-    if callable(hook):
-        hook(PendingEngineDelta())
+    if needs_rebuild and not is_rebuilding:
+        hook = session.info.get(_SESSION_HOOK_KEY)
+        if callable(hook):
+            hook(PendingEngineDelta())
+    wait_fn = getattr(eng, "wait_for_rebuild", None)
+    if callable(wait_fn):
+        wait_fn()
 
 
 __all__ = [
@@ -278,7 +317,7 @@ __all__ = [
     "get_attached_engine",
     "get_or_create_pending_delta",
     "pop_pending_delta",
-    "record_aliases_dirty",
+    "record_author_names_dirty",
     "record_authors_dirty",
     "record_exclude_setting_dirty",
     "record_novel_deletes",

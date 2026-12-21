@@ -395,10 +395,11 @@ def test_series_folding_drilldown_id_redirect_and_actions(
         assert no_rebuild.status_code == 200
         assert rebuild_calls == []
 
-        # Toggle ESJ fold_series=False -> unfolds ESJ immediately, then restore fold_series=True
+        # Toggle ESJ fold_series=False -> unfolds ESJ via background rebuild, then restore fold_series=True
         esj_unfold = client.put("/api/sources/esj/config", json={"config": {"fold_series": False}})
         assert esj_unfold.status_code == 200
         assert esj_unfold.json()["config"]["fold_series"] is False
+        assert engine_instance.wait_for_rebuild(timeout=10.0) is True
         assert len(rebuild_calls) >= 1
         esj_chapters = client.get(
             "/api/novels",
