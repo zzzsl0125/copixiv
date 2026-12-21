@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -202,35 +200,14 @@ def create_app(
     app.state.config = resolved_config
     register_exception_handlers(app)
 
+    @app.get("/healthz", include_in_schema=False)
+    async def _healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
     mount_routers(app)
     if mount_spa:
         mount_frontend(app)
     return app
-
-
-def ensure_port_free(port: int) -> None:
-    """Check that *port* is not in use; exit with a clear error if it is."""
-    suffix = f":{port}"
-    try:
-        result = subprocess.run(
-            ["ss", "-tlnp"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        for line in result.stdout.splitlines():
-            parts = line.split()
-            # Column 3 is Local Address:Port; checking endswith avoids IPv6 body false positives.
-            if len(parts) < 4 or not parts[3].endswith(suffix):
-                continue
-            logger.error(
-                f"Port {port} is already in use:\n  {line.strip()}\n"
-                "Stop the conflicting process first, or choose another port "
-                "via the PORT environment variable."
-            )
-            sys.exit(1)
-    except Exception:
-        pass
 
 
 def main() -> None:
@@ -240,7 +217,6 @@ def main() -> None:
     cfg = resolve_config(None)
     host = os.environ.get("HOST") or cfg.server.bind_host
     port = int(os.environ.get("PORT") or cfg.server.port)
-    ensure_port_free(port)
 
     try:
         uvicorn.run(

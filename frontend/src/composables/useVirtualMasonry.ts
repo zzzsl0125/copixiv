@@ -28,20 +28,11 @@ const FALLBACK_HORIZONTAL_PADDING = 64
 export type VirtualItemKey = VirtualItem['key']
 
 export interface UseVirtualMasonryOptions<T> {
-  /** Column / row gap in pixels (default 24). */
   gap?: number
-  /**
-   * Initial card height estimate (or per-item estimator) before DOM
-   * measurement settles (default 260).
-   */
   estimateSize?: number | ((item: T, index: number, columnWidth: number) => number)
-  /** Overscan items per lane outside the viewport (default 6). */
   overscan?: number
-  /** Optional grid container element ref (auto-created when omitted). */
   containerRef?: Ref<HTMLElement | null>
-  /** Optional sticky/top header element whose height shifts the masonry container. */
   headerRef?: Ref<HTMLElement | null>
-  /** Stable key extractor so dynamic updates/deletions keep measured card heights. */
   getItemKey?: (item: T, index: number) => VirtualItemKey
 }
 
@@ -54,9 +45,9 @@ function defaultItemKey<T>(item: T, index: number): VirtualItemKey {
 }
 
 /**
- * Window-scrolled virtual masonry backed by `@tanstack/vue-virtual` (`lanes` +
- * `measureElement` + `scrollMargin`). Replaces custom full-DOM masonry and
- * scroll-anchor hacks with O(viewport) DOM nodes and unrestricted reverse scroll.
+ * Pure reactive window-scrolled virtual masonry backed by `@tanstack/vue-virtual`.
+ * Options flow declaratively through `useWindowVirtualizer(virtualizerOptions)` without
+ * side effects in `computed()` or private `_willUpdate()` calls.
  */
 export function useVirtualMasonry<T>(
   items: Readonly<Ref<T[]>> | ComputedRef<T[]>,
@@ -140,32 +131,11 @@ export function useVirtualMasonry<T>(
   }))
 
   const virtualizer = useWindowVirtualizer<Element>(virtualizerOptions)
-  // In a multi-lane masonry grid, default single-lane delta adjustments apply
-  // `delta` once per card across all lanes (3x vertical drift) and can push
-  // `window.scrollY` downward toward the LoadMore sentinel.
+  // Disable single-lane scroll correction across multi-lane masonry cards.
   virtualizer.value.shouldAdjustScrollPositionOnItemSizeChange = () => false
 
-  function syncVirtualizerOptions() {
-    const opts = virtualizerOptions.value
-    const inst = virtualizer.value
-    inst.shouldAdjustScrollPositionOnItemSizeChange = () => false
-    if (
-      inst.options.count !== opts.count ||
-      inst.options.lanes !== opts.lanes ||
-      inst.options.laneAssignmentMode !== opts.laneAssignmentMode ||
-      inst.options.scrollMargin !== opts.scrollMargin
-    ) {
-      inst.setOptions({
-        ...inst.options,
-        ...opts,
-      })
-      inst._willUpdate()
-    }
-    return inst
-  }
-
-  const virtualItems = computed(() => syncVirtualizerOptions().getVirtualItems())
-  const totalHeight = computed(() => syncVirtualizerOptions().getTotalSize())
+  const virtualItems = computed(() => virtualizer.value.getVirtualItems())
+  const totalHeight = computed(() => virtualizer.value.getTotalSize())
 
   function measureElement(el: Element | ComponentPublicInstance | null) {
     if (el instanceof Element) {
@@ -176,7 +146,7 @@ export function useVirtualMasonry<T>(
   function itemStyle(vItem: VirtualItem): CSSProperties {
     const width = columnWidth.value
     const left = vItem.lane * (width + gap)
-    const top = vItem.start - virtualizer.value.options.scrollMargin
+    const top = vItem.start - scrollMargin.value
     return {
       position: 'absolute',
       top: 0,
@@ -193,9 +163,6 @@ export function useVirtualMasonry<T>(
 
   const debouncedMeasure = useDebounceFn(measure, 100)
 
-  // Clear index-keyed laneAssignments on filter/search replacement or removal,
-  // while keeping measured caches intact during infinite-scroll appends and
-  // in-place metadata updates.
   let prevKeys: VirtualItemKey[] = items.value.map((item, i) => getKey(item, i))
 
   watch(items, (nextItems) => {

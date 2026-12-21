@@ -8,6 +8,7 @@ import { flushPromises, mountWithQuery } from '../../test-utils/queryWrapper'
 const mocks = vi.hoisted(() => ({
   getNovels: vi.fn<() => Promise<NovelListResult>>(),
   listSources: vi.fn(),
+  getSystemConfig: vi.fn(),
 }))
 
 vi.mock('../../api', async (importOriginal) => {
@@ -21,6 +22,10 @@ vi.mock('../../api', async (importOriginal) => {
     sourceApi: {
       ...actual.sourceApi,
       list: mocks.listSources,
+    },
+    systemApi: {
+      ...actual.systemApi,
+      getConfig: mocks.getSystemConfig,
     },
   }
 })
@@ -66,6 +71,12 @@ describe('useNovelQueryState & useNovels (v3 structured params)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.listSources.mockResolvedValue([])
+    mocks.getSystemConfig.mockResolvedValue({
+      default_min_like: 500,
+      default_min_text: 3000,
+      default_order_by: 'random',
+      default_page_size: 30,
+    })
   })
 
   it('canonicalizes structured route query parameters and ignores invalid enums', () => {
@@ -345,6 +356,47 @@ describe('useNovelQueryState & useNovels (v3 structured params)', () => {
       expect.any(AbortSignal),
     )
     expect(result.novels.value.map((n) => n.id)).toEqual([10])
+
+    wrapper.unmount()
+  })
+
+  it('waits for systemConfig on cold start to avoid double-fetching default browse', async () => {
+    let resolveCfg!: (v: unknown) => void
+    mocks.getSystemConfig.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveCfg = resolve }),
+    )
+    mocks.getNovels.mockResolvedValue({
+      novels: [makeNovel(7)],
+      cursor: null,
+      has_excluded: false,
+    })
+
+    const { result, wrapper } = await mountWithQuery(() => useNovels())
+    await flushPromises()
+
+    // While systemConfig is pending, default browse has not fired yet
+    expect(mocks.getNovels).not.toHaveBeenCalled()
+    expect(result.loading.value).toBe(true)
+
+    // Once systemConfig resolves with custom defaults, a single fetch fires with them
+    resolveCfg({
+      default_min_like: 1000,
+      default_min_text: 8000,
+      default_order_by: 'like',
+      default_page_size: 50,
+    })
+    await flushPromises(5)
+
+    expect(mocks.getNovels).toHaveBeenCalledTimes(1)
+    expect(mocks.getNovels).toHaveBeenCalledWith(
+      expect.objectContaining({
+        min_like: 1000,
+        min_text: 8000,
+        order_by: 'like',
+        per_page: 50,
+      }),
+      expect.any(AbortSignal),
+    )
 
     wrapper.unmount()
   })

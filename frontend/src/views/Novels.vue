@@ -10,6 +10,7 @@ import ErrorAlert from '../components/ui/ErrorAlert.vue'
 import BatchBar from '../components/features/BatchBar.vue'
 import SourceShelfBar from '../components/features/SourceShelfBar.vue'
 import ExclusionBar from '../components/features/ExclusionBar.vue'
+import FilterChipsBar from '../components/features/FilterChipsBar.vue'
 import NovelModalsHost from '../components/features/NovelModalsHost.vue'
 import {
   canonicalFilterKey,
@@ -49,6 +50,7 @@ const {
   isSeriesDrilldown,
   handleSearch,
   handleHistorySelect,
+  removeFilterChip,
   handleLoadMore: loadMoreNovels,
   handleCardSearch,
   resetFilters,
@@ -348,6 +350,11 @@ const handleNovelDeleted = (novelId: number) => {
         @select-history="(item: SearchHistory) => void handleHistorySelect(item)"
         @toggle-sidebar="emit('toggle-sidebar')"
         @logo-click="handleLogoClick"
+      />
+      <FilterChipsBar
+        :filters="filters"
+        @remove="(field, value) => void removeFilterChip(field, value)"
+        @clear-all="void resetFilters()"
       />
       <ExclusionBar
         v-if="hasActiveQuery && (hasExcluded || viewingExcluded)"

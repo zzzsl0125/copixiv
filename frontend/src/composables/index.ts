@@ -16,14 +16,6 @@ export {
 } from './useNovelShellState'
 export { useSystem } from './useSystem'
 export {
-  useAutoSaveFields,
-  blurOnEnter,
-  parseNumericDraft,
-  settingInputClass,
-  type AutoSaveResult,
-  type AutoSaveToastLike,
-} from './useAutoSaveFields'
-export {
   useSources,
   useSourceCredentials,
   sourceBadgeFor,
@@ -40,11 +32,3 @@ export {
 export { useToast } from './useToast'
 export { useConfirm, type ConfirmOptions } from './useConfirm'
 export { useBatchMode, type BatchMode, type UseBatchModeOptions } from './useBatchMode'
-export {
-  useIdLookup,
-  parseIdInput,
-  formatIdLookupHint,
-  ID_LOOKUP_DEBOUNCE_MS,
-  type IdLookup,
-  type IdLookupHint,
-} from './useIdLookup'

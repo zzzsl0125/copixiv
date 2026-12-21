@@ -322,3 +322,11 @@ def test_entity_combobox_create_import_and_patch_has_zero_pixiv_side_effects(
         assert ok_patch.json()["author_name"] == "PixivImportedAuthor"
         assert ok_patch.json()["series_name"] == "PixivImportedSeries"
         assert len(fake.calls) == call_count_before
+
+
+def test_healthz_returns_200_ok(committed_session_factory, tmp_path: Path) -> None:
+    app = make_test_app(committed_session_factory, tmp_path)
+    with TestClient(app) as client:
+        resp = client.get("/healthz")
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "ok"}

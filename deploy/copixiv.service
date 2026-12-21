@@ -1,27 +1,26 @@
-# copixiv 应用部署单元：**一个进程同时提供 API 与前端**（:9000）。
-# 数据库由独立的 copixiv-pg.service 托管监管（Requires=copixiv-pg.service）。
+# copixiv v3 应用部署单元：单进程提供 API + 前端静态托管，依赖系统原生 PostgreSQL 16。
 #
 # 安装（需要 sudo）：
-#   # 1) 安装依赖（含 local-pg extra）、编译 Rust 扩展与构建前端
-#   #    （详见 README；前端产物不要放进 ExecStartPre）
-#   cd /home/invocation/project/copixiv/frontend && npm run build
-#   # 2) 安装双单元
-#   sudo cp /home/invocation/project/copixiv/deploy/copixiv-pg.service /etc/systemd/system/
-#   sudo cp /home/invocation/project/copixiv/deploy/copixiv.service /etc/systemd/system/
-#   sudo systemctl daemon-reload
-#   # 3) 若此前曾由旧版 copixiv.service 拉起过后台 pg_ctl，先 stop 一次释放端口/PID：
-#   #    .venv/bin/python scripts/pg_dev.py stop
-#   sudo systemctl enable --now copixiv-pg.service
-#   sudo systemctl restart copixiv.service
-#
-# 前端源码改动后：`cd frontend && npm run build` 即可，**不需要**重启服务
-# （后端每次请求都从磁盘读 dist；index.html 带 no-cache，哈希资源带 immutable）。
+#   1) 确保系统已安装并启动 PostgreSQL 16（systemctl enable --now postgresql.service）
+#   2) 构建前端与 Rust 扩展：
+#        cd /path/to/copixiv/frontend && npm run build
+#        cd /path/to/copixiv && PYO3_PYTHON=.venv/bin/python .venv/bin/maturin develop --release --manifest-path crates/copixiv_rs/Cargo.toml
+#   3) 可选创建环境配置文件 /etc/copixiv/env 覆盖参数：
+#        COPIXIV_DATABASE_URL=postgresql+psycopg2://copixiv@127.0.0.1:5432/copixiv
+#        COPIXIV_DATA_DIR=/path/to/copixiv/runtime
+#        COPIXIV_SERVER__BIND_HOST=127.0.0.1
+#        COPIXIV_SERVER__PORT=9000
+#        COPIXIV_PG_HOST=127.0.0.1
+#        COPIXIV_PG_PORT=5432
+#   4) 根据部署路径调整下方 User / Group / WorkingDirectory / ExecStart 后安装：
+#        sudo cp deploy/copixiv.service /etc/systemd/system/
+#        sudo systemctl daemon-reload
+#        sudo systemctl enable --now copixiv.service
 
 [Unit]
-Description=Copixiv (API + frontend, single process)
-Requires=copixiv-pg.service
-After=network-online.target copixiv-pg.service
-Wants=network-online.target
+Description=Copixiv v3 (API + frontend, single process)
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
 StartLimitIntervalSec=60
 StartLimitBurst=3
 
@@ -31,6 +30,10 @@ User=invocation
 Group=invocation
 WorkingDirectory=/home/invocation/project/copixiv
 Environment=PYTHONUNBUFFERED=1
+Environment=COPIXIV_PG_HOST=127.0.0.1
+Environment=COPIXIV_PG_PORT=5432
+EnvironmentFile=-/etc/copixiv/env
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do pg_isready -q -h "${COPIXIV_PG_HOST}" -p "${COPIXIV_PG_PORT}" && exit 0; sleep 1; done; echo "PostgreSQL not ready" >&2; exit 1'
 ExecStart=/home/invocation/project/copixiv/.venv/bin/python -u main.py
 Restart=always
 RestartSec=5s

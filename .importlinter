@@ -1,7 +1,6 @@
 [importlinter]
-# 契约里禁用了 fastapi / sqlalchemy / pixivpy3 等第三方模块，因此必须为 true。
-# import-linter 只认字符串形式的 "true"（见 forbidden.py 的
-# _graph_was_built_with_externals），不是 TOML 布尔值。
+# 5 core architecture guardrails (Decision 10).
+# include_external_packages must be string "true" so external forbidden modules are checked.
 root_packages =
     copixiv
 include_external_packages = true
@@ -24,21 +23,6 @@ forbidden_modules =
     fastapi
     sqlalchemy
 
-[importlinter:contract:adapters-are-leaves]
-name = 适配层（db/pixiv/sources/storage/notify/query_engine）不被 features/tasks/app 反向依赖
-type = forbidden
-source_modules =
-    copixiv.db
-    copixiv.pixiv
-    copixiv.sources
-    copixiv.storage
-    copixiv.notify
-    copixiv.query_engine
-forbidden_modules =
-    copixiv.features
-    copixiv.tasks
-    copixiv.app
-
 [importlinter:contract:no-removed-vendors]
 name = 禁止引入已淘汰的第三方依赖（pixivpy3/requests/ebooklib/lxml）
 type = forbidden
@@ -50,28 +34,6 @@ forbidden_modules =
     ebooklib
     lxml
 allow_indirect_imports = false
-
-[importlinter:contract:storage-isolated-from-pixiv]
-name = storage 层不得反向依赖 pixiv/sources 协议层
-type = forbidden
-source_modules =
-    copixiv.storage
-forbidden_modules =
-    copixiv.pixiv
-    copixiv.sources
-
-[importlinter:contract:httpx-in-transport-only]
-name = httpx 仅允许被传输适配层（pixiv/storage/notify）及 lifespan 直接 import
-type = forbidden
-source_modules =
-    copixiv.core
-    copixiv.db
-    copixiv.features
-    copixiv.tasks
-    copixiv.query_engine
-forbidden_modules =
-    httpx
-allow_indirect_imports = true
 
 [importlinter:contract:db-is-the-only-sql-layer]
 name = db/ 是唯一持有 SQLAlchemy 引擎与模型的层
@@ -103,58 +65,11 @@ source_modules =
 forbidden_modules =
     fastapi
 
-[importlinter:contract:tasks-no-feature-apis]
-name = tasks/ 不依赖 features/*/api 或 routes
+[importlinter:contract:storage-isolated-from-sources]
+name = storage 层不得反向依赖 pixiv/sources 协议层
 type = forbidden
 source_modules =
-    copixiv.tasks
+    copixiv.storage
 forbidden_modules =
-    copixiv.features.authors.api
-    copixiv.features.failures.api
-    copixiv.features.library.api
-    copixiv.features.novels.routes
-    copixiv.features.search_history
-    copixiv.features.series.api
-    copixiv.features.sources.api
-    copixiv.features.system.api
-    copixiv.features.tags.aliases
-    copixiv.features.tags.preferences
-
-[importlinter:contract:features-no-tasks]
-name = features/ 不反向依赖 tasks/
-type = forbidden
-source_modules =
-    copixiv.features
-forbidden_modules =
-    copixiv.tasks
-
-[importlinter:contract:leaf-features-no-novels]
-name = 叶子 feature 切片不反向依赖 features.novels
-type = forbidden
-source_modules =
-    copixiv.features.authors
-    copixiv.features.failures
-    copixiv.features.library
-    copixiv.features.search_history
-    copixiv.features.series
-    copixiv.features.sources
-    copixiv.features.system
-    copixiv.features.tags
-forbidden_modules =
-    copixiv.features.novels
-
-[importlinter:contract:novels-isolated-from-library]
-name = features.novels 与 features.library 保持隔离
-type = forbidden
-source_modules =
-    copixiv.features.novels
-forbidden_modules =
-    copixiv.features.library
-
-[importlinter:contract:library-isolated-from-failures]
-name = features.library 不依赖 features.failures
-type = forbidden
-source_modules =
-    copixiv.features.library
-forbidden_modules =
-    copixiv.features.failures
+    copixiv.pixiv
+    copixiv.sources

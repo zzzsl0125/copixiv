@@ -26,12 +26,12 @@ logger = logging.getLogger(__name__)
 def _pg_bin(name: str) -> str:
     """Return the path to a PostgreSQL admin binary.
 
-    Prefers ``pgserver``-bundled binaries (matching ``scripts/pg_dev.py``) so
-    versions/extensions stay consistent; set ``COPIXIV_USE_SYSTEM_PG=1`` to
-    prefer binaries on ``PATH``. Falls back to ``PATH`` if ``pgserver`` is not
-    installed.
+    Prefers system PostgreSQL binaries on ``PATH`` (default for native PG16
+    deployments). Falls back to ``pgserver``-bundled binaries when ``PATH``
+    lacks the binary or ``COPIXIV_USE_PGSERVER=1`` is explicitly set.
     """
-    if os.environ.get("COPIXIV_USE_SYSTEM_PG") == "1":
+    prefer_pgserver = os.environ.get("COPIXIV_USE_PGSERVER") == "1"
+    if not prefer_pgserver:
         resolved = shutil.which(name)
         if resolved:
             return resolved

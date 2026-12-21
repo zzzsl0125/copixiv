@@ -11,7 +11,7 @@ export interface MountedComposable<T> {
   wrapper: VueWrapper
 }
 
-export async function flushPromises(rounds = 3): Promise<void> {
+export async function flushPromises(rounds = 10): Promise<void> {
   for (let i = 0; i < rounds; i++) {
     await Promise.resolve()
   }

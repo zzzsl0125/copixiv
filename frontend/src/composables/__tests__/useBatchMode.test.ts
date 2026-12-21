@@ -249,10 +249,14 @@ describe('useBatchMode (typed novel/series selection & selected collection view)
 
     resolveFirstSort({ items: [nk(1), nk(2)], total: 2 })
     await togglePromise
+    await flushPromises(5)
     await nextTick()
 
     expect(apiMocks.getNovelsByIds).toHaveBeenCalledTimes(1)
-    expect(apiMocks.getNovelsByIds).toHaveBeenCalledWith({ items: [nk(2), nk(1)] })
+    expect(apiMocks.getNovelsByIds).toHaveBeenCalledWith(
+      { items: [nk(2), nk(1)] },
+      expect.any(AbortSignal),
+    )
     expect(batch.viewLoading.value).toBe(false)
     expect(batch.selectedNovels.value.map((n) => n.id)).toEqual([2, 1])
     expect(afterLayout).toHaveBeenCalled()
@@ -271,25 +275,30 @@ describe('useBatchMode (typed novel/series selection & selected collection view)
     await nextTick()
 
     await batch.toggleViewSelected()
+    await flushPromises(5)
     expect(apiMocks.sortNovelIds).not.toHaveBeenCalled()
     expect(apiMocks.getNovelsByIds).toHaveBeenCalledTimes(1)
-    expect(apiMocks.getNovelsByIds).toHaveBeenLastCalledWith({
-      items: keys.slice(0, DEFAULT_PAGE_SIZE),
-    })
+    expect(apiMocks.getNovelsByIds).toHaveBeenLastCalledWith(
+      { items: keys.slice(0, DEFAULT_PAGE_SIZE) },
+      expect.any(AbortSignal),
+    )
     expect(batch.viewShownCount.value).toBe(DEFAULT_PAGE_SIZE)
     expect(batch.viewTotalCount.value).toBe(total)
     expect(batch.viewHasMore.value).toBe(true)
 
     apiMocks.getNovelsByIds.mockRejectedValueOnce(new Error('network timeout'))
     await batch.loadMoreSelected()
+    await flushPromises(5)
     expect(toastMocks.error).toHaveBeenCalledWith('network timeout')
     expect(batch.viewLoadingMore.value).toBe(false)
     expect(batch.viewHasMore.value).toBe(true)
 
     await batch.loadMoreSelected()
-    expect(apiMocks.getNovelsByIds).toHaveBeenLastCalledWith({
-      items: keys.slice(DEFAULT_PAGE_SIZE),
-    })
+    await flushPromises(5)
+    expect(apiMocks.getNovelsByIds).toHaveBeenLastCalledWith(
+      { items: keys.slice(DEFAULT_PAGE_SIZE) },
+      expect.any(AbortSignal),
+    )
     expect(batch.viewShownCount.value).toBe(total)
     expect(batch.viewHasMore.value).toBe(false)
 
@@ -308,6 +317,7 @@ describe('useBatchMode (typed novel/series selection & selected collection view)
 
     apiMocks.sortNovelIds.mockResolvedValueOnce({ items: [sk(30), nk(1)], total: 2 })
     await batch.toggleViewSelected()
+    await flushPromises(5)
 
     expect(batch.selectedNovelIds.value).toEqual(new Set([1]))
     expect(batch.selectedSeriesIds.value).toEqual(new Set([30]))
@@ -319,6 +329,7 @@ describe('useBatchMode (typed novel/series selection & selected collection view)
 
     apiMocks.getNovelsByIds.mockResolvedValueOnce({ novels: [makeNovel(1)] })
     await batch.toggleViewSelected()
+    await flushPromises(5)
 
     expect(batch.selectedNovelIds.value).toEqual(new Set([1]))
     expect(batch.selectedSeriesIds.value.size).toBe(0)
@@ -326,6 +337,7 @@ describe('useBatchMode (typed novel/series selection & selected collection view)
     await batch.toggleViewSelected()
     apiMocks.getNovelsByIds.mockResolvedValueOnce({ novels: [] })
     await batch.toggleViewSelected()
+    await flushPromises(5)
     await nextTick()
 
     expect(batch.selectedCount.value).toBe(0)
@@ -371,6 +383,7 @@ describe('useBatchMode (typed novel/series selection & selected collection view)
       ],
     })
     await batch.toggleViewSelected()
+    await flushPromises(5)
     await nextTick()
 
     expect(shell.isInCollectionView.value).toBe(true)

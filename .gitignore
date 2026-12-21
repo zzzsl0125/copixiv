@@ -52,8 +52,13 @@ Thumbs.db
 # === OS ===
 .directory
 
-# === docs ===
-docs
+# === Legacy pre-v3 local design drafts (slimmed v3 docs/ are tracked in Git) ===
+docs/LIBRARY_DESIGN.md
+docs/MULTI_SOURCE_DESIGN.md
+docs/NOVEL_EDIT_DESIGN.md
+docs/REFACTOR_PLAN.md
+docs/perf/IN_MEMORY_QUERY_ENGINE.md
+docs/perf/RESULT_CACHE.md
 
 # npm cache override for sandboxed runs
 .npm-cache/

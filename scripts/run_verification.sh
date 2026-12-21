@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键验证：Rust 格式/Clippy/单测 → 后端 lint/类型/分层/OpenAPI/测试与覆盖率/迁移一致性 → 前端 codegen/lint/单测/构建。
+# 一键验证：Rust 格式/Clippy/单测/maturin 构建 → 后端 lint/类型/分层/OpenAPI/测试与覆盖率/迁移一致性 → 前端 codegen/lint/单测/构建。
 # 只读验证，不触碰生产库与工作区源码；alembic check 固定指向测试库（copixiv_test）。
 #
 # 用法：
@@ -17,11 +17,16 @@ trap 'rm -f "$TMP_OPENAPI" "$TMP_CODEGEN"' EXIT
 
 fail() { echo "!! $1"; exit 1; }
 
-echo "== 1/8 Rust 格式、Clippy 与单测（cargo fmt / clippy / test） =="
+echo "== 1/8 Rust 格式、Clippy、单测与扩展构建（cargo / maturin） =="
 if command -v cargo >/dev/null 2>&1; then
   cargo fmt --manifest-path crates/copixiv_rs/Cargo.toml --check || fail "cargo fmt"
   PYO3_PYTHON="$VENV_BIN/python" cargo clippy --manifest-path crates/copixiv_rs/Cargo.toml --all-targets -- -D warnings || fail "cargo clippy"
   PYO3_PYTHON="$VENV_BIN/python" cargo test --manifest-path crates/copixiv_rs/Cargo.toml || fail "cargo test"
+  if [[ -x "$VENV_BIN/maturin" ]]; then
+    PYO3_PYTHON="$VENV_BIN/python" "$VENV_BIN/maturin" develop --release --manifest-path crates/copixiv_rs/Cargo.toml || fail "maturin develop"
+  else
+    fail "maturin not found in $VENV_BIN"
+  fi
   echo "Rust OK"
 else
   fail "cargo not found (expected Rust toolchain in PATH or ~/.cargo/bin)"

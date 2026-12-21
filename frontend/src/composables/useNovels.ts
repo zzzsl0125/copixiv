@@ -19,11 +19,17 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
     navigateCardSearch,
   } = useNovelQueryState()
   const { refreshNonce } = useNovelShellState()
-  const { browseDefaults } = useSystem()
+  const { browseDefaults, isReady: isSystemReady } = useSystem()
   const pageSize = computed(() => browseDefaults.value.page_size)
 
   const onlyBlocked = computed(() => Boolean(toValue(options?.onlyBlocked)))
   const isSeriesDrilldown = computed(() => filters.value.series_id != null)
+
+  // Cold-start default browse waits until systemConfig settles so we issue a single
+  // request with server-configured default thresholds/order_by instead of double-fetching.
+  const queryEnabled = computed(
+    () => hasActiveStructuredQuery(filters.value) || isSystemReady.value,
+  )
 
   const listParams = computed<Omit<GetNovelsParams, 'cursor' | 'per_page'>>(() => ({
     view: filters.value.view,
@@ -47,6 +53,7 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
       ...queryKeys.novelsList(listParams.value, refreshNonce.value),
       pageSize.value,
     ]),
+    enabled: queryEnabled,
     queryFn: async ({ pageParam, signal }) => {
       const hasUserSearch = hasActiveStructuredQuery(filters.value)
       const result = await novelApi.getNovels(
@@ -74,7 +81,9 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
     () => query.data.value?.pages.flatMap((page) => page.novels || []) ?? [],
   )
   const hasExcluded = computed(() => query.data.value?.pages[0]?.has_excluded ?? false)
-  const loading = computed(() => query.isPending.value || query.isFetchingNextPage.value)
+  const loading = computed(
+    () => !queryEnabled.value || query.isPending.value || query.isFetchingNextPage.value,
+  )
   const noMoreData = computed(() => query.status.value === 'success' && !query.hasNextPage.value)
   const error = computed(() =>
     query.error.value

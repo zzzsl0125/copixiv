@@ -2,12 +2,10 @@
 import { computed, ref, watch } from 'vue'
 import BaseModal from '../ui/BaseModal.vue'
 import FormField from '../ui/FormField.vue'
-import EntityLookupField from './EntityLookupField.vue'
-import type { EntitySearchOption } from './EntityLookupField.vue'
+import EntityCombobox from './EntityCombobox.vue'
 import TagChipInput from './TagChipInput.vue'
 import { getApiErrorMessage, novelApi } from '../../api'
 import { useConfirm } from '../../composables'
-import { HINT_TONE_CLASSES } from '../../composables/useIdLookup'
 import type { Novel, NovelUpdatePayload, SeriesUpdatePayload } from '../../types'
 
 const props = defineProps<{
@@ -32,41 +30,18 @@ const loading = ref(false)
 const syncing = ref(false)
 const deleting = ref(false)
 const title = ref('')
-const authorId = ref('')
-const seriesId = ref('')
+const authorId = ref<number | null>(null)
+const authorName = ref<string | null>(null)
+const seriesId = ref<number | null>(null)
+const seriesName = ref<string | null>(null)
 const seriesIndex = ref('')
 const tags = ref<string[]>([])
 const createTime = ref('')
-
-const authorIdNumber = ref<number | null | undefined>(null)
-const seriesIdNumber = ref<number | null | undefined>(null)
-const authorFieldRef = ref<InstanceType<typeof EntityLookupField> | null>(null)
-const seriesFieldRef = ref<InstanceType<typeof EntityLookupField> | null>(null)
 const tagInputRef = ref<InstanceType<typeof TagChipInput> | null>(null)
 
 const isLocal = computed(() => props.novel?.source === 'local')
 const canSync = computed(() => Boolean(props.novel?.can_sync))
 const isSeries = computed(() => Boolean(props.novel?.is_series && props.novel?.series_id != null))
-
-async function searchAuthors(q: string, signal?: AbortSignal): Promise<EntitySearchOption[]> {
-  const items = (await novelApi.searchAuthors?.(q, { signal })) ?? []
-  return items.map((item) => ({
-    id: item.author_id,
-    name: item.author_name ?? null,
-    source: item.source,
-    novelCount: item.novel_count,
-  }))
-}
-
-async function searchSeries(q: string, signal?: AbortSignal): Promise<EntitySearchOption[]> {
-  const items = (await novelApi.searchSeries?.(q, { signal })) ?? []
-  return items.map((item) => ({
-    id: item.series_id,
-    name: item.series_name ?? null,
-    source: item.source,
-    novelCount: item.novel_count,
-  }))
-}
 
 function canEdit(field: keyof NovelUpdatePayload): boolean {
   return props.novel?.editable_fields?.includes(field) ?? false
@@ -83,14 +58,14 @@ const indexNumber = computed<number | null | undefined>(() => {
 function loadFrom(novel: Novel | null) {
   title.value =
     novel?.is_series && novel?.series_name ? novel.series_name : (novel?.title ?? '')
-  authorId.value = novel?.author_id != null ? String(novel.author_id) : ''
-  seriesId.value = novel?.series_id != null ? String(novel.series_id) : ''
+  authorId.value = novel?.author_id ?? null
+  authorName.value = novel?.author_name ?? null
+  seriesId.value = novel?.series_id ?? null
+  seriesName.value = novel?.series_name ?? null
   seriesIndex.value = novel?.series_index != null ? String(novel.series_index) : ''
   tags.value = [...(novel?.tags ?? [])]
   createTime.value = (novel?.create_time ?? '').slice(0, 10)
   tagInputRef.value?.reset()
-  authorFieldRef.value?.schedule()
-  seriesFieldRef.value?.schedule()
 }
 
 watch(
@@ -101,24 +76,10 @@ watch(
   { immediate: true },
 )
 
-const authorUnlinkNote = computed(
-  () => `留空 = 解除作者关联；显示名保留「${props.novel?.author_name || '未知'}」`,
-)
-const seriesUnlinkNote = computed(
-  () =>
-    `留空 = 解除系列关联，并清掉显示名「${props.novel?.series_name || '未知'}」与章节号`,
-)
-
 const validationError = computed<string | null>(() => {
   if (canEdit('title')) {
     if (!title.value.trim()) return '标题不能为空'
     if (title.value.trim().length > MAX_TITLE) return `标题过长（最多 ${MAX_TITLE} 字）`
-  }
-  if (!isSeries.value && canEdit('series_id') && seriesIdNumber.value === undefined) {
-    return '系列 ID 必须是非零整数'
-  }
-  if (canEdit('author_id') && authorIdNumber.value === undefined) {
-    return '作者 ID 必须是非零整数'
   }
   if (!isSeries.value && canEdit('series_index') && indexNumber.value === undefined) {
     return '章节号必须是正整数'
@@ -141,9 +102,8 @@ function buildSeriesPayload(): SeriesUpdatePayload {
     if (nextTitle !== prevTitle) payload.title = nextTitle
   }
 
-  if (canEdit('author_id')) {
-    const nextAuthorId = authorIdNumber.value ?? null
-    if (nextAuthorId !== (novel.author_id ?? null)) payload.author_id = nextAuthorId
+  if (canEdit('author_id') && authorId.value !== (novel.author_id ?? null)) {
+    payload.author_id = authorId.value
   }
 
   if (canEdit('tags')) {
@@ -165,14 +125,12 @@ function buildPayload(): NovelUpdatePayload {
     if (nextTitle !== novel.title) payload.title = nextTitle
   }
 
-  if (canEdit('series_id')) {
-    const nextSeriesId = seriesIdNumber.value ?? null
-    if (nextSeriesId !== (novel.series_id ?? null)) payload.series_id = nextSeriesId
+  if (canEdit('series_id') && seriesId.value !== (novel.series_id ?? null)) {
+    payload.series_id = seriesId.value
   }
 
-  if (canEdit('author_id')) {
-    const nextAuthorId = authorIdNumber.value ?? null
-    if (nextAuthorId !== (novel.author_id ?? null)) payload.author_id = nextAuthorId
+  if (canEdit('author_id') && authorId.value !== (novel.author_id ?? null)) {
+    payload.author_id = authorId.value
   }
 
   if (canEdit('series_index')) {
@@ -188,8 +146,8 @@ function buildPayload(): NovelUpdatePayload {
 
   if (canEdit('create_time')) {
     const nextDate = createTime.value.trim()
-    if (nextDate !== (novel.create_time ?? '').slice(0, 10)) {
-      payload.create_time = nextDate || null
+    if (nextDate && nextDate !== (novel.create_time ?? '').slice(0, 10)) {
+      payload.create_time = nextDate
     }
   }
 
@@ -313,67 +271,43 @@ async function handleDelete() {
         <span title="字数">📝 {{ novel.text }}</span>
       </div>
 
-      <div class="flex gap-3">
-        <FormField label="标题" class="flex-1 min-w-0">
-          <template #default="{ id }">
-            <input
-              :id="id"
-              v-model="title"
-              type="text"
-              :disabled="!canEdit('title')"
-              data-testid="edit-title"
-              class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed"
-            />
-          </template>
-        </FormField>
+      <FormField label="标题">
+        <template #default="{ id }">
+          <input
+            :id="id"
+            v-model="title"
+            type="text"
+            :disabled="!canEdit('title')"
+            data-testid="edit-title"
+            class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed"
+          />
+        </template>
+      </FormField>
 
-        <EntityLookupField
-          ref="authorFieldRef"
-          v-model="authorId"
-          entity="作者"
-          label="作者 ID"
-          :fetch="novelApi.lookupAuthor"
-          :search="searchAuthors"
-          :current-id="novel.author_id ?? null"
-          :current-name="novel.author_name || '未知'"
-          :disabled="!canEdit('author_id')"
-          :show-hint="false"
-          placeholder="输入名称或数字 ID"
-          empty-note="留空 = 不改作者（名字仍来自文件名解析）"
-          :unlink-note="authorUnlinkNote"
-          input-test-id="edit-author-id"
-          class="w-44 shrink-0"
-          @update:id-number="authorIdNumber = $event"
-        />
-      </div>
-      <p
-        v-if="canEdit('author_id') && authorFieldRef?.hint?.text"
-        class="-mt-2 text-xs"
-        :class="HINT_TONE_CLASSES[authorFieldRef.hint.tone]"
-        data-testid="edit-author-hint"
-      >
-        {{ authorFieldRef.hint.text }}
-      </p>
+      <EntityCombobox
+        v-model="authorId"
+        kind="author"
+        label="作者"
+        :initial-name="authorName"
+        :disabled="!canEdit('author_id')"
+        placeholder="搜索作者名、ID 或 Pixiv UID…"
+        empty-note="未关联作者（可搜索、新建本地作者或导入 Pixiv UID）"
+        input-test-id="edit-author-id"
+        @selected-name="authorName = $event"
+      />
 
       <div v-if="!isSeries" class="flex gap-3">
-        <EntityLookupField
-          ref="seriesFieldRef"
+        <EntityCombobox
           v-model="seriesId"
-          entity="系列"
-          label="系列 ID"
-          :fetch="novelApi.lookupSeries"
-          :search="searchSeries"
-          :current-id="novel.series_id ?? null"
-          :current-name="novel.series_name || '未知'"
+          kind="series"
+          label="系列"
+          :initial-name="seriesName"
           :disabled="!canEdit('series_id')"
-          :show-hint="canEdit('series_id')"
-          placeholder="输入名称或数字 ID"
-          empty-note="留空 = 不改系列"
-          :unlink-note="seriesUnlinkNote"
+          placeholder="搜索系列名、ID 或 Pixiv 系列 ID…"
+          empty-note="未关联系列"
           input-test-id="edit-series-id"
-          hint-test-id="edit-series-hint"
           class="flex-1 min-w-0"
-          @update:id-number="seriesIdNumber = $event"
+          @selected-name="seriesName = $event"
         />
 
         <FormField label="章节号" class="w-24 shrink-0">

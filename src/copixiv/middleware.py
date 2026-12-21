@@ -204,6 +204,9 @@ class HostValidationMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        if scope.get("path") == "/healthz" and str(scope.get("method", "")).upper() == "GET":
+            await self.app(scope, receive, send)
+            return
 
         raw_host = _extract_single_host_header(scope)
         if raw_host is not None:

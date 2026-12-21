@@ -431,11 +431,13 @@ async def test_phase1_task_context_cron_locking_backup_decode_and_filename(
         ),
     )
     monkeypatch.setattr("copixiv.db.backup.shutil.which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.delenv("COPIXIV_USE_SYSTEM_PG", raising=False)
-    assert _pg_bin("pg_dump") == str(fake_pg_dump.resolve())
-    monkeypatch.setenv("COPIXIV_USE_SYSTEM_PG", "1")
+    monkeypatch.delenv("COPIXIV_USE_PGSERVER", raising=False)
     assert _pg_bin("pg_dump") == "/usr/bin/pg_dump"
-    monkeypatch.delenv("COPIXIV_USE_SYSTEM_PG", raising=False)
+    monkeypatch.setenv("COPIXIV_USE_PGSERVER", "1")
+    assert _pg_bin("pg_dump") == str(fake_pg_dump.resolve())
+    monkeypatch.delenv("COPIXIV_USE_PGSERVER", raising=False)
+    monkeypatch.setattr("copixiv.db.backup.shutil.which", lambda _name: None)
+    assert _pg_bin("pg_dump") == str(fake_pg_dump.resolve())
 
     for bad_keep in (0, -1):
         with pytest.raises(ValueError, match="keep_count"):

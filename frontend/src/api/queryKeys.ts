@@ -1,4 +1,4 @@
-import type { GetNovelsParams } from '../types'
+import type { GetNovelsParams, OrderBy, OrderDirection } from '../types'
 
 export const queryKeys = {
   systemConfig: () => ['system', 'config'] as const,
@@ -20,4 +20,12 @@ export const queryKeys = {
   ) => ['novels', 'list', params, refreshNonce] as const,
   novelsCount: (params: Omit<GetNovelsParams, 'cursor' | 'per_page'>) =>
     ['novels', 'count', params] as const,
+  selectedOrder: (sessionId: number, orderBy: OrderBy, orderDir: OrderDirection) =>
+    ['novels', 'selected-order', sessionId, orderBy, orderDir] as const,
+  selectedPages: (
+    sessionId: number,
+    orderBy: OrderBy,
+    orderDir: OrderDirection,
+    pageSize: number,
+  ) => ['novels', 'selected-pages', sessionId, orderBy, orderDir, pageSize] as const,
 }

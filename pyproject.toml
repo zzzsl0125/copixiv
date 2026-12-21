@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "copixiv"
-version = "2.0.0"
-description = "Pixiv novel downloader and manager (v2 rewrite)"
+version = "3.0.0"
+description = "Self-hosted multi-source Chinese novel manager, search engine, and exporter (v3)"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",

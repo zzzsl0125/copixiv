@@ -63,7 +63,7 @@ def create_lifespan(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        logger.info("Starting copixiv v2...")
+        logger.info("Starting copixiv v3...")
         async with AsyncExitStack() as stack:
             owned_engine: Engine | None = None
             sf = session_factory
@@ -177,6 +177,6 @@ def create_lifespan(
                 await task_manager.start()
 
             yield
-            logger.info("Shutting down copixiv v2...")
+            logger.info("Shutting down copixiv v3...")
 
     return lifespan

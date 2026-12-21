@@ -3,10 +3,9 @@ import { computed, ref, watch } from 'vue'
 import { CollapsibleContent, CollapsibleRoot, CollapsibleTrigger } from 'reka-ui'
 import { AlertCircle, CheckCircle2, FileUp as FileUpIcon, X } from '@lucide/vue'
 import BaseModal from '../ui/BaseModal.vue'
-import EntityLookupField from './EntityLookupField.vue'
-import type { EntitySearchOption } from './EntityLookupField.vue'
-import { getApiErrorMessage, libraryApi, novelApi } from '../../api'
-import { parseIdInput, useToast } from '../../composables'
+import EntityCombobox from './EntityCombobox.vue'
+import { getApiErrorMessage, libraryApi } from '../../api'
+import { useToast } from '../../composables'
 import { UPLOAD_STATUS_LABEL, formatFileSize } from '../../types'
 import type { UploadItemResult } from '../../types'
 
@@ -31,29 +30,17 @@ const hasUploaded = ref(false)
 const batchTotal = ref(0)
 
 const presetOpen = ref(false)
-const presetAuthorId = ref('')
-const presetFieldRef = ref<InstanceType<typeof EntityLookupField> | null>(null)
-
-async function searchAuthors(q: string, signal?: AbortSignal): Promise<EntitySearchOption[]> {
-  const items = (await novelApi.searchAuthors?.(q, { signal })) ?? []
-  return items.map((item) => ({
-    id: item.author_id,
-    name: item.author_name ?? null,
-    source: item.source,
-    novelCount: item.novel_count,
-  }))
-}
-
-const presetIdNumber = computed(() => parseIdInput(presetAuthorId.value))
-const presetInvalid = computed(() => presetIdNumber.value === undefined)
-const presetAuthor = computed(() =>
-  typeof presetIdNumber.value === 'number' ? presetIdNumber.value : null,
-)
+const presetAuthorId = ref<number | null>(null)
+const presetAuthorName = ref<string | null>(null)
 
 const presetToggleLabel = computed(() => {
   if (presetOpen.value) return '− 预设作者'
-  const preset = presetAuthorId.value.trim()
-  return preset ? `预设作者：${preset}` : '+ 预设作者'
+  if (presetAuthorId.value != null) {
+    return presetAuthorName.value
+      ? `预设作者：${presetAuthorName.value} (#${presetAuthorId.value})`
+      : `预设作者：#${presetAuthorId.value}`
+  }
+  return '+ 预设作者'
 })
 
 const summary = computed(() => ({
@@ -74,8 +61,8 @@ const reset = (options: { keepPreset?: boolean } = {}) => {
   if (fileInputRef.value) fileInputRef.value.value = ''
   if (!options.keepPreset) {
     presetOpen.value = false
-    presetAuthorId.value = ''
-    presetFieldRef.value?.schedule()
+    presetAuthorId.value = null
+    presetAuthorName.value = null
   }
 }
 
@@ -107,7 +94,7 @@ const removeFile = (index: number) => {
 }
 
 const handleUpload = async () => {
-  if (uploading.value || files.value.length === 0 || presetInvalid.value) return
+  if (uploading.value || files.value.length === 0) return
   const pending = [...files.value]
   uploading.value = true
   progress.value = 0
@@ -118,7 +105,7 @@ const handleUpload = async () => {
       (percent) => {
         progress.value = percent
       },
-      presetAuthor.value,
+      presetAuthorId.value,
     )
     const batch = res.results || []
     results.value = [...results.value, ...batch]
@@ -143,7 +130,7 @@ const handleUpload = async () => {
       )
     }
     if (counts.failed > 0) toast.warning(`${counts.failed} 个文件上传失败，详见结果列表`)
-    if (counts.created > 0 || attached > 0 || (presetAuthor.value !== null && counts.duplicate > 0)) {
+    if (counts.created > 0 || attached > 0 || (presetAuthorId.value !== null && counts.duplicate > 0)) {
       emit('uploaded', counts)
     }
     if (counts.created === 0 && counts.duplicate === 0 && counts.failed === 0) {
@@ -169,7 +156,7 @@ const uploadMore = () => {
     confirm-text="上传"
     :cancel-text="hasUploaded ? '完成' : '取消'"
     :loading="uploading"
-    :confirm-disabled="files.length === 0 || presetInvalid"
+    :confirm-disabled="files.length === 0"
     @close="$emit('close')"
     @confirm="handleUpload"
   >
@@ -215,18 +202,15 @@ const uploadMore = () => {
         </CollapsibleTrigger>
 
         <CollapsibleContent class="mt-2">
-          <EntityLookupField
-            ref="presetFieldRef"
+          <EntityCombobox
             v-model="presetAuthorId"
-            entity="作者"
-            label="作者 ID"
-            :fetch="novelApi.lookupAuthor"
-            :search="searchAuthors"
-            placeholder="输入名称或数字 ID"
+            kind="author"
+            label="预设作者"
+            :initial-name="presetAuthorName"
+            placeholder="搜索名称、ID 或 Pixiv UID…"
             empty-note="留空 = 按文件名解析作者"
-            unlink-note="留空 = 按文件名解析作者"
             input-test-id="upload-preset-author-input"
-            hint-test-id="upload-preset-author-hint"
+            @selected-name="presetAuthorName = $event"
           />
         </CollapsibleContent>
       </CollapsibleRoot>

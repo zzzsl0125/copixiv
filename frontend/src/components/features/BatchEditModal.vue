@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import BaseModal from '../ui/BaseModal.vue'
-import EntityLookupField from './EntityLookupField.vue'
-import type { EntitySearchOption } from './EntityLookupField.vue'
+import EntityCombobox from './EntityCombobox.vue'
 import { getApiErrorMessage, novelApi } from '../../api'
 import type { BatchMetadataRequest, BatchMetadataResult, BatchScope } from '../../types'
 
@@ -19,34 +18,10 @@ const emit = defineEmits<{
 }>()
 
 const loading = ref(false)
-const authorId = ref('')
-const seriesId = ref('')
+const authorId = ref<number | null>(null)
+const seriesId = ref<number | null>(null)
 const unlinkAuthor = ref(false)
 const unlinkSeries = ref(false)
-const authorIdNumber = ref<number | null | undefined>(null)
-const seriesIdNumber = ref<number | null | undefined>(null)
-const authorFieldRef = ref<InstanceType<typeof EntityLookupField> | null>(null)
-const seriesFieldRef = ref<InstanceType<typeof EntityLookupField> | null>(null)
-
-async function searchAuthors(q: string, signal?: AbortSignal): Promise<EntitySearchOption[]> {
-  const items = (await novelApi.searchAuthors?.(q, { signal })) ?? []
-  return items.map((item) => ({
-    id: item.author_id,
-    name: item.author_name ?? null,
-    source: item.source,
-    novelCount: item.novel_count,
-  }))
-}
-
-async function searchSeries(q: string, signal?: AbortSignal): Promise<EntitySearchOption[]> {
-  const items = (await novelApi.searchSeries?.(q, { signal })) ?? []
-  return items.map((item) => ({
-    id: item.series_id,
-    name: item.series_name ?? null,
-    source: item.source,
-    novelCount: item.novel_count,
-  }))
-}
 
 const preview = ref<BatchMetadataResult | null>(null)
 const previewLoading = ref(false)
@@ -57,27 +32,12 @@ const hasChanges = computed(
   () =>
     unlinkAuthor.value ||
     unlinkSeries.value ||
-    authorId.value.trim() !== '' ||
-    seriesId.value.trim() !== '',
+    authorId.value != null ||
+    seriesId.value != null,
 )
 
-const validationError = computed<string | null>(() => {
-  if (!unlinkAuthor.value && authorIdNumber.value === undefined) {
-    return '作者 ID 必须是非零整数'
-  }
-  if (!unlinkSeries.value && seriesIdNumber.value === undefined) {
-    return '系列 ID 必须是非零整数'
-  }
-  return null
-})
-
 const confirmDisabled = computed(
-  () =>
-    !props.scope ||
-    !hasChanges.value ||
-    !!validationError.value ||
-    loading.value ||
-    preview.value?.applicable === 0,
+  () => !props.scope || !hasChanges.value || loading.value || preview.value?.applicable === 0,
 )
 
 const previewText = computed(() => {
@@ -94,14 +54,12 @@ watch(
   () => props.isOpen,
   (open) => {
     if (!open) return
-    authorId.value = ''
-    seriesId.value = ''
+    authorId.value = null
+    seriesId.value = null
     unlinkAuthor.value = false
     unlinkSeries.value = false
     preview.value = null
     previewFailed.value = false
-    authorFieldRef.value?.schedule()
-    seriesFieldRef.value?.schedule()
     void runPreview()
   },
   { immediate: true },
@@ -140,9 +98,9 @@ function buildPayload(apply: boolean): BatchMetadataRequest | null {
     apply,
   }
   if (unlinkAuthor.value) payload.author_id = null
-  else if (authorIdNumber.value != null) payload.author_id = authorIdNumber.value
+  else if (authorId.value != null) payload.author_id = authorId.value
   if (unlinkSeries.value) payload.series_id = null
-  else if (seriesIdNumber.value != null) payload.series_id = seriesIdNumber.value
+  else if (seriesId.value != null) payload.series_id = seriesId.value
   return payload
 }
 
@@ -189,52 +147,34 @@ async function handleConfirm() {
       </p>
 
       <div class="grid gap-x-3 gap-y-4 sm:grid-cols-2">
-        <EntityLookupField
-          ref="authorFieldRef"
+        <EntityCombobox
           v-model="authorId"
           v-model:unlinked="unlinkAuthor"
-          entity="作者"
-          label="作者 ID"
-          :fetch="novelApi.lookupAuthor"
-          :search="searchAuthors"
-          placeholder="输入名称或数字 ID"
+          kind="author"
+          label="作者"
+          placeholder="搜索名称、ID 或 Pixiv UID…"
           empty-note="留空 = 不修改作者"
-          unlink-note="勾选 = 解除作者关联；显示名保留（来自文件名解析）"
+          unlink-note="勾选 = 解除作者关联"
           :allow-unlink="true"
           unlink-label="解除作者关联"
           input-test-id="batch-edit-author-input"
-          hint-test-id="batch-edit-author-hint"
           unlink-test-id="batch-edit-author-unlink"
-          @update:id-number="authorIdNumber = $event"
         />
 
-        <EntityLookupField
-          ref="seriesFieldRef"
+        <EntityCombobox
           v-model="seriesId"
           v-model:unlinked="unlinkSeries"
-          entity="系列"
-          label="系列 ID"
-          :fetch="novelApi.lookupSeries"
-          :search="searchSeries"
-          placeholder="输入名称或数字 ID"
+          kind="series"
+          label="系列"
+          placeholder="搜索名称、ID 或 Pixiv 系列 ID…"
           empty-note="留空 = 不修改系列"
-          unlink-note="勾选 = 解除系列关联，并清掉显示名与章节号"
+          unlink-note="勾选 = 解除系列关联，并清掉章节号"
           :allow-unlink="true"
           unlink-label="解除系列关联"
           input-test-id="batch-edit-series-input"
-          hint-test-id="batch-edit-series-hint"
           unlink-test-id="batch-edit-series-unlink"
-          @update:id-number="seriesIdNumber = $event"
         />
       </div>
-
-      <p
-        v-if="validationError"
-        class="text-xs text-red-600"
-        data-testid="batch-edit-validation-error"
-      >
-        {{ validationError }}
-      </p>
     </div>
   </BaseModal>
 </template>

@@ -44,6 +44,7 @@ export function useSystem() {
       browseDefaults: computed<BrowseDefaults>(() => DEFAULT_BROWSE_DEFAULTS),
       likeTiers: computed<readonly LikeFilterTier[]>(() => DEFAULT_LIKE_TIERS),
       textTiers: computed<readonly number[]>(() => DEFAULT_TEXT_TIERS),
+      isReady: computed(() => true),
       loading: computed(() => false),
       error: computed<string | null>(() => null),
       reload: async (): Promise<SystemConfig | null> => null,
@@ -62,12 +63,14 @@ export function useSystem() {
     queryKey: queryKeys.systemConfig(),
     queryFn: ({ signal }) => systemApi.getConfig(signal),
     staleTime: 5 * 60_000,
+    retry: false,
   })
 
   const systemConfig = computed<SystemConfig | null>(() => query.data.value ?? null)
   const browseDefaults = computed<BrowseDefaults>(() => resolveBrowseDefaults(systemConfig.value))
   const likeTiers = computed<readonly LikeFilterTier[]>(() => resolveLikeTiers(systemConfig.value))
   const textTiers = computed<readonly number[]>(() => resolveTextTiers(systemConfig.value))
+  const isReady = computed(() => !query.isPending.value)
   const loading = computed(() => query.isPending.value)
   const error = computed<string | null>(() =>
     query.error.value ? getApiErrorMessage(query.error.value, '获取系统配置失败') : null,
@@ -98,6 +101,7 @@ export function useSystem() {
     browseDefaults,
     likeTiers,
     textTiers,
+    isReady,
     loading,
     error,
     reload,

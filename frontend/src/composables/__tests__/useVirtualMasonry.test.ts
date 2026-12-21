@@ -135,6 +135,7 @@ describe('useVirtualMasonry (@tanstack/vue-virtual)', () => {
 
     const initialHeight = api.totalHeight.value
     items.value = Array.from({ length: 30 }, (_, i) => ({ id: i + 1 }))
+    await nextTick()
     expect(api.totalHeight.value).toBeGreaterThan(initialHeight)
 
     const measureSpy = vi.spyOn(api.virtualizer.value, 'measureElement')

@@ -1,44 +1,32 @@
-# copixiv 应用配置文件（全部字段均为可选，本机默认开发可直接不创建 config.yaml 零配置启动）
+# copixiv v3 部署层配置文件（全部字段均为可选，进程启动只读）。
 #
-# 日常运行时设置——全局代理（proxy.url）、Telegram 通知（notifications）、
-# 批量导出默认命名（batch_download.naming）、浏览偏好与厌恶标签过滤——均可在 Web UI
-# 「系统设置」（/settings）中修改并热生效；数据库中的 UI 设置优先级高于本文件。
-# 本文件仅建议在容器/自动化部署时用于提供初始默认值或覆盖部署级参数（数据库/目录/安全）。
+# 本文件仅负责「部署层」参数（数据库连接、数据根目录、监听与网络白名单）；
+# 所有「运行层」参数（全局代理、Telegram 通知、默认导出格式/命名、浏览偏好、
+# 以及 Pixiv / ESJZone / Local 各自配置与凭据池）均持久化于 PostgreSQL，
+# 请在启动后通过 Web UI「其他设置」（/settings）与「书源管理」（/sources）热配置。
+#
+# 环境变量覆盖：使用 COPIXIV_ 前缀与 __ 嵌套分隔符，例如：
+#   COPIXIV_DATABASE_URL=postgresql+psycopg2://copixiv@127.0.0.1:5432/copixiv
+#   COPIXIV_DATA_DIR=./runtime
+#   COPIXIV_SERVER__BIND_HOST=0.0.0.0
+#   COPIXIV_SERVER__PORT=9000
 
-# PostgreSQL 连接：本机开发默认指向 pg_dev.py 管理的 pgserver 实例（端口 5433）
-database_url: postgresql+psycopg2://postgres@127.0.0.1:5433/copixiv
-# 运行期数据根目录（env: COPIXIV_DATA_DIR），下设 download/、backups/、exports/、log/
+# 系统原生 PostgreSQL 16 连接串（推荐生产使用系统 PG 5432；本地开发默认 5433）
+database_url: postgresql+psycopg2://postgres@127.0.0.1:5432/copixiv
+
+# 运行期数据根目录（自动管理 download/、backups/、exports/、log/ 四个子目录）
 data_dir: ./runtime
-# 可选覆盖子目录（留空则自动派生自 data_dir）：
-# path:
-#   download: ./runtime/download
-# backup:
-#   dir: ./runtime/backups
-# [历史兼容字段] Pixiv 速率与并发已迁至 Web UI「数据源管理 → Pixiv」热配置；
-# 仅在首次建库尚无数据源配置记录时作为初始化种子，后续修改本文件不会覆盖 UI 设置。
-pixiv_client:
-  min_interval: 2
-  cooling_duration: 120
-  max_concurrency: 5
-# 通知后端初始种子（也可直接在 Web UI「系统设置」配置并热更新，无需写进配置文件）：
-#   - type: telegram → token + chat_id
-# 留空 [] 关闭所有通知。
-notifications: []
-# - type: telegram
-#   token: "YOUR_TELEGRAM_BOT_TOKEN"
-#   chat_id: "YOUR_TELEGRAM_CHAT_ID"
-# 全局代理初始种子（env: COPIXIV_PROXY__URL；也可在 Web UI「系统设置」热修改）：
-proxy:
-  url: ""
-# 批量导出默认命名规则初始种子（也可在 Web UI「系统设置」热修改）：
-batch_download:
-  naming: "{author_name}/{series_name}/#{series_index}_{title}_{id}"
-# 数据库备份：由「任务管理 → 定时任务」里的 backup_database 任务执行
-# （建议每周一次，例如 cron `0 6 * * 6`）；保留份数由该任务参数 keep_count 控制。
-# 默认位于 <data_dir>/backups；测试可用 env COPIXIV_BACKUP__DIR 覆盖目录。
-security:
-  api_key: ""
-  allowed_hosts: []         # 额外放行域名；allowed_origins 未配置时由此推导（:9000/:5173/:4173）
-  # allowed_origins:        # 显式配置则原样使用（[] 禁用跨域）；省略则从 allowed_hosts 推导
+
+# 网络绑定与本地/内网（Localhost + EasyTier）访问控制
+server:
+  bind_host: "127.0.0.1"
+  port: 9000
+  # 允许访问的客户端来源网段（默认仅本机回环；启用 EasyTier 时可加入虚拟网段如 "10.126.126.0/24"）
+  allowed_cidrs:
+    - "127.0.0.0/8"
+    - "::1/128"
+  # 额外放行的 HTTP Host 域名（用于反向代理或内网域名访问）
+  allowed_hosts: []
+  # 显式跨域白名单（省略则自动基于 allowed_hosts + localhost/127.0.0.1 推导）
+  # allowed_origins:
   #   - "http://localhost:9000"
-  #   - "http://localhost:5173"
