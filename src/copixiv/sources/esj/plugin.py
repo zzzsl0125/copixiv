@@ -62,6 +62,7 @@ class EsjSourcePlugin(BaseSourcePlugin):
         self._http_manager = http_manager
         self._default_request_interval = max(0.0, float(default_request_interval))
         self._default_task_timeout = default_task_timeout
+        self._base_url: str = DEFAULT_ESJ_BASE_URL
         self._client = client or EsjClient(
             http_manager=http_manager,
             default_request_interval=self._default_request_interval,
@@ -202,8 +203,74 @@ class EsjSourcePlugin(BaseSourcePlugin):
         return validated
 
     def parse_ref(self, raw: str, *, allow_bare_id: bool = False) -> ParsedSourceRef | None:
-        """Parse an ESJZone URL, ``esj:`` ref, or bare book/chapter ID when allowed."""
-        return parse_esj_ref(raw, allow_bare_id=allow_bare_id)
+        """Parse an ESJZone URL (including custom configured mirror), ``esj:`` ref, or bare ID."""
+        return parse_esj_ref(raw, allow_bare_id=allow_bare_id, base_url=self._base_url)
+
+    def resolve_author_attribution(
+        self,
+        outline: ExternalBookOutline,
+        chapter: ExternalChapter | None = None,
+    ) -> tuple[str, str]:
+        """Resolve ESJ author attribution: originals prefer ``uid:``, translations use ``name:``."""
+        extra_name = outline.extra.get("author_name")
+        detail_name = (
+            extra_name.strip()
+            if isinstance(extra_name, str) and extra_name.strip()
+            else (outline.author.name.strip() if outline.author and outline.author.name else "")
+        )
+        if "is_original" not in outline.extra:
+            return super().resolve_author_attribution(outline, chapter)
+
+        is_original = bool(outline.extra.get("is_original"))
+        poster_uid: str | None = None
+        poster_name = ""
+        if chapter is not None and chapter.author is not None:
+            if chapter.author.source_key.startswith("uid:"):
+                poster_uid = chapter.author.source_key.removeprefix("uid:").strip() or None
+            if chapter.author.name:
+                poster_name = chapter.author.name.strip()
+
+        if is_original:
+            resolved_name = (
+                (detail_name if detail_name and detail_name != "佚名" else poster_name)
+                or detail_name
+                or "佚名"
+            )
+            if poster_uid:
+                return f"uid:{poster_uid}", resolved_name
+            return f"name:{resolved_name}", resolved_name
+
+        resolved_name = detail_name or "佚名"
+        return f"name:{resolved_name}", resolved_name
+
+    def resolve_book_author(
+        self,
+        outline: ExternalBookOutline,
+        chapters: Sequence[ExternalChapter],
+    ) -> tuple[str, str]:
+        """For ESJ original works, promote a chapter poster's ``uid:`` to the book-level author."""
+        if bool(outline.extra.get("is_original")):
+            for ch in chapters:
+                key, name = self.resolve_author_attribution(outline, ch)
+                if key.startswith("uid:"):
+                    return key, name
+            if outline.author is not None and outline.author.source_key.startswith("uid:"):
+                return outline.author.source_key, (outline.author.name or "佚名")
+        return self.resolve_author_attribution(outline, None)
+
+    def merge_sticky_book_author(
+        self,
+        current: tuple[str, str] | None,
+        outline: ExternalBookOutline,
+        chapters: Sequence[ExternalChapter],
+    ) -> tuple[str, str]:
+        """Preserve a resolved ``uid:`` book author across incremental chapter flushes."""
+        candidate = self.resolve_book_author(outline, chapters)
+        if current is None:
+            return candidate
+        if not current[0].startswith("uid:") and candidate[0].startswith("uid:"):
+            return candidate
+        return current
 
     def build_external_url(
         self,
@@ -242,6 +309,7 @@ class EsjSourcePlugin(BaseSourcePlugin):
         """Hot-reconfigure ESJ HTTP client, proxy, Referer header, pacing, and session cache."""
         del credentials
         base_url = resolve_esj_base_url(runtime)
+        self._base_url = base_url
         interval_raw = runtime.values.get("request_interval_sec", self._default_request_interval)
         try:
             interval = max(0.0, float(interval_raw))

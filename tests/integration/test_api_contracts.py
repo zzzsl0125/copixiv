@@ -227,7 +227,7 @@ def test_lifespan_defers_runtime_init_and_cleans_up_resources(
     app = _build_test_app(committed_session_factory, tmp_path)
     # create_app() only attaches config — DB/HTTP/Rust initialization runs in lifespan
     assert hasattr(app.state, "config")
-    assert not hasattr(app.state, "http_client")
+    assert not hasattr(app.state, "http_manager")
     assert not hasattr(app.state, "query_engine")
 
     detached: list[bool] = []
@@ -242,11 +242,12 @@ def test_lifespan_defers_runtime_init_and_cleans_up_resources(
     monkeypatch.setattr(PgSnapshotStore, "detach_runtime", _spy_detach)
 
     with TestClient(app, base_url="http://localhost"):
-        http_client = app.state.http_client
-        assert http_client.is_closed is False
+        http_manager = app.state.http_manager
+        global_client = http_manager.get_global_client()
+        assert global_client.is_closed is False
         assert app.state.query_engine.ready() is True
 
-    assert http_client.is_closed is True
+    assert global_client.is_closed is True
     assert detached == [True]
 
     # When lifespan owns the Engine (session_factory=None), exiting calls engine.dispose()

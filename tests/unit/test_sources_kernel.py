@@ -48,7 +48,7 @@ from copixiv.storage.encoding import DECODE_ERROR
 
 
 class _SimpleBareIdPlugin(BaseSourcePlugin):
-    """Test plugin whose ``parse_ref`` omits ``allow_bare_id`` to test registry guards."""
+    """Test plugin implementing the standard ``parse_ref(raw, *, allow_bare_id=False)`` contract."""
 
     manifest = SourceManifest(
         source="simple",
@@ -57,8 +57,10 @@ class _SimpleBareIdPlugin(BaseSourcePlugin):
         editable_fields=("title",),
     )
 
-    def parse_ref(self, raw: str) -> ParsedSourceRef | None:
+    def parse_ref(self, raw: str, *, allow_bare_id: bool = False) -> ParsedSourceRef | None:
         if raw.isdigit():
+            if not allow_bare_id:
+                return None
             return ParsedSourceRef(
                 source="simple",
                 kind="book",

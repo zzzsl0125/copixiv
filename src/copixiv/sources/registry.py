@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Iterable
 from typing import Literal
 
@@ -72,21 +71,6 @@ class SourceRegistry:
             return None
         return plugin.build_external_url(kind, source_key, config)
 
-    @staticmethod
-    def _invoke_parse_ref(
-        plugin: SourcePlugin,
-        cleaned: str,
-        *,
-        allow_bare_id: bool,
-    ) -> ParsedSourceRef | None:
-        params = inspect.signature(plugin.parse_ref).parameters
-        if "allow_bare_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return plugin.parse_ref(cleaned, allow_bare_id=allow_bare_id)  # type: ignore[call-arg]
-        result = plugin.parse_ref(cleaned)
-        if result is not None and not allow_bare_id and cleaned.isdigit():
-            return None
-        return result
-
     def parse_ref(
         self,
         raw: str,
@@ -103,14 +87,14 @@ class SourceRegistry:
         if preferred_source is not None:
             preferred = self._plugins.get(preferred_source)
             if preferred is not None:
-                parsed = self._invoke_parse_ref(preferred, cleaned, allow_bare_id=True)
+                parsed = preferred.parse_ref(cleaned, allow_bare_id=True)
                 if parsed is not None:
                     return parsed
 
         for source, plugin in self._plugins.items():
             if source == preferred_source:
                 continue
-            parsed = self._invoke_parse_ref(plugin, cleaned, allow_bare_id=False)
+            parsed = plugin.parse_ref(cleaned, allow_bare_id=False)
             if parsed is not None:
                 return parsed
 

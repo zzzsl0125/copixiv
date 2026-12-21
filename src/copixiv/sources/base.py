@@ -152,10 +152,45 @@ class BaseSourcePlugin:
 
         return validated
 
-    def parse_ref(self, raw: str) -> ParsedSourceRef | None:
+    def parse_ref(self, raw: str, *, allow_bare_id: bool = False) -> ParsedSourceRef | None:
         """Parse a user-supplied URL or ID reference; defaults to unsupported."""
-        del raw
+        del raw, allow_bare_id
         return None
+
+    def resolve_author_attribution(
+        self,
+        outline: ExternalBookOutline,
+        chapter: ExternalChapter | None = None,
+    ) -> tuple[str, str]:
+        """Resolve ``(author_source_key, author_name)`` for a chapter or outline."""
+        if outline.author is None and chapter is not None and chapter.author is not None:
+            name = (chapter.author.name or "").strip() or "佚名"
+            key = chapter.author.source_key or f"name:{name}"
+            return key, name
+        if outline.author is not None:
+            name = (outline.author.name or "").strip() or "佚名"
+            key = outline.author.source_key or f"name:{name}"
+            return key, name
+        return "name:佚名", "佚名"
+
+    def resolve_book_author(
+        self,
+        outline: ExternalBookOutline,
+        chapters: Sequence[ExternalChapter],
+    ) -> tuple[str, str]:
+        """Resolve book/series-level ``(author_source_key, author_name)``."""
+        del chapters
+        return self.resolve_author_attribution(outline, None)
+
+    def merge_sticky_book_author(
+        self,
+        current: tuple[str, str] | None,
+        outline: ExternalBookOutline,
+        chapters: Sequence[ExternalChapter],
+    ) -> tuple[str, str]:
+        """Preserve the authoritative book author across incremental chapter flushes."""
+        candidate = self.resolve_book_author(outline, chapters)
+        return candidate if current is None else current
 
     def build_external_url(
         self,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import threading
 from collections.abc import Callable
 from contextlib import suppress
@@ -61,43 +60,29 @@ class _CronEntry:
     notify: bool = True
 
 
-def _accepts_notify_kwarg(fn: Callable[..., Any]) -> bool:
-    """Return whether *fn* accepts a ``notify`` keyword argument."""
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD:
-            return True
-        if param.name == "notify" and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            return True
-    return False
-
-
 class CronTicker:
-    """In-memory cron ticker driven by ``scheduled_tasks`` rows."""
+    """In-memory cron ticker driven by ``scheduled_tasks`` rows.
+
+    All synchronous PostgreSQL reads and enqueues execute off the asyncio event loop
+    via ``asyncio.to_thread``.
+    """
 
     def __init__(self, session_factory):
         self._session_factory = session_factory
         self._lock = threading.Lock()
         self._entries: dict[int, _CronEntry] = {}
-        self._enqueue = None
-        self._enqueue_accepts_notify = False
+        self._enqueue: Callable[..., Any] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._reload_event: asyncio.Event | None = None
         self._task: asyncio.Task | None = None
         self._stopped = False
 
-    def start(self, enqueue) -> None:
-        """Load the current cron rows and start the tick loop."""
+    async def start(self, enqueue: Callable[..., Any]) -> None:
+        """Load the current cron rows off-loop and start the tick loop."""
         self._stopped = False
         self._loop = asyncio.get_running_loop()
         self._reload_event = asyncio.Event()
-        self.load_cron_jobs(enqueue)
+        await asyncio.to_thread(self.load_cron_jobs, enqueue)
         self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
@@ -128,7 +113,7 @@ class CronTicker:
         return max(0.0, min(delay, float(CRON_TICK_SECONDS)))
 
     async def _run(self) -> None:
-        """Sleep until next due entry (capped at CRON_TICK_SECONDS), fire due jobs."""
+        """Sleep until next due entry (capped at CRON_TICK_SECONDS), fire due jobs off-loop."""
         while not self._stopped:
             if self._reload_event is not None:
                 self._reload_event.clear()
@@ -142,16 +127,18 @@ class CronTicker:
             if self._stopped:
                 break
             try:
-                self._fire_due(datetime.now(CRON_TIMEZONE))
+                await asyncio.to_thread(self._fire_due, datetime.now(CRON_TIMEZONE))
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.exception("Cron ticker iteration failed.")
 
-    def reload_cron_jobs(self, enqueue, *, now: datetime | None = None) -> None:
+    def reload_cron_jobs(self, enqueue: Callable[..., Any], *, now: datetime | None = None) -> None:
         """Reload all cron entries from the database and wake the sleep loop."""
         self.load_cron_jobs(enqueue, now=now)
         self._signal_reload()
 
-    def load_cron_jobs(self, enqueue, *, now: datetime | None = None) -> None:
+    def load_cron_jobs(self, enqueue: Callable[..., Any], *, now: datetime | None = None) -> None:
         """Read ``scheduled_tasks`` and rebuild the in-memory entry map."""
         if now is None:
             now = datetime.now(CRON_TIMEZONE)
@@ -165,7 +152,6 @@ class CronTicker:
                 logger.exception("Failed to load scheduled tasks from database.")
                 return
 
-        accepts_notify = _accepts_notify_kwarg(enqueue)
         with self._lock:
             entries: dict[int, _CronEntry] = {}
             for task in tasks:
@@ -214,14 +200,12 @@ class CronTicker:
 
             self._entries = entries
             self._enqueue = enqueue
-            self._enqueue_accepts_notify = accepts_notify
 
     def _fire_due(self, now: datetime) -> None:
         """Enqueue every entry due at *now* and advance its next run."""
         to_enqueue: list[tuple[int, str, str, dict, bool]] = []
         with self._lock:
             enqueue = self._enqueue
-            accepts_notify = self._enqueue_accepts_notify
             for entry in self._entries.values():
                 while entry.next_run <= now:
                     late = (now - entry.next_run).total_seconds()
@@ -255,10 +239,7 @@ class CronTicker:
             return
         for scheduled_id, display_name, func_name, params, notify in to_enqueue:
             try:
-                if accepts_notify:
-                    enqueue(display_name, func_name, params=params, notify=notify)
-                else:
-                    enqueue(display_name, func_name, params=params)
+                enqueue(display_name, func_name, params=params, notify=notify)
             except Exception:
                 logger.exception(
                     "Failed to enqueue cron task '{}' (id={}).",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -14,11 +15,22 @@ from copixiv.storage.atomic import resolve_within_root
 EXPORT_FILE_PREFIX = "batch_export_"
 
 
+class CleanupCancelledError(RuntimeError):
+    """Raised inside worker threads when cooperative ``cancel_event`` is triggered."""
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise CleanupCancelledError("Orphan cleanup cancelled")
+
+
 def collect_orphan_files(
     root: Path,
     known_paths: set[Path],
     min_age_days: int,
     now: float | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> list[tuple[Path, int]]:
     """Walk *root* and return ``[(path, size_bytes), ...]`` not present in *known_paths*.
 
@@ -32,6 +44,7 @@ def collect_orphan_files(
 
     stack: list[Path] = [resolved_root]
     while stack:
+        _check_cancelled(cancel_event)
         current_dir = stack.pop()
         try:
             with os.scandir(current_dir) as it:
@@ -77,11 +90,16 @@ def collect_orphan_files(
     return orphans
 
 
-def unlink_files(files: Sequence[tuple[Path, int]]) -> tuple[int, int]:
+def unlink_files(
+    files: Sequence[tuple[Path, int]],
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, int]:
     """Delete *files*; return ``(deleted_count, freed_bytes)``."""
     deleted = 0
     freed = 0
     for path, size in files:
+        _check_cancelled(cancel_event)
         try:
             path.unlink()
         except OSError as exc:
@@ -107,6 +125,7 @@ def collect_empty_dirs(
     min_age_days: int = 7,
     now: float | None = None,
     assumed_deleted: Iterable[Path] = (),
+    cancel_event: threading.Event | None = None,
 ) -> list[Path]:
     """Return removable empty directories under *root* ordered deepest-first."""
     resolved_root = root.resolve()
@@ -121,6 +140,7 @@ def collect_empty_dirs(
     scanned: dict[Path, _DirScanInfo] = {}
     stack: list[Path] = [resolved_root]
     while stack:
+        _check_cancelled(cancel_event)
         current_dir = stack.pop()
         if current_dir in scanned:
             continue
@@ -195,6 +215,7 @@ def remove_empty_dirs(
     *,
     root: Path,
     protected_top_dirs: Iterable[str] = (),
+    cancel_event: threading.Event | None = None,
 ) -> int:
     """Remove empty directories in *dirs* deepest-first, guarding *root* and top-level source dirs."""
     resolved_root = root.resolve()
@@ -202,6 +223,7 @@ def remove_empty_dirs(
     removed = 0
 
     for candidate in sorted({d.resolve() for d in dirs}, key=lambda p: (-len(p.parts), str(p))):
+        _check_cancelled(cancel_event)
         if candidate == resolved_root:
             continue
         if resolve_within_root(candidate, resolved_root) is None:
@@ -223,6 +245,7 @@ def remove_empty_dirs(
 
 __all__ = [
     "EXPORT_FILE_PREFIX",
+    "CleanupCancelledError",
     "collect_empty_dirs",
     "collect_orphan_files",
     "remove_empty_dirs",

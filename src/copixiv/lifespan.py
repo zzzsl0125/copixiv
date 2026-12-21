@@ -92,12 +92,11 @@ def create_lifespan(
             http_manager = SourceHttpManager(proxy_url)
             stack.push_async_callback(http_manager.aclose)
 
-            shared_http_client = http_manager.get_global_client()
-
             account_pool = AccountPool(
                 http_client=http_manager.get_client(SOURCE_PIXIV),
                 min_interval=config.pixiv_client.min_interval,
                 cooling_duration=config.pixiv_client.cooling_duration,
+                http_client_borrower=lambda: http_manager.borrow(SOURCE_PIXIV),
             )
             client = PixivClient(
                 account_pool=account_pool,
@@ -119,6 +118,7 @@ def create_lifespan(
                 ]
             )
             source_service = SourceService(sf, source_registry, http_manager, config)
+            account_pool.set_on_invalid(source_service.mark_pixiv_token_invalid)
             await asyncio.to_thread(source_service.bootstrap)
             await http_manager.aclose_retired()
 
@@ -126,9 +126,8 @@ def create_lifespan(
 
             file_storage = FileStorage(config.download_dir)
             epub_builder = EpubBuilder()
-            raw_image_downloader = http_manager.get_image_downloader(SOURCE_PIXIV)
             image_downloader = NovelAssetPipeline(
-                raw_image_downloader,
+                None,
                 epub_builder=epub_builder,
                 download_root=file_storage.download_dir,
                 http_manager=http_manager,
@@ -175,7 +174,6 @@ def create_lifespan(
             app.state.account_pool = account_pool
             app.state.task_manager = task_manager
             app.state.query_engine = query_engine
-            app.state.http_client = shared_http_client
             app.state.engine = owned_engine
             app.state.source_registry = source_registry
             app.state.source_service = source_service

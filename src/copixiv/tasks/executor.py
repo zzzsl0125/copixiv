@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import math
+import threading
 import time
 import traceback
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -43,6 +44,7 @@ class TaskContext:
     source_registry: Any = None
     source_service: Any = None
     http_manager: Any = None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
 
     def child_uow(self) -> SqlUnitOfWork:
         """Return a fresh UnitOfWork sharing the process session factory."""
@@ -241,6 +243,8 @@ class TaskExecutor:
         notifier,
         notify: bool | None = None,
         is_user_cancelled: Callable[[int], bool] | None = None,
+        cancel_event: threading.Event | None = None,
+        already_running: bool = False,
     ) -> None:
         """Execute a task, record history, and send notifications."""
         name = spec.name
@@ -253,6 +257,8 @@ class TaskExecutor:
             notifier=notifier,
             notify=notify,
             is_user_cancelled=is_user_cancelled,
+            cancel_event=cancel_event,
+            already_running=already_running,
         )
 
     async def _run_inner(
@@ -265,6 +271,8 @@ class TaskExecutor:
         notifier,
         notify: bool | None = None,
         is_user_cancelled: Callable[[int], bool] | None = None,
+        cancel_event: threading.Event | None = None,
+        already_running: bool = False,
     ) -> None:
         """Body of the task lifecycle — status tracking + execution."""
         name = spec.name
@@ -273,12 +281,14 @@ class TaskExecutor:
         error_msg: str | None = None
         result_val: Any = None
         effective_timeout: float | None = spec.timeout if spec.timeout is not None else self.TIMEOUT_SECONDS
+        active_cancel_event = cancel_event if cancel_event is not None else threading.Event()
 
-        await recorder.update(task_id, "running")
+        if not already_running:
+            await recorder.update(task_id, "running")
 
         with capture_logs(task_id=task_id) as get_logs:
             try:
-                ctx = self._build_context(task_id)
+                ctx = self._build_context(task_id, cancel_event=active_cancel_event)
                 args_obj = spec.args_model.model_validate(params) if spec.args_model is not None else None
                 effective_timeout = await self._resolve_timeout(spec, args_obj, ctx)
                 result_val = await self._run_with_timeout(spec, args_obj, ctx, effective_timeout)
@@ -290,6 +300,7 @@ class TaskExecutor:
                 )
 
             except TimeoutError:
+                active_cancel_event.set()
                 status = "failed"
                 error_msg = (
                     f"Task timed out after {effective_timeout:g}s"
@@ -298,6 +309,7 @@ class TaskExecutor:
                 )
                 logger.error("Task '{}' (id={}) timed out.", name, task_id)
             except asyncio.CancelledError:
+                active_cancel_event.set()
                 duration = time.time() - start_time
                 user_cancelled = is_user_cancelled(task_id) if is_user_cancelled is not None else False
                 cancel_status = "cancelled" if user_cancelled else "interrupted"
@@ -363,7 +375,12 @@ class TaskExecutor:
                 result=result,
             )
 
-    def _build_context(self, task_id: int) -> TaskContext:
+    def _build_context(
+        self,
+        task_id: int,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> TaskContext:
         """Assemble the TaskContext for one run."""
         return TaskContext(
             uow=SqlUnitOfWork(self._session_factory),
@@ -371,11 +388,13 @@ class TaskExecutor:
             client=self._deps.get("client"),
             file_storage=self._deps.get("file_storage"),
             image_downloader=self._deps.get("image_downloader"),
-            backup_dir=self._deps.get("backup_dir", "backups"),
+            backup_dir=self._deps.get("backup_dir", "./runtime/backups"),
+            exports_dir=self._deps.get("exports_dir", "./runtime/exports"),
             task_id=task_id,
             source_registry=self._deps.get("source_registry"),
             source_service=self._deps.get("source_service"),
             http_manager=self._deps.get("http_manager"),
+            cancel_event=cancel_event if cancel_event is not None else threading.Event(),
         )
 
     def _resolve_default_timeout(self) -> float | None:

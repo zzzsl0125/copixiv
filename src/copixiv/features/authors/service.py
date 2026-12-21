@@ -230,7 +230,7 @@ async def delete_author(
         )
         plugin = registry.get(src) if registry is not None else None
         if (plugin is None and registry is None and src == SOURCE_PIXIV and client is not None) or (
-            isinstance(plugin, PixivSourcePlugin) and plugin._client is None and client is not None
+            isinstance(plugin, PixivSourcePlugin) and not plugin.has_client and client is not None
         ):
             plugin = PixivSourcePlugin(client=client)
         if plugin is not None and src_key:

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import time
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -76,9 +77,14 @@ class PixivAccount:
         http_client: httpx.AsyncClient,
         min_interval: float = 2.0,
         cooling_duration: float = 120.0,
+        *,
+        on_invalid: Callable[[str], Any] | None = None,
+        http_client_borrower: Callable[[], AbstractAsyncContextManager[httpx.AsyncClient]] | None = None,
     ):
         self.token_info = token_info
         self._http_client = http_client
+        self._on_invalid = on_invalid
+        self._http_client_borrower = http_client_borrower
 
         self.status = AccountStatus.INACTIVE
         self.username = token_info.username
@@ -126,6 +132,25 @@ class PixivAccount:
 
     # -- actions -------------------------------------------------------------
 
+    @asynccontextmanager
+    async def _borrow_http_client(self):
+        if self._http_client_borrower is not None:
+            async with self._http_client_borrower() as client:
+                yield client
+        else:
+            yield self._http_client
+
+    async def _mark_invalid_and_persist(self) -> None:
+        self.status = AccountStatus.INVALID
+        self.token_info.valid = False
+        self._access_token = None
+        cb = self._on_invalid
+        if cb is not None:
+            try:
+                await asyncio.to_thread(cb, self.token_info.token)
+            except Exception:
+                logger.exception(f"{self} 持久化账号失效状态失败")
+
     def start_cooldown(self, duration: float | None = None) -> None:
         self._cooldown_until = time.monotonic() + (self.cooling_duration if duration is None else duration)
 
@@ -163,16 +188,16 @@ class PixivAccount:
                 "refresh_token": self.token_info.token,
             }
 
-            resp = await self._http_client.post(
-                PIXIV_AUTH_URL,
-                headers=headers,
-                data=data,
-                timeout=30.0,
-            )
+            async with self._borrow_http_client() as http_client:
+                resp = await http_client.post(
+                    PIXIV_AUTH_URL,
+                    headers=headers,
+                    data=data,
+                    timeout=30.0,
+                )
 
             if resp.status_code in (400, 401):
-                self.status = AccountStatus.INVALID
-                self._access_token = None
+                await self._mark_invalid_and_persist()
                 raise AccountInvalidError(str(self))
             if resp.status_code == 429:
                 wait = parse_retry_after(
@@ -196,7 +221,11 @@ class PixivAccount:
                 ) from exc
 
             if isinstance(payload, dict) and "error" in payload:
-                self._raise_for_error_body(payload)
+                try:
+                    self._raise_for_error_body(payload)
+                except AccountInvalidError:
+                    await self._mark_invalid_and_persist()
+                    raise
 
             token_block = (
                 payload["response"]
@@ -205,8 +234,7 @@ class PixivAccount:
             )
             access_token = token_block.get("access_token") if isinstance(token_block, dict) else None
             if not access_token:
-                self.status = AccountStatus.INVALID
-                self._access_token = None
+                await self._mark_invalid_and_persist()
                 raise AccountInvalidError(str(self))
 
             self._access_token = str(access_token)
@@ -266,14 +294,15 @@ class PixivAccount:
             **PIXIV_API_HEADERS,
             "Authorization": f"Bearer {self._access_token}",
         }
-        resp = await self._http_client.request(
-            method,
-            url,
-            headers=headers,
-            params=params,
-            data=data,
-            timeout=30.0,
-        )
+        async with self._borrow_http_client() as http_client:
+            resp = await http_client.request(
+                method,
+                url,
+                headers=headers,
+                params=params,
+                data=data,
+                timeout=30.0,
+            )
         self._last_call_end = time.monotonic()
 
         if resp.status_code == 429:
@@ -356,7 +385,11 @@ class PixivAccount:
                 )
                 if still_reauth:
                     if retry_payload and "error" in retry_payload:
-                        self._raise_for_error_body(retry_payload)
+                        try:
+                            self._raise_for_error_body(retry_payload)
+                        except AccountInvalidError:
+                            await self._mark_invalid_and_persist()
+                            raise
                     raise PixivApiError(
                         f"HTTP 401 for {method} {url}",
                         status_code=401,

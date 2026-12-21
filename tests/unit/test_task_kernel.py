@@ -170,7 +170,14 @@ def test_cron_next_occurrence_and_fire_due(monkeypatch: pytest.MonkeyPatch):
 
     fired: list[tuple[str, str, dict | None]] = []
 
-    def _enqueue(display_name: str, func_name: str, params: dict | None = None) -> None:
+    def _enqueue(
+        display_name: str,
+        func_name: str,
+        params: dict | None = None,
+        *,
+        notify: bool | None = None,
+    ) -> None:
+        del notify
         fired.append((display_name, func_name, params))
 
     ticker = CronTicker(_FakeSession)

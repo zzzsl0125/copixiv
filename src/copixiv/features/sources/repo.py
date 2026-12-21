@@ -185,6 +185,25 @@ class SQLAlchemySourceRepository:
         self.session.flush()
         return cred
 
+    def mark_credentials_invalid_by_secret(
+        self,
+        source: str,
+        secret_key: str,
+        secret_value: str,
+    ) -> int:
+        """Mark all valid credentials matching ``(source, secret[secret_key] == secret_value)`` invalid."""
+        rows = self.list_credentials(source)
+        now = datetime.now(UTC)
+        updated = 0
+        for cred in rows:
+            if cred.valid and (cred.secret or {}).get(secret_key) == secret_value:
+                cred.valid = False
+                cred.updated_at = now
+                updated += 1
+        if updated:
+            self.session.flush()
+        return updated
+
     def delete_credential(self, cred_id: int) -> bool:
         """Delete one ``source_credential`` row by primary key."""
         return delete_by_id(self.session, models.SourceCredential, cred_id)

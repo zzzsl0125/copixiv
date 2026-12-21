@@ -211,6 +211,11 @@ class PixivSourcePlugin(BaseSourcePlugin):
             ),
         )
 
+    @property
+    def has_client(self) -> bool:
+        """Return whether this plugin instance is bound to a live ``PixivClient``."""
+        return self._client is not None
+
     def parse_ref(self, raw: str, *, allow_bare_id: bool = False) -> ParsedSourceRef | None:
         """Parse a Pixiv novel/series URL, ``pixiv:<id>`` / ``pixiv:series:<id>`` ref, or bare ID."""
         if not raw:

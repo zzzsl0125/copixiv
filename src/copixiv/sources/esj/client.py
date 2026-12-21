@@ -409,13 +409,13 @@ class EsjClient:
         credentials: Sequence[SourceCredentialRecord],
     ) -> str:
         """Fetch raw HTML for an ESJZone book detail page."""
-        client = self._http_manager.get_client(SOURCE_ESJ)
         base_url = resolve_esj_base_url(runtime)
-        _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
-        url = f"{base_url}/detail/{book_id}.html"
-        headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
-        resp = await self._send(client, runtime, "GET", url, headers=headers)
-        return _check_response(resp, url=url)
+        async with self._http_manager.borrow(SOURCE_ESJ) as client:
+            _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
+            url = f"{base_url}/detail/{book_id}.html"
+            headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
+            resp = await self._send(client, runtime, "GET", url, headers=headers)
+            return _check_response(resp, url=url)
 
     async def fetch_list_html(
         self,
@@ -428,14 +428,14 @@ class EsjClient:
     ) -> str:
         """Fetch raw HTML for an ESJZone ``/list-{category}{sort}/`` page."""
         _validate_list_params(category, sort, page)
-        client = self._http_manager.get_client(SOURCE_ESJ)
         base_url = resolve_esj_base_url(runtime)
-        _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
-        suffix = "" if page == 1 else f"{page}.html"
-        url = f"{base_url}/list-{category}{sort}/{suffix}"
-        headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
-        resp = await self._send(client, runtime, "GET", url, headers=headers)
-        return _check_response(resp, url=url)
+        async with self._http_manager.borrow(SOURCE_ESJ) as client:
+            _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
+            suffix = "" if page == 1 else f"{page}.html"
+            url = f"{base_url}/list-{category}{sort}/{suffix}"
+            headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
+            resp = await self._send(client, runtime, "GET", url, headers=headers)
+            return _check_response(resp, url=url)
 
     async def fetch_tag_html(
         self,
@@ -452,14 +452,14 @@ class EsjClient:
         if not cleaned_query:
             raise ValidationError("ESJ 标签/关键词/作者查询不能为空")
         _validate_list_params(category, sort, page)
-        client = self._http_manager.get_client(SOURCE_ESJ)
         base_url = resolve_esj_base_url(runtime)
-        _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
-        encoded = quote(cleaned_query, safe="")
-        url = f"{base_url}/tags-{category}{sort}/{encoded}/{page}.html"
-        headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
-        resp = await self._send(client, runtime, "GET", url, headers=headers)
-        return _check_response(resp, url=url)
+        async with self._http_manager.borrow(SOURCE_ESJ) as client:
+            _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
+            encoded = quote(cleaned_query, safe="")
+            url = f"{base_url}/tags-{category}{sort}/{encoded}/{page}.html"
+            headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
+            resp = await self._send(client, runtime, "GET", url, headers=headers)
+            return _check_response(resp, url=url)
 
     async def fetch_chapter_html(
         self,
@@ -472,67 +472,69 @@ class EsjClient:
         unlock_token_url: str | None = None,
     ) -> str:
         """Fetch raw HTML for an ESJZone chapter, unlocking password protection once if needed."""
-        client = self._http_manager.get_client(SOURCE_ESJ)
         base_url = resolve_esj_base_url(runtime)
-        _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
-        chapter_url = f"{base_url}/forum/{book_id}/{chapter_id}.html"
-        headers = _build_request_headers(base_url, client, cookie_str, request_url=chapter_url)
+        async with self._http_manager.borrow(SOURCE_ESJ) as client:
+            _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
+            chapter_url = f"{base_url}/forum/{book_id}/{chapter_id}.html"
+            headers = _build_request_headers(base_url, client, cookie_str, request_url=chapter_url)
 
-        resp = await self._send(client, runtime, "GET", chapter_url, headers=headers)
-        html = _check_response(resp, url=chapter_url)
-        if not is_password_challenge_html(html):
-            return html
+            resp = await self._send(client, runtime, "GET", chapter_url, headers=headers)
+            html = _check_response(resp, url=chapter_url)
+            if not is_password_challenge_html(html):
+                return html
 
-        pw = resolve_chapter_password(book_id, chapter_id, runtime, password)
-        if pw is None:
-            raise EsjPasswordRequiredError(
-                f"章节 {book_id}/{chapter_id} 需要访问密码，请配置 chapter_passwords 或传入密码"
+            pw = resolve_chapter_password(book_id, chapter_id, runtime, password)
+            if pw is None:
+                raise EsjPasswordRequiredError(
+                    f"章节 {book_id}/{chapter_id} 需要访问密码，请配置 chapter_passwords 或传入密码"
+                )
+
+            # Single unlock attempt guard (max_unlock_attempts=1) prevents infinite loops on HTTP 200 locks.
+            token_url = (
+                urljoin(f"{base_url}/", unlock_token_url)
+                if unlock_token_url
+                else f"{base_url}/forum/{chapter_id}/{book_id}.html"
             )
+            token_headers = _build_request_headers(base_url, client, cookie_str, request_url=token_url)
+            token_resp = await self._send(
+                client,
+                runtime,
+                "POST",
+                token_url,
+                headers=token_headers,
+                data={"plxf": "getAuthToken"},
+            )
+            token_html = _check_response(token_resp, url=token_url)
+            token = extract_jinjing_token(token_html)
+            if not token:
+                raise EsjPasswordRequiredError(
+                    f"章节 {book_id}/{chapter_id} 密码解锁失败：未能提取 JinJing 令牌"
+                )
 
-        # Single unlock attempt guard (max_unlock_attempts=1) prevents infinite loops on HTTP 200 locks.
-        token_url = (
-            urljoin(f"{base_url}/", unlock_token_url)
-            if unlock_token_url
-            else f"{base_url}/forum/{chapter_id}/{book_id}.html"
-        )
-        token_headers = _build_request_headers(base_url, client, cookie_str, request_url=token_url)
-        token_resp = await self._send(
-            client,
-            runtime,
-            "POST",
-            token_url,
-            headers=token_headers,
-            data={"plxf": "getAuthToken"},
-        )
-        token_html = _check_response(token_resp, url=token_url)
-        token = extract_jinjing_token(token_html)
-        if not token:
-            raise EsjPasswordRequiredError(f"章节 {book_id}/{chapter_id} 密码解锁失败：未能提取 JinJing 令牌")
+            pw_url = f"{base_url}/inc/forum_pw.php"
+            pw_headers = _build_request_headers(
+                base_url,
+                client,
+                cookie_str,
+                extra_headers={"authorization": token},
+                request_url=pw_url,
+            )
+            pw_resp = await self._send(
+                client,
+                runtime,
+                "POST",
+                pw_url,
+                headers=pw_headers,
+                data={"pw": pw},
+            )
+            _check_response(pw_resp, url=pw_url)
 
-        pw_url = f"{base_url}/inc/forum_pw.php"
-        pw_headers = _build_request_headers(
-            base_url,
-            client,
-            cookie_str,
-            extra_headers={"authorization": token},
-            request_url=pw_url,
-        )
-        pw_resp = await self._send(
-            client,
-            runtime,
-            "POST",
-            pw_url,
-            headers=pw_headers,
-            data={"pw": pw},
-        )
-        _check_response(pw_resp, url=pw_url)
-
-        refetch_headers = _build_request_headers(base_url, client, cookie_str, request_url=chapter_url)
-        unlocked_resp = await self._send(client, runtime, "GET", chapter_url, headers=refetch_headers)
-        unlocked_html = _check_response(unlocked_resp, url=chapter_url)
-        if is_password_challenge_html(unlocked_html):
-            raise EsjPasswordRequiredError(f"章节 {book_id}/{chapter_id} 密码错误或解锁后仍处于锁定状态")
-        return unlocked_html
+            refetch_headers = _build_request_headers(base_url, client, cookie_str, request_url=chapter_url)
+            unlocked_resp = await self._send(client, runtime, "GET", chapter_url, headers=refetch_headers)
+            unlocked_html = _check_response(unlocked_resp, url=chapter_url)
+            if is_password_challenge_html(unlocked_html):
+                raise EsjPasswordRequiredError(f"章节 {book_id}/{chapter_id} 密码错误或解锁后仍处于锁定状态")
+            return unlocked_html
 
     async def test_connection(
         self,
@@ -540,23 +542,23 @@ class EsjClient:
         credentials: Sequence[SourceCredentialRecord],
     ) -> SourceTestResult:
         """Probe ``GET {base_url}/my/profile`` to verify reachability, WAF status, and login state."""
-        client = self._http_manager.get_client(SOURCE_ESJ)
         base_url = resolve_esj_base_url(runtime)
         profile_url = f"{base_url}/my/profile"
         started = time.monotonic()
         cred: SourceCredentialRecord | None = _select_credential(credentials)
 
         try:
-            cred, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
-            headers = _build_request_headers(base_url, client, cookie_str, request_url=profile_url)
-            resp = await self._send(
-                client,
-                runtime,
-                "GET",
-                profile_url,
-                headers=headers,
-                follow_redirects=False,
-            )
+            async with self._http_manager.borrow(SOURCE_ESJ) as client:
+                cred, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
+                headers = _build_request_headers(base_url, client, cookie_str, request_url=profile_url)
+                resp = await self._send(
+                    client,
+                    runtime,
+                    "GET",
+                    profile_url,
+                    headers=headers,
+                    follow_redirects=False,
+                )
             latency_ms = max(0, round((time.monotonic() - started) * 1000))
 
             if resp.status_code in (301, 302, 303, 307, 308):

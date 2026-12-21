@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from copixiv.core.exceptions import (
     DomainError,
     NotFoundError,
+    SourceChallengeError,
     ValidationError,
 )
 from copixiv.log import logger
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
 _DOMAIN_HTTP_STATUS = (
     (NotFoundError, 404),
     (ValidationError, 400),
+    (SourceChallengeError, 503),
 )
 
 

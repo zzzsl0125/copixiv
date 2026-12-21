@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -136,15 +137,28 @@ class _TagFrame:
     id_: str
 
 
-def is_esj_host(hostname: str | None) -> bool:
-    """Return ``True`` when *hostname* belongs to an official ESJZone domain."""
+def is_esj_host(hostname: str | None, *, extra_hosts: Iterable[str] = ()) -> bool:
+    """Return ``True`` when *hostname* belongs to an official or configured ESJZone domain."""
     if not hostname:
         return False
     host = hostname.lower().rstrip(".")
-    return any(host == domain or host.endswith(f".{domain}") for domain in _ESJ_BASE_DOMAINS)
+    if any(host == domain or host.endswith(f".{domain}") for domain in _ESJ_BASE_DOMAINS):
+        return True
+    for raw_extra in extra_hosts:
+        extra = raw_extra.lower().rstrip(".")
+        if extra and host == extra:
+            return True
+    return False
 
 
-def _book_ref(book_id: str) -> ParsedSourceRef | None:
+def _canonical_base_url(base_url: str | None) -> str:
+    if not base_url:
+        return DEFAULT_ESJ_BASE_URL
+    cleaned = base_url.strip().rstrip("/")
+    return cleaned or DEFAULT_ESJ_BASE_URL
+
+
+def _book_ref(book_id: str, *, base_url: str = DEFAULT_ESJ_BASE_URL) -> ParsedSourceRef | None:
     if int(book_id) <= 0:
         return None
     return ParsedSourceRef(
@@ -152,11 +166,16 @@ def _book_ref(book_id: str) -> ParsedSourceRef | None:
         kind="book",
         series_key=book_id,
         chapter_key=None,
-        normalized_ref=f"{DEFAULT_ESJ_BASE_URL}/detail/{book_id}.html",
+        normalized_ref=f"{base_url}/detail/{book_id}.html",
     )
 
 
-def _chapter_ref(book_id: str, chapter_id: str) -> ParsedSourceRef | None:
+def _chapter_ref(
+    book_id: str,
+    chapter_id: str,
+    *,
+    base_url: str = DEFAULT_ESJ_BASE_URL,
+) -> ParsedSourceRef | None:
     if int(book_id) <= 0 or int(chapter_id) <= 0:
         return None
     return ParsedSourceRef(
@@ -164,38 +183,53 @@ def _chapter_ref(book_id: str, chapter_id: str) -> ParsedSourceRef | None:
         kind="chapter",
         series_key=book_id,
         chapter_key=chapter_id,
-        normalized_ref=f"{DEFAULT_ESJ_BASE_URL}/forum/{book_id}/{chapter_id}.html",
+        normalized_ref=f"{base_url}/forum/{book_id}/{chapter_id}.html",
     )
 
 
-def parse_esj_ref(raw: str, *, allow_bare_id: bool = False) -> ParsedSourceRef | None:
-    """Parse an ESJZone book/chapter URL, ``esj:`` ref, or bare ID when allowed."""
+def parse_esj_ref(
+    raw: str,
+    *,
+    allow_bare_id: bool = False,
+    base_url: str | None = None,
+) -> ParsedSourceRef | None:
+    """Parse an ESJZone book/chapter URL (official or configured mirror), ``esj:`` ref, or bare ID."""
     if not raw:
         return None
     cleaned = raw.strip()
     if not cleaned:
         return None
 
+    canonical_base = _canonical_base_url(base_url)
+    extra_hosts: tuple[str, ...] = ()
+    if base_url:
+        configured_host = urlparse(canonical_base).hostname
+        if configured_host:
+            extra_hosts = (configured_host,)
+
     if match := _ESJ_PREFIX_BOOK_RE.match(cleaned):
-        return _book_ref(match.group(1))
+        return _book_ref(match.group(1), base_url=canonical_base)
     if match := _ESJ_PREFIX_CHAPTER_RE.match(cleaned):
-        return _chapter_ref(match.group(1), match.group(2))
+        return _chapter_ref(match.group(1), match.group(2), base_url=canonical_base)
 
     if allow_bare_id:
         if match := _BARE_BOOK_RE.match(cleaned):
-            return _book_ref(match.group(1))
+            return _book_ref(match.group(1), base_url=canonical_base)
         if match := _BARE_CHAPTER_RE.match(cleaned):
-            return _chapter_ref(match.group(1), match.group(2))
+            return _chapter_ref(match.group(1), match.group(2), base_url=canonical_base)
 
     parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in ("http", "https") or not is_esj_host(parsed.hostname):
+    if parsed.scheme.lower() not in ("http", "https") or not is_esj_host(
+        parsed.hostname,
+        extra_hosts=extra_hosts,
+    ):
         return None
 
     path = parsed.path.rstrip("/")
     if match := _DETAIL_PATH_RE.match(path):
-        return _book_ref(match.group(1))
+        return _book_ref(match.group(1), base_url=canonical_base)
     if match := _CHAPTER_PATH_RE.match(path):
-        return _chapter_ref(match.group(1), match.group(2))
+        return _chapter_ref(match.group(1), match.group(2), base_url=canonical_base)
 
     return None
 

@@ -96,6 +96,47 @@ class SQLAlchemyTaskRepository:
             return None
         return row.status, row.task_func, row.arguments
 
+    def claim_next_pending(
+        self,
+        task_funcs: Sequence[str] | None = None,
+        exclude_funcs: Sequence[str] | None = None,
+    ) -> tuple[int, str, str | None, dict[str, Any] | None, bool | None] | None:
+        """Atomically claim the oldest pending row (``pending -> running``) for one lane.
+
+        Uses ``FOR UPDATE SKIP LOCKED`` + ``WHERE status = 'pending'`` CAS so concurrent
+        ``cancel_pending`` can never race with worker pickup.
+        """
+        subq = (
+            select(models.TaskHistory.id)
+            .where(models.TaskHistory.status == "pending")
+            .order_by(models.TaskHistory.id)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        if task_funcs is not None:
+            subq = subq.where(models.TaskHistory.task_func.in_(task_funcs))
+        if exclude_funcs:
+            subq = subq.where(models.TaskHistory.task_func.not_in(exclude_funcs))
+
+        row = self.session.execute(
+            update(models.TaskHistory)
+            .where(
+                models.TaskHistory.id == subq.scalar_subquery(),
+                models.TaskHistory.status == "pending",
+            )
+            .values(status="running")
+            .returning(
+                models.TaskHistory.id,
+                models.TaskHistory.name,
+                models.TaskHistory.task_func,
+                models.TaskHistory.arguments,
+                models.TaskHistory.notify,
+            )
+        ).one_or_none()
+        if row is None:
+            return None
+        return (int(row[0]), str(row[1]), row[2], row[3], row[4])
+
     def get_next_pending(
         self,
         task_funcs: Sequence[str] | None = None,

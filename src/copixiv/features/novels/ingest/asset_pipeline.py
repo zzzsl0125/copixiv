@@ -262,26 +262,35 @@ class NovelAssetPipeline:
         if not jobs:
             return None, {}
 
-        downloader = self._select_downloader(novel.source)
-        if downloader is None:
-            return None, {}
         headers = self._image_headers if novel.source == SOURCE_PIXIV else None
-
         paths = [
             tmp_dir / f"{idx:04d}_{asset_id}{_image_suffix(url)}"
             for idx, (_kind, asset_id, url) in enumerate(jobs)
         ]
-        results = await asyncio.gather(
-            *[
-                downloader.download_image(
-                    url,
-                    path,
-                    headers=headers,
-                    root=tmp_dir,
+
+        async def _run_downloads(downloader: ImageDownloader) -> list[bool]:
+            return list(
+                await asyncio.gather(
+                    *[
+                        downloader.download_image(
+                            url,
+                            path,
+                            headers=headers,
+                            root=tmp_dir,
+                        )
+                        for (_kind, _aid, url), path in zip(jobs, paths, strict=True)
+                    ]
                 )
-                for (_kind, _aid, url), path in zip(jobs, paths, strict=True)
-            ]
-        )
+            )
+
+        if self._http_manager is not None and hasattr(self._http_manager, "borrow_image_downloader"):
+            async with self._http_manager.borrow_image_downloader(novel.source) as downloader:
+                results = await _run_downloads(downloader)
+        else:
+            downloader = self._select_downloader(novel.source)
+            if downloader is None:
+                return None, {}
+            results = await _run_downloads(downloader)
 
         cover_path: Path | None = None
         image_map: dict[str, Path] = {}

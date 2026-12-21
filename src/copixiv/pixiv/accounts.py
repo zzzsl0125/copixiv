@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar, Token
+from typing import Any
 
 import httpx
 
@@ -35,13 +38,25 @@ class AccountPool:
         http_client: httpx.AsyncClient,
         min_interval: float = 2.0,
         cooling_duration: float = 120.0,
+        *,
+        on_invalid: Callable[[str], Any] | None = None,
+        http_client_borrower: Callable[[], AbstractAsyncContextManager[httpx.AsyncClient]] | None = None,
     ):
         self._accounts: list[PixivAccount] = []
         self._lock = threading.Lock()
         self._http_client = http_client
         self._min_interval = min_interval
         self._cooling_duration = cooling_duration
+        self._on_invalid = on_invalid
+        self._http_client_borrower = http_client_borrower
         self._strategy: ContextVar[AccountStrategy | None] = ContextVar("strategy", default=None)
+
+    def set_on_invalid(self, callback: Callable[[str], Any] | None) -> None:
+        """Register callback invoked when an account's refresh token fails OAuth with 400/401."""
+        with self._lock:
+            self._on_invalid = callback
+            for acc in self._accounts:
+                acc._on_invalid = callback
 
     def add_account(self, account: PixivAccount) -> None:
         with self._lock:
@@ -116,6 +131,8 @@ class AccountPool:
                             http_client=self._http_client,
                             min_interval=self._min_interval,
                             cooling_duration=self._cooling_duration,
+                            on_invalid=self._on_invalid,
+                            http_client_borrower=self._http_client_borrower,
                         )
                     )
             self._accounts = rebuilt

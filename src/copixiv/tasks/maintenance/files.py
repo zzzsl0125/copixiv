@@ -15,6 +15,7 @@ from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.log import logger
 from copixiv.storage.orphan_cleanup import (
     EXPORT_FILE_PREFIX,
+    CleanupCancelledError,
     collect_empty_dirs,
     collect_orphan_files,
     remove_empty_dirs,
@@ -70,18 +71,24 @@ async def prune_orphan_files(
             known_paths.add(formats.sibling_path(resolved, formats.EPUB))
 
     now = time.time()
-    orphans = await asyncio.to_thread(
-        collect_orphan_files,
-        root,
-        known_paths,
-        args.min_age_days,
-        now,
-    )
+    try:
+        orphans = await asyncio.to_thread(
+            collect_orphan_files,
+            root,
+            known_paths,
+            args.min_age_days,
+            now,
+            cancel_event=ctx.cancel_event,
+        )
+    except CleanupCancelledError as exc:
+        raise asyncio.CancelledError from exc
     if ctx.exports_dir:
         exports_path = Path(ctx.exports_dir)
         if exports_path.is_dir():
             min_age_seconds = args.min_age_days * 86400
             for entry in exports_path.glob(f"{EXPORT_FILE_PREFIX}*.zip"):
+                if ctx.cancel_event.is_set():
+                    raise asyncio.CancelledError
                 try:
                     st = entry.stat()
                 except OSError:
@@ -92,14 +99,18 @@ async def prune_orphan_files(
     if ctx.source_registry is not None:
         protected_top_dirs.update(formats.source_subdir(s) for s in ctx.source_registry.sources())
 
-    empty_dirs = await asyncio.to_thread(
-        collect_empty_dirs,
-        root,
-        protected_top_dirs=protected_top_dirs,
-        min_age_days=args.min_age_days,
-        now=now,
-        assumed_deleted=[path for path, _size in orphans],
-    )
+    try:
+        empty_dirs = await asyncio.to_thread(
+            collect_empty_dirs,
+            root,
+            protected_top_dirs=protected_top_dirs,
+            min_age_days=args.min_age_days,
+            now=now,
+            assumed_deleted=[path for path, _size in orphans],
+            cancel_event=ctx.cancel_event,
+        )
+    except CleanupCancelledError as exc:
+        raise asyncio.CancelledError from exc
     total_bytes = sum(size for _path, size in orphans)
     size_mb = total_bytes / (1024 * 1024)
 
@@ -131,16 +142,21 @@ async def prune_orphan_files(
             )
         )
 
-    deleted, freed = await asyncio.to_thread(
-        unlink_files,
-        orphans,
-    )
-    removed_dirs = await asyncio.to_thread(
-        remove_empty_dirs,
-        empty_dirs,
-        root=root,
-        protected_top_dirs=protected_top_dirs,
-    )
+    try:
+        deleted, freed = await asyncio.to_thread(
+            unlink_files,
+            orphans,
+            cancel_event=ctx.cancel_event,
+        )
+        removed_dirs = await asyncio.to_thread(
+            remove_empty_dirs,
+            empty_dirs,
+            root=root,
+            protected_top_dirs=protected_top_dirs,
+            cancel_event=ctx.cancel_event,
+        )
+    except CleanupCancelledError as exc:
+        raise asyncio.CancelledError from exc
     logger.info(
         f"prune_orphan_files: 删除 {deleted}/{len(orphans)} 个孤儿文件，"
         f"释放 {freed / (1024 * 1024):.1f} MB，清理 {removed_dirs}/{len(empty_dirs)} 个空目录"

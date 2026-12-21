@@ -1130,6 +1130,55 @@ class SQLAlchemyNovelReadRepository:
         chapters = self.get_series_chapters(series_id)
         return series_meta, chapters
 
+    def get_series_book_bundles(
+        self,
+        series_ids: Sequence[int],
+    ) -> dict[int, tuple[dict[str, Any] | None, list[StoredNovel]]]:
+        """Batch-fetch ``{series_id: (series_meta, ordered_chapters)}`` in 2 queries (no N+1)."""
+        unique_sids = list(dict.fromkeys(int(sid) for sid in series_ids))
+        if not unique_sids:
+            return {}
+
+        srows = self.session.execute(
+            select(models.Series, models.Author.author_name)
+            .outerjoin(models.Author, models.Author.author_id == models.Series.author_id)
+            .where(models.Series.series_id == any_(cast(Any, unique_sids)))
+        ).all()
+        meta_by_sid: dict[int, dict[str, Any]] = {}
+        for s_obj, author_name in srows:
+            sid = int(s_obj.series_id)
+            meta_by_sid[sid] = {
+                "series_id": sid,
+                "series_name": s_obj.series_name,
+                "source": str(s_obj.source),
+                "source_key": str(s_obj.source_key) if s_obj.source_key else None,
+                "author_id": int(s_obj.author_id) if s_obj.author_id is not None else None,
+                "author_name": author_name,
+            }
+
+        crows = self.session.execute(
+            _novel_with_names_select()
+            .where(models.Novel.series_id == any_(cast(Any, unique_sids)))
+            .order_by(
+                models.Novel.series_id.asc(),
+                models.Novel.series_index.asc().nulls_last(),
+                models.Novel.id.asc(),
+            )
+        ).all()
+        chapters_by_sid: dict[int, list[StoredNovel]] = {sid: [] for sid in unique_sids}
+        for obj, author_name, series_name, is_sf in crows:
+            if obj.series_id is not None:
+                chapters_by_sid.setdefault(int(obj.series_id), []).append(
+                    _novel_from_orm(
+                        obj,
+                        author_name=author_name,
+                        series_name=series_name,
+                        is_special_follow=bool(is_sf),
+                    )
+                )
+
+        return {sid: (meta_by_sid.get(sid), chapters_by_sid.get(sid, [])) for sid in unique_sids}
+
     def get_series_sources(self, series_ids: Iterable[int]) -> dict[int, str]:
         """Return ``{series_id: source}`` for each existing series in *series_ids*."""
         unique_sids = sorted({int(sid) for sid in series_ids})

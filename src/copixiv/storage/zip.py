@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import posixpath
 import tempfile
+import threading
 import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -81,6 +82,10 @@ def zip_entry_path(
     return _format_arcname(novel, actual_fmt, template)
 
 
+class ExportCancelledError(RuntimeError):
+    """Raised inside worker threads when cooperative ``cancel_event`` is triggered."""
+
+
 def _write_zip_entries(
     zf: zipfile.ZipFile,
     novels: Sequence[Any],
@@ -88,6 +93,7 @@ def _write_zip_entries(
     template: NovelNamingTemplate,
     progress: Callable[[int, int], None] | None,
     resolved_root: Path | None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[int, list[str]]:
     """Write matching novel files and synthesized series files into an open :class:`zipfile.ZipFile`."""
     added_count = 0
@@ -96,6 +102,8 @@ def _write_zip_entries(
     with tempfile.TemporaryDirectory(prefix="copixiv-zip-series-") as tmp_dir:
         tmp_dir_path = Path(tmp_dir)
         for index, item in enumerate(novels, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ExportCancelledError("Batch export cancelled")
             actual_fmt = formats.preferred_format(
                 format_mode,
                 epub_ready=bool(item.has_epub),
@@ -105,11 +113,25 @@ def _write_zip_entries(
                 series_out = tmp_dir_path / f"series_{index}_{item.id}{formats.suffix_for(actual_fmt)}"
                 try:
                     if actual_fmt == formats.EPUB:
-                        write_series_epub(item.spec, series_out, download_root=resolved_root)
+                        write_series_epub(
+                            item.spec,
+                            series_out,
+                            download_root=resolved_root,
+                            cancel_event=cancel_event,
+                        )
                     else:
-                        write_series_txt(item.spec, series_out, download_root=resolved_root)
+                        write_series_txt(
+                            item.spec,
+                            series_out,
+                            download_root=resolved_root,
+                            cancel_event=cancel_event,
+                        )
                 except FileNotFoundError:
                     missing_ids.append(f"series:{item.id}")
+                except RuntimeError as exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ExportCancelledError("Batch export cancelled") from exc
+                    raise
                 else:
                     arcname = _format_arcname(item, actual_fmt, template)
                     compress_type = zipfile.ZIP_STORED if actual_fmt == formats.EPUB else zipfile.ZIP_DEFLATED
@@ -159,6 +181,7 @@ def build_batch_zip_to_file(
     progress: Callable[[int, int], None] | None = None,
     *,
     download_root: str | Path | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[int, int, list[str]]:
     """Build a batch ZIP directly to *target_path* via :func:`atomic_write`.
 
@@ -181,6 +204,7 @@ def build_batch_zip_to_file(
                     template,
                     progress,
                     resolved_root,
+                    cancel_event=cancel_event,
                 )
             if added_count == 0:
                 raise _EmptyZipError

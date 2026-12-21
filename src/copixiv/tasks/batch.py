@@ -25,7 +25,7 @@ from copixiv.features.system.service import resolve_export_retention_hours
 from copixiv.log import logger
 from copixiv.storage.epub.builder import SeriesBookSpec, SeriesChapterSource
 from copixiv.storage.orphan_cleanup import EXPORT_FILE_PREFIX
-from copixiv.storage.zip import SeriesExportEntry, build_batch_zip_to_file
+from copixiv.storage.zip import ExportCancelledError, SeriesExportEntry, build_batch_zip_to_file
 from copixiv.tasks.executor import TaskContext
 from copixiv.tasks.registry import register
 
@@ -117,16 +117,20 @@ async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
                 seen_series.add(novel.series_id)
                 ordered_series_ids.append(novel.series_id)
 
-        for sid in ordered_series_ids:
+        for i in range(0, len(ordered_series_ids), BATCH_ID_CHUNK_SIZE):
+            if ctx.cancel_event.is_set():
+                raise asyncio.CancelledError
+            sid_chunk = ordered_series_ids[i : i + BATCH_ID_CHUNK_SIZE]
 
-            def _read_series(uw, sid: int = sid):
-                return SQLAlchemyNovelRepository(uw.session).get_series_book_bundle(sid)
+            def _read_series_chunk(uw, chunk: list[int] = sid_chunk):
+                return SQLAlchemyNovelRepository(uw.session).get_series_book_bundles(chunk)
 
-            series_meta, chapters = await read_transaction(ctx.uow, _read_series)
-            if not chapters:
-                continue
-            export_items.append(_build_series_export_entry(sid, series_meta, chapters))
-        export_items = [*export_items]  # merged books already populated above
+            bundles = await read_transaction(ctx.uow, _read_series_chunk)
+            for sid in sid_chunk:
+                series_meta, chapters = bundles.get(sid, (None, []))
+                if not chapters:
+                    continue
+                export_items.append(_build_series_export_entry(sid, series_meta, chapters))
         total = len(export_items)
     else:
         export_items = list(novels)
@@ -167,7 +171,10 @@ async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
                 args.naming_template,
                 on_progress,
                 download_root=download_root,
+                cancel_event=ctx.cancel_event,
             )
+        except ExportCancelledError as exc:
+            raise asyncio.CancelledError from exc
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
     finally:

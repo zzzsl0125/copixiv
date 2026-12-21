@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -118,76 +117,47 @@ def _normalize_utc_datetime(value: datetime | None) -> datetime | None:
 
 
 def _resolve_author_attribution(
+    plugin: Any,
     outline: ExternalBookOutline,
     chapter: ExternalChapter | None = None,
 ) -> tuple[str, str]:
-    """Resolve ``(author_source_key, author_name)`` from outline + optional chapter poster."""
-    extra_name = outline.extra.get("author_name")
-    detail_name = (
-        extra_name.strip()
-        if isinstance(extra_name, str) and extra_name.strip()
-        else (outline.author.name.strip() if outline.author and outline.author.name else "")
-    )
-
-    if "is_original" in outline.extra:
-        is_original = bool(outline.extra.get("is_original"))
-        poster_uid: str | None = None
-        poster_name = ""
-        if chapter is not None and chapter.author is not None:
-            if chapter.author.source_key.startswith("uid:"):
-                poster_uid = chapter.author.source_key.removeprefix("uid:").strip() or None
-            if chapter.author.name:
-                poster_name = chapter.author.name.strip()
-
-        if is_original:
-            resolved_name = (
-                (detail_name if detail_name and detail_name != "佚名" else poster_name)
-                or detail_name
-                or "佚名"
-            )
-            if poster_uid:
-                return f"uid:{poster_uid}", resolved_name
-            return f"name:{resolved_name}", resolved_name
-
-        resolved_name = detail_name or "佚名"
-        return f"name:{resolved_name}", resolved_name
-
+    """Delegate author attribution to *plugin* with a source-agnostic fallback."""
+    fn = getattr(plugin, "resolve_author_attribution", None)
+    if callable(fn):
+        return fn(outline, chapter)
     if outline.author is None and chapter is not None and chapter.author is not None:
-        return chapter.author.source_key, (chapter.author.name or "佚名")
+        name = (chapter.author.name or "").strip() or "佚名"
+        return chapter.author.source_key or f"name:{name}", name
     if outline.author is not None:
-        name = detail_name or "佚名"
-        key = outline.author.source_key or f"name:{name}"
-        return key, name
+        name = (outline.author.name or "").strip() or "佚名"
+        return outline.author.source_key or f"name:{name}", name
     return "name:佚名", "佚名"
 
 
 def _resolve_book_author(
+    plugin: Any,
     outline: ExternalBookOutline,
     fetched_items: Sequence[_FetchedChapterItem],
 ) -> tuple[str, str]:
-    """Resolve book/series-level ``(author_source_key, author_name)``."""
-    if bool(outline.extra.get("is_original")):
-        for item in fetched_items:
-            key, name = _resolve_author_attribution(outline, item.chapter)
-            if key.startswith("uid:"):
-                return key, name
-        if outline.author is not None and outline.author.source_key.startswith("uid:"):
-            return outline.author.source_key, (outline.author.name or "佚名")
-    return _resolve_author_attribution(outline, None)
+    """Delegate book/series-level author attribution to *plugin*."""
+    fn = getattr(plugin, "resolve_book_author", None)
+    if callable(fn):
+        return fn(outline, [item.chapter for item in fetched_items])
+    return _resolve_author_attribution(plugin, outline, None)
 
 
 def _merge_sticky_book_author(
+    plugin: Any,
     current: tuple[str, str] | None,
     outline: ExternalBookOutline,
     batch_items: Sequence[_FetchedChapterItem],
 ) -> tuple[str, str]:
-    """Preserve a resolved ``uid:`` book author across incremental chapter flushes."""
-    candidate = _resolve_book_author(outline, batch_items)
-    if current is None:
-        return candidate
-    if not current[0].startswith("uid:") and candidate[0].startswith("uid:"):
-        return candidate
-    return current
+    """Delegate sticky book-author preservation across chapter flushes to *plugin*."""
+    fn = getattr(plugin, "merge_sticky_book_author", None)
+    if callable(fn):
+        return fn(current, outline, [item.chapter for item in batch_items])
+    candidate = _resolve_book_author(plugin, outline, batch_items)
+    return candidate if current is None else current
 
 
 DEFAULT_BOOK_BATCH_SIZE = 25
@@ -257,11 +227,9 @@ async def _invoke_fetch_chapter(
     *,
     password: str | None = None,
 ) -> ExternalChapter:
-    """Call ``plugin.fetch_chapter``, passing ``password`` only when provided or supported."""
+    """Invoke ``plugin.fetch_chapter`` directly using the standard ``SourcePlugin`` signature."""
     if password is not None:
-        params = inspect.signature(plugin.fetch_chapter).parameters
-        if "password" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return await plugin.fetch_chapter(book_key, chapter_key, runtime, creds, password=password)
+        return await plugin.fetch_chapter(book_key, chapter_key, runtime, creds, password=password)
     return await plugin.fetch_chapter(book_key, chapter_key, runtime, creds)
 
 
@@ -467,7 +435,7 @@ class BookChapterIngestor:
             pending_meta = metadata_updates if not metadata_applied else []
             if not batch_items and not pending_meta:
                 return
-            sticky_book_author = _merge_sticky_book_author(sticky_book_author, outline, batch_items)
+            sticky_book_author = _merge_sticky_book_author(plugin, sticky_book_author, outline, batch_items)
             batch_res = await self._persist_and_process_chapters(
                 uow,
                 source=source,
@@ -478,6 +446,7 @@ class BookChapterIngestor:
                 force=force,
                 use_body_diff=False,
                 book_author_override=sticky_book_author,
+                plugin=plugin,
             )
             metadata_applied = True
             all_titles.extend(batch_res.titles)
@@ -689,6 +658,7 @@ class BookChapterIngestor:
             metadata_updates=[],
             force=force,
             use_body_diff=True,
+            plugin=plugin,
         )
 
         return BookIngestOutcome(
@@ -996,7 +966,7 @@ class BookChapterIngestor:
                 if not batch_items:
                     return
                 sticky_book_author = _merge_sticky_book_author(
-                    sticky_book_author, target_outline, batch_items
+                    plugin, sticky_book_author, target_outline, batch_items
                 )
                 batch_res = await self._persist_and_process_chapters(
                     uow,
@@ -1008,6 +978,7 @@ class BookChapterIngestor:
                     force=True,
                     use_body_diff=False,
                     book_author_override=sticky_book_author,
+                    plugin=plugin,
                 )
                 all_titles.extend(batch_res.titles)
                 all_new_titles.extend(batch_res.new_titles)
@@ -1144,6 +1115,7 @@ class BookChapterIngestor:
         force: bool,
         use_body_diff: bool,
         book_author_override: tuple[str, str] | None = None,
+        plugin: Any = None,
     ) -> _PersistBatchResult:
         """Persist fetched chapters + metadata updates in a short write tx, then run assets."""
         if not fetched_items and not metadata_updates:
@@ -1185,6 +1157,7 @@ class BookChapterIngestor:
                 use_body_diff=use_body_diff,
                 local_texts=local_texts,
                 book_author_override=book_author_override,
+                plugin=plugin,
             ),
         )
 
@@ -1301,6 +1274,7 @@ class BookChapterIngestor:
         use_body_diff: bool,
         local_texts: dict[str, str | None],
         book_author_override: tuple[str, str] | None = None,
+        plugin: Any = None,
     ) -> tuple[list[NovelDraft], set[int], list[str], int]:
         """Short synchronous write callback: resolve entities, write files, upsert, refresh metadata."""
         session = tx.session
@@ -1313,12 +1287,12 @@ class BookChapterIngestor:
         book_author_key, book_author_name = (
             book_author_override
             if book_author_override is not None
-            else _resolve_book_author(outline, fetched_items)
+            else _resolve_book_author(plugin, outline, fetched_items)
         )
         author_pairs: dict[str, str] = {book_author_key: book_author_name}
         item_author_keys: list[str] = []
         for item in fetched_items:
-            akey, aname = _resolve_author_attribution(outline, item.chapter)
+            akey, aname = _resolve_author_attribution(plugin, outline, item.chapter)
             item_author_keys.append(akey)
             if akey not in author_pairs or (aname and aname != "佚名"):
                 author_pairs[akey] = aname

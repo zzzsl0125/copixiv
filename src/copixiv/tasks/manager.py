@@ -3,22 +3,45 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from copixiv.core.exceptions import NotFoundError, ValidationError
+from copixiv.features.system.service import resolve_export_retention_hours
 from copixiv.log import logger
+from copixiv.storage.orphan_cleanup import EXPORT_FILE_PREFIX
 from copixiv.tasks.history_repo import SQLAlchemyTaskRepository
 
 from .cron import CronTicker, call_on_loop
 from .executor import TaskExecutor, TaskHistoryRecorder
 from .registry import TaskLane, TaskSpec, discover_tasks, get_spec, task_names_for_lane
 
+_EXPORTS_SWEEP_INTERVAL_SECONDS = 3600.0
+
+
+def _sweep_expired_exports_sync(exports_dir: Path, max_age_seconds: int) -> int:
+    """Remove expired ``batch_export_*.zip`` files older than *max_age_seconds*."""
+    if not exports_dir.is_dir():
+        return 0
+    now = time.time()
+    removed = 0
+    for entry in exports_dir.glob(f"{EXPORT_FILE_PREFIX}*.zip"):
+        try:
+            if entry.is_file() and (now - entry.stat().st_mtime) > max_age_seconds:
+                entry.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            logger.exception("定期清理过期导出文件失败: {}", entry)
+    return removed
+
 
 @dataclass
 class _PendingTask:
-    """Snapshot of one pending history row (read with the session open)."""
+    """Snapshot of one claimed task row (atomically transitioned to ``running``)."""
 
     task_id: int
     name: str
@@ -65,6 +88,7 @@ class TaskManagerSystem:
 
         self._session_factory = session_factory
         self._notifier = notifier
+        self._exports_dir = Path(config.exports_dir if config is not None else "./runtime/exports")
 
         self._recorder = TaskHistoryRecorder(session_factory)
         self._executor = TaskExecutor(
@@ -74,7 +98,7 @@ class TaskManagerSystem:
                 "file_storage": file_storage,
                 "image_downloader": image_downloader,
                 "backup_dir": (config.backup_dir if config is not None else "./runtime/backups"),
-                "exports_dir": (config.exports_dir if config is not None else "./runtime/exports"),
+                "exports_dir": str(self._exports_dir),
                 "source_registry": source_registry,
                 "source_service": source_service,
                 "http_manager": http_manager,
@@ -85,13 +109,16 @@ class TaskManagerSystem:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: dict[TaskLane, asyncio.Event] = {}
         self._worker_tasks: list[asyncio.Task] = []
+        self._exports_sweep_task: asyncio.Task | None = None
+        self._state_lock = threading.Lock()
         self._active_tasks: dict[int, asyncio.Task[Any]] = {}
+        self._cancel_events: dict[int, threading.Event] = {}
         self._cancelled_ids: set[int] = set()
         self._stopping = False
         self._started = False
 
     async def start(self) -> None:
-        """Recover stale rows, start both dual-lane queue workers, then the ticker."""
+        """Recover stale rows off-loop, start dual-lane workers, cron ticker, and export sweep."""
         if self._started:
             return
         self._loop = asyncio.get_running_loop()
@@ -99,51 +126,92 @@ class TaskManagerSystem:
             "fetch": asyncio.Event(),
             "general": asyncio.Event(),
         }
-        self._active_tasks.clear()
-        self._cancelled_ids.clear()
+        with self._state_lock:
+            self._active_tasks.clear()
+            self._cancel_events.clear()
+            self._cancelled_ids.clear()
         self._stopping = False
-        self._recorder.recover_stale()
+
+        await asyncio.to_thread(self._recorder.recover_stale)
+        # Signal both lanes once at boot to drain any rows enqueued before start().
+        for ev in self._wake.values():
+            ev.set()
         self._worker_tasks = [asyncio.create_task(self._worker_loop(lane)) for lane in ("fetch", "general")]
-        self._ticker.start(self.run_scheduled)
+        self._exports_sweep_task = asyncio.create_task(self._exports_cleanup_loop())
+        await self._ticker.start(self.run_scheduled)
         self._started = True
         logger.info("TaskManagerSystem started — 2 queue lanes (fetch/general) running, cron jobs loaded.")
 
     async def stop(self) -> None:
-        """Stop the cron ticker, cancel active tasks and workers."""
+        """Stop the cron ticker, cancel active tasks/threads, workers, and export sweep."""
         self._stopping = True
         self._loop = None
         await self._ticker.stop()
 
-        active = list(self._active_tasks.values())
+        with self._state_lock:
+            active = list(self._active_tasks.values())
+            for cancel_ev in self._cancel_events.values():
+                cancel_ev.set()
+
         workers, self._worker_tasks = self._worker_tasks, []
+        sweep_task, self._exports_sweep_task = self._exports_sweep_task, None
+
+        for ev in self._wake.values():
+            ev.set()
         for task in active:
             task.cancel()
         for worker in workers:
             worker.cancel()
+        if sweep_task is not None:
+            sweep_task.cancel()
+
         for task in active:
             with suppress(asyncio.CancelledError):
                 await task
         for worker in workers:
             with suppress(asyncio.CancelledError):
                 await worker
+        if sweep_task is not None:
+            with suppress(asyncio.CancelledError):
+                await sweep_task
 
-        self._active_tasks.clear()
-        self._cancelled_ids.clear()
+        with self._state_lock:
+            self._active_tasks.clear()
+            self._cancel_events.clear()
+            self._cancelled_ids.clear()
         self._started = False
         logger.info("TaskManagerSystem stopped.")
 
+    def _sweep_exports_once(self) -> int:
+        with self._session_factory() as session:
+            retention_hours = resolve_export_retention_hours(session)
+        return _sweep_expired_exports_sync(self._exports_dir, retention_hours * 3600)
+
+    async def _exports_cleanup_loop(self) -> None:
+        """Periodically sweep expired export archives in ``<data_dir>/exports/``."""
+        while not self._stopping:
+            try:
+                removed = await asyncio.to_thread(self._sweep_exports_once)
+                if removed:
+                    logger.info("定期清理过期导出包: 删除 {} 个文件", removed)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("定期清理过期导出包失败")
+            await asyncio.sleep(_EXPORTS_SWEEP_INTERVAL_SECONDS)
+
     async def _worker_loop(self, lane: TaskLane) -> None:
-        """Drain pending rows for one queue lane."""
+        """Pure event-driven worker draining pending rows for one queue lane."""
         event = self._wake[lane]
         while not self._stopping:
-            if not event.is_set():
-                with suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(event.wait(), timeout=1.0)
+            await event.wait()
             event.clear()
+            if self._stopping:
+                break
             try:
                 while not self._stopping:
                     pending = await asyncio.to_thread(
-                        self._next_pending,
+                        self._claim_next_pending,
                         lane,
                     )
                     if pending is None:
@@ -153,33 +221,35 @@ class TaskManagerSystem:
                 raise
             except Exception:
                 logger.exception(
-                    "Task worker iteration failed (%s lane) — will retry.",
+                    "Task worker iteration failed (%s lane) — waiting for next wakeup.",
                     lane,
                 )
 
-    def _next_pending(self, lane: TaskLane) -> _PendingTask | None:
-        """Return the oldest pending row for *lane* as a detached snapshot."""
+    def _claim_next_pending(self, lane: TaskLane) -> _PendingTask | None:
+        """Atomically claim the oldest pending row (``pending -> running``) for *lane*."""
         fetch_names = list(task_names_for_lane("fetch"))
         with self._session_factory() as session:
             repo = SQLAlchemyTaskRepository(session)
             if lane == "fetch":
                 if not fetch_names:
                     return None
-                row = repo.get_next_pending(task_funcs=fetch_names)
+                claimed = repo.claim_next_pending(task_funcs=fetch_names)
             else:
-                row = repo.get_next_pending(exclude_funcs=fetch_names)
-            if row is None:
+                claimed = repo.claim_next_pending(exclude_funcs=fetch_names)
+            if claimed is None:
                 return None
+            session.commit()
+            task_id, name, task_func, arguments, notify = claimed
             return _PendingTask(
-                task_id=row.id,
-                name=row.name,
-                task_func=row.task_func,
-                arguments=row.arguments,
-                notify=row.notify,
+                task_id=task_id,
+                name=name,
+                task_func=task_func,
+                arguments=arguments,
+                notify=notify,
             )
 
     async def _run_pending(self, pending: _PendingTask) -> None:
-        """Resolve, parse and execute one pending history row."""
+        """Resolve, parse and execute one claimed history row."""
         spec = get_spec(pending.task_func) if pending.task_func else None
         if spec is None:
             summary = f"未知任务函数：{pending.task_func or '(空)'}"
@@ -212,6 +282,7 @@ class TaskManagerSystem:
             )
             return
 
+        cancel_event = threading.Event()
         task = asyncio.create_task(
             self._executor.run_and_record(
                 spec,
@@ -220,10 +291,19 @@ class TaskManagerSystem:
                 recorder=self._recorder,
                 notifier=self._notifier,
                 notify=pending.notify,
-                is_user_cancelled=lambda tid: tid in self._cancelled_ids,
+                is_user_cancelled=self._is_user_cancelled,
+                cancel_event=cancel_event,
+                already_running=True,
             )
         )
-        self._active_tasks[pending.task_id] = task
+        with self._state_lock:
+            self._active_tasks[pending.task_id] = task
+            self._cancel_events[pending.task_id] = cancel_event
+            pre_cancelled = pending.task_id in self._cancelled_ids
+        if pre_cancelled:
+            cancel_event.set()
+            task.cancel()
+
         try:
             await task
         except asyncio.CancelledError:
@@ -235,8 +315,15 @@ class TaskManagerSystem:
                 pending.task_id,
             )
         finally:
-            self._active_tasks.pop(pending.task_id, None)
-            self._cancelled_ids.discard(pending.task_id)
+            cancel_event.set()
+            with self._state_lock:
+                self._active_tasks.pop(pending.task_id, None)
+                self._cancel_events.pop(pending.task_id, None)
+                self._cancelled_ids.discard(pending.task_id)
+
+    def _is_user_cancelled(self, task_id: int) -> bool:
+        with self._state_lock:
+            return task_id in self._cancelled_ids
 
     def _wake_worker(self, lane: TaskLane) -> None:
         """Wake the worker for *lane* from sync code (loop thread or threadpool)."""
@@ -304,12 +391,16 @@ class TaskManagerSystem:
         self.run_scheduled(display_name, func_name, params, notify=notify)
 
     def cancel_task(self, task_id: int) -> str:
-        """Cancel a pending or running background task by *task_id*."""
-        active = self._active_tasks.get(task_id)
-        if active is not None and not active.done():
-            self._cancelled_ids.add(task_id)
-            call_on_loop(self._loop, active.cancel)
-            return "cancelling"
+        """Atomically cancel a pending or running background task by *task_id*."""
+        with self._state_lock:
+            active = self._active_tasks.get(task_id)
+            cancel_ev = self._cancel_events.get(task_id)
+            if active is not None and not active.done():
+                self._cancelled_ids.add(task_id)
+                if cancel_ev is not None:
+                    cancel_ev.set()
+                call_on_loop(self._loop, active.cancel)
+                return "cancelling"
 
         with self._session_factory() as session:
             repo = SQLAlchemyTaskRepository(session)
@@ -319,7 +410,19 @@ class TaskManagerSystem:
             status_row = repo.get_task_status(task_id)
         if status_row is None:
             raise NotFoundError(f"Task {task_id} not found")
-        return status_row[0]
+
+        status = status_row[0]
+        if status == "running":
+            with self._state_lock:
+                self._cancelled_ids.add(task_id)
+                active = self._active_tasks.get(task_id)
+                cancel_ev = self._cancel_events.get(task_id)
+                if cancel_ev is not None:
+                    cancel_ev.set()
+                if active is not None and not active.done():
+                    call_on_loop(self._loop, active.cancel)
+            return "cancelling"
+        return status
 
     def get_export_info(self, task_id: int) -> ExportTaskInfo | None:
         """Return metadata for an export task row (used by routes/batch)."""

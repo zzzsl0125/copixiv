@@ -26,6 +26,7 @@ from copixiv.db.novel_snapshot import fetch_folded_sources
 from copixiv.db.tx import read_transaction, run_write_transaction_sync
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.sources.repo import SQLAlchemySourceRepository
+from copixiv.log import logger
 from copixiv.sources.http import SourceHttpManager
 from copixiv.sources.registry import SourceRegistry
 
@@ -346,6 +347,21 @@ class SourceService:
                 self._to_credential_record(c)
                 for c in SQLAlchemySourceRepository(uow.session).list_credentials(source)
             ]
+
+    def mark_pixiv_token_invalid(self, refresh_token: str) -> int:
+        """Persist ``valid=False`` on Pixiv credentials whose refresh token failed OAuth 400/401."""
+        if not refresh_token:
+            return 0
+        uow = SqlUnitOfWork(self._session_factory)
+        with uow.begin():
+            count = SQLAlchemySourceRepository(uow.session).mark_credentials_invalid_by_secret(
+                SOURCE_PIXIV,
+                "refresh_token",
+                refresh_token,
+            )
+        if count:
+            logger.warning("Pixiv OAuth 刷新失败（400/401），已将 {} 条凭据标记为 valid=False", count)
+        return count
 
     def reload_source(self, uow: SqlUnitOfWork, source: str) -> SourceRuntimeConfig:
         """Reload committed DB state for *source*, update cache, and call ``plugin.on_reload``."""
