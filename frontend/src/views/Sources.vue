@@ -661,9 +661,9 @@ async function handleSaveCredential() {
           </div>
         </section>
 
-        <!-- 2. Schema-driven Settings Form -->
+        <!-- 2. Typed Source Settings Form -->
         <SourceSettingsCard
-          v-if="(activeSource.manifest.settings_schema ?? []).length > 0"
+          v-if="['pixiv', 'esj', 'local'].includes(activeSource.source)"
           :source="activeSource"
           :global-proxy-summary="globalProxySummary"
           :save-config="handleSaveSourceConfigPatch"

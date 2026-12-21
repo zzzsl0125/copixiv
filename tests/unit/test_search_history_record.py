@@ -1,25 +1,61 @@
-"""Unit tests for search history filtering and recording."""
+"""Unit tests for structured query condition building and search history recording."""
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
-from copixiv.features.novels.routes.query import _filter_recordable_conditions
+from copixiv.features.novels.routes.query import build_query_conditions
+from copixiv.features.novels.schemas import NovelFilterParams
 from copixiv.features.search_history import record_search_history
+from copixiv.sources import LocalSourcePlugin, PixivSourcePlugin, SourceRegistry
+from copixiv.sources.esj import EsjSourcePlugin
 
 
-def test_filter_recordable_conditions_drops_shelf_navigation_dsl():
-    assert _filter_recordable_conditions(None) == []
-    assert _filter_recordable_conditions([]) == []
-    assert _filter_recordable_conditions([("is_favourite", "1")]) == []
-    assert _filter_recordable_conditions([("is_special_follow", "1")]) == []
-    assert _filter_recordable_conditions([("source", "local")]) == []
-    assert _filter_recordable_conditions([("source", "pixiv")]) == []
-    assert _filter_recordable_conditions([("is_favourite", "1"), ("tags", "百合")]) == [("tags", "百合")]
-    assert _filter_recordable_conditions([("source", "local"), ("keyword", "崩坏:星穹铁道")]) == [
-        ("keyword", "崩坏:星穹铁道")
-    ]
+def test_build_query_conditions_structured_and_preserves_semicolons_in_free_text():
+    registry = SourceRegistry([PixivSourcePlugin(), LocalSourcePlugin(), EsjSourcePlugin()])
+
+    # Pure shelf navigation produces zero recordable history conditions
+    conds, rec = build_query_conditions(NovelFilterParams(view="favourites"), source_registry=registry)
+    assert conds == [("is_favourite", "true")]
+    assert rec == []
+
+    conds, rec = build_query_conditions(NovelFilterParams(view="special_follow"), source_registry=registry)
+    assert conds == [("is_special_follow", "true")]
+    assert rec == []
+
+    conds, rec = build_query_conditions(NovelFilterParams(source="local"), source_registry=registry)
+    assert conds == [("source", "local")]
+    assert rec == []
+
+    # Free-text q containing ';' or ':' is NEVER split into DSL tokens
+    conds, rec = build_query_conditions(
+        NovelFilterParams(source="local", q="Steins;Gate: Zero"),
+        source_registry=registry,
+    )
+    assert conds == [("source", "local"), ("keyword", "Steins;Gate: Zero")]
+    assert rec == [("keyword", "Steins;Gate: Zero")]
+
+    # Bare 7+ digit external ID resolves to source_key
+    conds, rec = build_query_conditions(NovelFilterParams(q="12345678"), source_registry=registry)
+    assert conds == [("source_key", "12345678")]
+    assert rec == [("source_key", "12345678")]
+
+    # Full Pixiv URL resolves to source + source_key
+    conds, rec = build_query_conditions(
+        NovelFilterParams(q="https://www.pixiv.net/novel/show.php?id=99887766"),
+        source_registry=registry,
+    )
+    assert conds == [("source", "pixiv"), ("source_key", "99887766")]
+    assert rec == [("source_key", "99887766")]
+
+    # Explicit tags list + view filter
+    conds, rec = build_query_conditions(
+        NovelFilterParams(view="favourites", tags=["百合", "科幻"]),
+        source_registry=registry,
+    )
+    assert conds == [("is_favourite", "true"), ("tags", "百合"), ("tags", "科幻")]
+    assert rec == [("tags", "百合"), ("tags", "科幻")]
 
 
 def test_record_search_history_avoids_savepoints_and_prunes_to_50():

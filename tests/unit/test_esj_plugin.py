@@ -137,9 +137,9 @@ def test_esj_manifest_and_protocol_conformance():
     assert m.shelf is not None
     assert m.shelf.section_id == "esj"
     assert m.shelf.icon == "book-marked"
-    assert m.shelf.keyword == "source:esj;"
+    assert m.shelf.source == SOURCE_ESJ
     assert m.shelf.intake_action == "ref_fetch"
-    assert [s.key for s in m.settings_schema] == [
+    assert set(plugin.default_config().keys()) == {
         "base_url",
         "proxy_mode",
         "proxy_url",
@@ -148,7 +148,7 @@ def test_esj_manifest_and_protocol_conformance():
         "download_images",
         "task_timeout_sec",
         "fold_series",
-    ]
+    }
     assert [c.kind for c in m.credential_kinds] == ["cookie", "password"]
 
 

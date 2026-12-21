@@ -56,14 +56,10 @@ from copixiv.core.time import parse_pixiv_time
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
-from copixiv.features.authors.service import lookup_author_profile
 from copixiv.features.novels import field_policy
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
 from copixiv.features.series.repo import SQLAlchemySeriesRepository
-from copixiv.features.series.service import lookup_series_profile
-from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.features.tags.resolver import TagAliasResolver
-from copixiv.pixiv.client import PixivClient
 
 # 本地书的 ``author_name`` 在上传时永不为 NULL（LIBRARY_DESIGN.md §3.3）：解析
 # 不出写「未知作者」。它是**产品承诺**「每本书都有作者名可显示」的落点——这条
@@ -86,24 +82,10 @@ async def update_novel_metadata(
     changes: dict[str, Any],
     *,
     uow: SqlUnitOfWork,
-    client: PixivClient | None = None,
+    client: Any = None,
 ) -> StoredNovel:
-    """按"提交了什么就改什么"更新一行——PATCH 三态：未提交 / 给值 / 显式 null。
-
-    调用方传 ``NovelUpdateRequest.model_dump(exclude_unset=True)``：键不出现 =
-    不动，显式 ``null`` = 清空（``series_index`` / ``create_time`` / ``tags`` /
-    ``author_id`` / ``series_id``）。两个 id 的差别只在"名字怎么收尾"：
-    ``series_id = null`` 连名字与章节号一起清，``author_id = null`` 保留显示名
-    ——原因见 :func:`_series_columns` 与 :func:`_author_columns`。
-
-    DB reads and writes run off the event loop via :func:`read_transaction`
-    and :func:`run_write_transaction`; Pixiv lookups never hold an open
-    DB session or transaction.
-
-    Raises:
-        NotFoundError: 小说不存在 → 404。
-        ValidationError: 空 patch / 校验失败 / pixiv 书提交只读字段 → 400。
-    """
+    """Update a single novel's editable metadata (pure local DB; zero network side effects)."""
+    del client
     if not changes:
         raise ValidationError("没有要更新的字段")
 
@@ -113,57 +95,43 @@ async def update_novel_metadata(
         if novel is None:
             raise NotFoundError(f"Novel {novel_id} not found")
         tag_resolver = TagAliasResolver(tx.session)
-        return novel, _build_values(novel, changes, tag_resolver)
+        values = _build_values(novel, changes, tag_resolver)
 
-    novel, values = await read_transaction(uow, _prepare)
+        if "author_id" in changes:
+            raw_author = changes["author_id"]
+            if raw_author is None:
+                values["author_id"] = None
+            else:
+                aid = _author_id(raw_author)
+                if SQLAlchemyAuthorRepository(tx.session).get_by_id(aid) is None:
+                    raise ValidationError("作者不存在，请先从搜索结果中选择或新建/导入")
+                values["author_id"] = aid
 
-    # 作者与系列是仅有的"先解析再落库"的字段（其余全是纯函数归一）：解析要读
-    # 本地表、可能还要问一次 Pixiv，所以它们不在 _build_values 里。
-    resolved_author: tuple[int, str] | None = None
-    if "author_id" in changes:
-        author_values, resolved_author = await _author_columns(
-            changes["author_id"],
-            novel,
-            uow=uow,
-            client=client,
-        )
-        values.update(author_values)
+        if "series_id" in changes:
+            raw_series = changes["series_id"]
+            if raw_series is None:
+                values["series_id"] = None
+                values["series_index"] = None
+            else:
+                sid = _series_id(raw_series)
+                if SQLAlchemySeriesRepository(tx.session).get_by_id(sid) is None:
+                    raise ValidationError("系列不存在，请先从搜索结果中选择或新建/导入")
+                values["series_id"] = sid
 
-    resolved_series: tuple[int, str] | None = None
-    if "series_id" in changes:
-        series_values, resolved_series = await _series_columns(
-            changes["series_id"],
-            uow=uow,
-            client=client,
-        )
-        values.update(series_values)
+        return novel, values
+
+    _novel, values = await read_transaction(uow, _prepare)
 
     def _commit(tx: SqlUnitOfWork) -> StoredNovel:
         novel_repo = SQLAlchemyNovelRepository(tx.session)
-        author_repo = SQLAlchemyAuthorRepository(tx.session)
-        series_repo = SQLAlchemySeriesRepository(tx.session)
-
         current = novel_repo.get_by_id(novel_id)
         if current is None:
             raise NotFoundError(f"Novel {novel_id} not found")
 
-        resolver = EntityResolver(tx.session)
-        target_author_id = values.get("author_id")
-        if target_author_id is not None:
-            resolver.ensure_author_id(int(target_author_id))
-        target_series_id = values.get("series_id")
-        if target_series_id is not None:
-            resolver.ensure_series_id(int(target_series_id))
-
         novel_repo.update_metadata(novel_id, values)
 
-        if resolved_author is not None:
-            author_repo.update_author_name(*resolved_author)
-        if resolved_series is not None:
-            series_repo.update_series_name(*resolved_series)
-
         updated = novel_repo.get_by_id(novel_id)
-        if updated is None:  # 并发删除的兜底——上面刚写过，实际不会发生
+        if updated is None:
             raise NotFoundError(f"Novel {novel_id} not found")
         return updated
 
@@ -212,55 +180,6 @@ def _build_values(
         values["create_time"] = _create_time(changes["create_time"])
 
     return values
-
-
-async def _author_columns(
-    raw: Any,
-    novel: StoredNovel,
-    *,
-    uow: SqlUnitOfWork,
-    client: PixivClient | None,
-) -> tuple[dict[str, Any], tuple[int, str] | None]:
-    """``author_id`` 提交值 → 列值 + 需要写回作者行的 ``(id, 名字)``。"""
-    del novel
-    if raw is None:
-        return {"author_id": None}, None
-
-    author_id = _author_id(raw)
-    profile = await lookup_author_profile(
-        author_id,
-        uow=uow,
-        client=client,
-    )
-    if profile.source == "unknown":
-        raise ValidationError("作者不存在，请先从搜索结果中选择")
-    resolved = (author_id, profile.author_name) if profile.author_name else None
-    return {"author_id": author_id}, resolved
-
-
-async def _series_columns(
-    raw: Any,
-    *,
-    uow: SqlUnitOfWork,
-    client: PixivClient | None,
-) -> tuple[dict[str, Any], tuple[int, str] | None]:
-    """``series_id`` 提交值 → 列值 + 需要写回系列行的 ``(id, 名字)``。"""
-    if raw is None:
-        return {
-            "series_id": None,
-            "series_index": None,
-        }, None
-
-    series_id = _series_id(raw)
-    profile = await lookup_series_profile(
-        series_id,
-        uow=uow,
-        client=client,
-    )
-    if profile.source == "unknown":
-        raise ValidationError("系列不存在，请先从搜索结果中选择")
-    resolved = (series_id, profile.series_name) if profile.series_name else None
-    return {"series_id": series_id}, resolved
 
 
 def _normalize_tags(raw: Any, tag_resolver: TagAliasResolver) -> list[str]:

@@ -7,7 +7,6 @@ import io
 import json
 import zipfile
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
@@ -15,16 +14,6 @@ import respx
 from fastapi.testclient import TestClient
 from tests.factories import make_test_app
 
-from copixiv.app import create_app
-from copixiv.config import (
-    AppConfig,
-    BackupConfig,
-    BatchDownloadConfig,
-    NotificationBackendConfig,
-    PathConfig,
-    ProxyConfig,
-    SecurityConfig,
-)
 from copixiv.core.draft import NovelDraft
 from copixiv.core.models import SOURCE_ESJ, SOURCE_PIXIV
 from copixiv.core.naming import DEFAULT_NAMING_TEMPLATE
@@ -43,33 +32,6 @@ from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.tasks.batch import BatchExportArgs, batch_export
 from copixiv.tasks.executor import TaskContext
-
-
-def _make_configured_app(
-    session_factory,
-    tmp_path: Path,
-    *,
-    proxy_url: str = "",
-    batch_naming: str = DEFAULT_NAMING_TEMPLATE,
-    notifications: list[NotificationBackendConfig] | None = None,
-    api_key: str = "",
-):
-    cfg = AppConfig(
-        path=PathConfig(download=str(tmp_path / "download")),
-        backup=BackupConfig(dir=str(tmp_path / "backups")),
-        proxy=ProxyConfig(url=proxy_url),
-        batch_download=BatchDownloadConfig(naming=batch_naming),
-        security=SecurityConfig(api_key=api_key, allowed_hosts=["localhost"]),
-        notifications=list(notifications or []),
-    )
-    return create_app(
-        config=cfg,
-        log_dir=str(tmp_path / "logs"),
-        session_factory=session_factory,
-        skip_init_db=True,
-        mount_spa=False,
-        run_background_tasks=False,
-    )
 
 
 def _client_proxy_url(client: httpx.AsyncClient) -> str | None:
@@ -127,47 +89,27 @@ def test_get_system_config_returns_defaults_and_runtime_info(
         assert runtime["exports_dir"] == str(tmp_path / "exports")
         assert runtime["backup_dir"] == str(tmp_path / "backups")
         assert runtime["cron_timezone"] == timezone_display_name(resolve_local_timezone())
-        assert runtime["api_key_enabled"] is False
+        assert runtime["bind_host"] == "127.0.0.1"
+        assert runtime["port"] == 9000
+        assert "127.0.0.0/8" in runtime["allowed_cidrs"]
+        assert "api_key_enabled" not in runtime
         assert "Pixiv" in runtime["inheriting_proxy_sources"]
         assert "ESJZone" not in runtime["inheriting_proxy_sources"]
         assert isinstance(runtime["allowed_hosts"], list)
         assert "Pixiv" in runtime["enabled_sources"]
         assert "本地上传" in runtime["enabled_sources"]
 
-    # When API key is enabled, runtime_info reflects it and endpoints require X-API-Key
-    authed_app = make_test_app(committed_session_factory, tmp_path, api_key="sys-secret")
-    with TestClient(authed_app, base_url="http://localhost") as client:
-        assert client.get("/api/system/config").status_code == 401
-        authed_resp = client.get("/api/system/config", headers={"X-API-Key": "sys-secret"})
-        assert authed_resp.status_code == 200
-        assert authed_resp.json()["runtime_info"]["api_key_enabled"] is True
 
-
-def test_yaml_fallback_and_explicit_clear_global_proxy_overrides_yaml_across_restart(
+def test_global_proxy_set_and_clear_persists_across_restart(
     committed_session_factory,
     tmp_path: Path,
 ):
-    yaml_kwargs: dict[str, Any] = {
-        "proxy_url": "127.0.0.1:20172",
-        "batch_naming": "yaml/{id}",
-        "notifications": [
-            NotificationBackendConfig(type="telegram", token="tok_yaml_9876", chat_id="4242"),
-        ],
-    }
-
-    app1 = _make_configured_app(committed_session_factory, tmp_path, **yaml_kwargs)
+    app1 = make_test_app(committed_session_factory, tmp_path)
     with TestClient(app1, base_url="http://localhost") as client1:
-        res = client1.get("/api/system/config")
-        assert res.status_code == 200
-        body = res.json()
-        assert body["global_proxy_url"] == "http://127.0.0.1:20172"
-        assert body["batch_download_naming"] == "yaml/{id}"
-        assert body["telegram_bot_token"] == "****9876"
-        assert body["telegram_bot_token_configured"] is True
-        assert body["telegram_enabled"] is True
-        assert body["telegram_chat_id"] == "4242"
+        upd = client1.put("/api/system/config", json={"global_proxy_url": "127.0.0.1:20172"})
+        assert upd.status_code == 200
+        assert upd.json()["global_proxy_url"] == "http://127.0.0.1:20172"
         assert app1.state.http_manager.global_proxy_url == "http://127.0.0.1:20172"
-        assert app1.state.notifier.snapshot() == (True, "tok_yaml_9876", "4242")
 
         # Explicitly clearing global_proxy_url writes "" to DB and clears active HTTP proxy
         cleared = client1.put("/api/system/config", json={"global_proxy_url": ""})
@@ -175,15 +117,11 @@ def test_yaml_fallback_and_explicit_clear_global_proxy_overrides_yaml_across_res
         assert cleared.json()["global_proxy_url"] == ""
         assert app1.state.http_manager.global_proxy_url is None
 
-    # Rebuilding a new app with the exact same YAML config must keep DB "" instead of falling back
-    app2 = _make_configured_app(committed_session_factory, tmp_path, **yaml_kwargs)
+    app2 = make_test_app(committed_session_factory, tmp_path)
     with TestClient(app2, base_url="http://localhost") as client2:
         after_restart = client2.get("/api/system/config")
         assert after_restart.status_code == 200
-        body2 = after_restart.json()
-        assert body2["global_proxy_url"] == ""
-        assert body2["batch_download_naming"] == "yaml/{id}"
-        assert body2["telegram_bot_token"] == "****9876"
+        assert after_restart.json()["global_proxy_url"] == ""
         assert app2.state.http_manager.global_proxy_url is None
 
 
@@ -282,24 +220,20 @@ def test_partial_update_preserves_previously_saved_settings(
         assert app.state.http_manager.global_proxy_url == "http://127.0.0.1:7890"
 
 
-def test_telegram_token_lifecycle_mask_preserve_reject_blank_and_clear_over_yaml(
+def test_telegram_token_lifecycle_mask_preserve_reject_blank_and_clear(
     committed_session_factory,
     tmp_path: Path,
 ):
-    yaml_notifications = [
-        NotificationBackendConfig(type="telegram", token="tok_yaml_9876", chat_id="4242"),
-    ]
-
-    app1 = _make_configured_app(
-        committed_session_factory,
-        tmp_path,
-        notifications=yaml_notifications,
-    )
+    app1 = make_test_app(committed_session_factory, tmp_path)
     with TestClient(app1, base_url="http://localhost") as client1:
         # Update token -> masked response, raw secret in notifier
         upd = client1.put(
             "/api/system/config",
-            json={"telegram_bot_token": "  tok_secret_abcd  ", "telegram_chat_id": " 9001 "},
+            json={
+                "telegram_enabled": True,
+                "telegram_bot_token": "  tok_secret_abcd  ",
+                "telegram_chat_id": " 9001 ",
+            },
         )
         assert upd.status_code == 200
         upd_body = upd.json()
@@ -321,7 +255,7 @@ def test_telegram_token_lifecycle_mask_preserve_reject_blank_and_clear_over_yaml
         assert blank.status_code == 400
         assert app1.state.notifier.snapshot() == (True, "tok_secret_abcd", "9001")
 
-        # clear_telegram_bot_token=True clears DB token even when config.yaml defines one
+        # clear_telegram_bot_token=True clears DB token
         cleared = client1.put("/api/system/config", json={"clear_telegram_bot_token": True})
         assert cleared.status_code == 200
         clr_body = cleared.json()
@@ -329,12 +263,7 @@ def test_telegram_token_lifecycle_mask_preserve_reject_blank_and_clear_over_yaml
         assert clr_body["telegram_bot_token_configured"] is False
         assert app1.state.notifier.snapshot() == (True, "", "9001")
 
-    # Rebuilt app with same YAML seed still observes cleared token from DB
-    app2 = _make_configured_app(
-        committed_session_factory,
-        tmp_path,
-        notifications=yaml_notifications,
-    )
+    app2 = make_test_app(committed_session_factory, tmp_path)
     with TestClient(app2, base_url="http://localhost") as client2:
         persisted = client2.get("/api/system/config")
         assert persisted.status_code == 200
@@ -595,15 +524,7 @@ def test_system_settings_persist_across_restart_overriding_yaml(
     committed_session_factory,
     tmp_path: Path,
 ):
-    yaml_kwargs: dict[str, Any] = {
-        "proxy_url": "127.0.0.1:20172",
-        "batch_naming": "yaml/{id}",
-        "notifications": [
-            NotificationBackendConfig(type="telegram", token="tok_yaml_9999", chat_id="1001"),
-        ],
-    }
-
-    app1 = _make_configured_app(committed_session_factory, tmp_path, **yaml_kwargs)
+    app1 = make_test_app(committed_session_factory, tmp_path)
     with TestClient(app1, base_url="http://localhost") as client1:
         upd = client1.put(
             "/api/system/config",
@@ -628,8 +549,8 @@ def test_system_settings_persist_across_restart_overriding_yaml(
         )
         assert upd.status_code == 200
 
-    # New app with same YAML defaults must load DB values into runtime singletons and API responses
-    app2 = _make_configured_app(committed_session_factory, tmp_path, **yaml_kwargs)
+    # New app loads DB values into runtime singletons and API responses
+    app2 = make_test_app(committed_session_factory, tmp_path)
     with TestClient(app2, base_url="http://localhost") as client2:
         assert app2.state.http_manager.global_proxy_url == "http://127.0.0.1:10808"
         assert _client_proxy_url(app2.state.http_manager.get_global_client()) == "http://127.0.0.1:10808"

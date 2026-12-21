@@ -1,6 +1,6 @@
 """Folded series action endpoints — favourite, metadata edit, sync, delete."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter
 
 from copixiv.db.tx import read_transaction
 from copixiv.deps import (
@@ -10,7 +10,6 @@ from copixiv.deps import (
     SourceRegistryDep,
     SourceServiceDep,
     UowDep,
-    require_api_key,
 )
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.novels.schemas import NovelBase, SeriesUpdateRequest
@@ -27,7 +26,7 @@ from copixiv.features.novels.use_cases.series_actions import (
     update_series_metadata as _update_series_metadata,
 )
 
-router = APIRouter(dependencies=[Depends(require_api_key)])
+router = APIRouter()
 
 
 @router.post("/series/{series_id}/favourite", status_code=204)
@@ -40,7 +39,6 @@ async def update_series_metadata(
     series_id: int,
     body: SeriesUpdateRequest,
     uow: UowDep,
-    client: PixivClientDep,
     source_registry: SourceRegistryDep,
     source_service: SourceServiceDep,
 ):
@@ -48,7 +46,6 @@ async def update_series_metadata(
         series_id,
         body.model_dump(exclude_unset=True),
         uow=uow,
-        client=client,
     )
     await read_transaction(
         uow,

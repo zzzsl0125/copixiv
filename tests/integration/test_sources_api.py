@@ -165,7 +165,9 @@ def test_list_sources_returns_seeded_manifests_and_credential_counts(
         assert "epub_policy" not in pixiv_manifest
         assert pixiv_manifest["editable_fields"] == ["series_index", "tags", "create_time"]
         assert pixiv_manifest["shelf"]["section_id"] == "source_pixiv"
-        assert {f["key"] for f in pixiv_manifest["settings_schema"]} == {
+        assert pixiv_manifest["shelf"]["source"] == SOURCE_PIXIV
+        assert "settings_schema" not in pixiv_manifest
+        assert set(pixiv["config"].keys()) == {
             "proxy_mode",
             "proxy_url",
             "min_interval",
@@ -195,7 +197,9 @@ def test_list_sources_returns_seeded_manifests_and_credential_counts(
         ]
         assert local_manifest["credential_kinds"] == []
         assert local_manifest["shelf"]["section_id"] == "source_local"
-        assert {f["key"] for f in local_manifest["settings_schema"]} == {
+        assert local_manifest["shelf"]["source"] == SOURCE_LOCAL
+        assert "settings_schema" not in local_manifest
+        assert set(local["config"].keys()) == {
             "parse_filename_metadata",
             "default_unknown_author",
             "fold_series",

@@ -1,18 +1,57 @@
 export type {
-  Novel, NovelFilters, GetNovelsParams, BatchScope, BatchOperation,
-  BatchOperationResult, NovelIdsResponse, NovelsByIdsResponse,
-  MatchIdsResult, NovelCountResult, NovelListResult, NovelUpdatePayload, SeriesUpdatePayload,
-  AuthorLookup, SeriesLookup, AuthorSearchItem, SeriesSearchItem, BatchMetadataRequest, BatchMetadataResult,
-  OrderBy, SortableOrderBy, OrderDirection, FormatMode,
+  Novel,
+  NovelFilters,
+  GetNovelsParams,
+  BatchScope,
+  BatchOperation,
+  BatchOperationResult,
+  SelectionKey,
+  NovelIdsResponse,
+  SortIdsResponse,
+  NovelsByIdsResponse,
+  MatchIdsResult,
+  NovelCountResult,
+  NovelListResult,
+  NovelUpdatePayload,
+  SeriesUpdatePayload,
+  AuthorLookup,
+  SeriesLookup,
+  AuthorSearchItem,
+  SeriesSearchItem,
+  AuthorCreateRequest,
+  AuthorImportPixivRequest,
+  SeriesCreateRequest,
+  SeriesImportPixivRequest,
+  BatchMetadataRequest,
+  BatchMetadataResult,
+  ViewFilter,
+  OrderBy,
+  SortableOrderBy,
+  OrderDirection,
+  FormatMode,
 } from './novels'
-// 运行时函数（不是类型）：查询参数解析要过它才能进 filters，见 novels.ts 的注释。
-export { isOrderBy, isOrderDirection } from './novels'
-export type { TaskArgumentField, TaskMethod, ScheduledTask, ScheduledTaskCreate, ScheduledTaskUpdate, TaskHistory } from './tasks'
+export {
+  isOrderBy,
+  isOrderDirection,
+  isViewFilter,
+  cardToSelectionKey,
+  selectionKeyString,
+} from './novels'
+export type {
+  TaskArgumentField,
+  TaskMethod,
+  ScheduledTask,
+  ScheduledTaskCreate,
+  ScheduledTaskUpdate,
+  TaskHistory,
+} from './tasks'
 export type { TagPreference, TagAlias, TagCandidate, TagAliasSuggest, TagAliasSuggestList } from './tags'
 export type {
   SourceItem,
   SourceManifest,
-  SettingFieldSpec,
+  PixivConfig,
+  EsjConfig,
+  LocalConfig,
   CredentialKindSpec,
   CredentialFieldSpec,
   SourceShelfDef,
@@ -34,7 +73,5 @@ export type {
   SearchHistory,
 } from './system'
 export type { FailedNovel, FailedNovelListResponse } from './failedNovels'
-export type {
-  UploadItemStatus, UploadItemResult, UploadResponse,
-} from './uploads'
+export type { UploadItemStatus, UploadItemResult, UploadResponse } from './uploads'
 export { UPLOAD_STATUS_LABEL, formatFileSize } from './uploads'

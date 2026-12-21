@@ -1,38 +1,44 @@
 import { computed, toValue, type MaybeRefOrGetter } from 'vue'
 import { type InfiniteData, useInfiniteQuery, useQueryClient } from '@tanstack/vue-query'
 import { getApiErrorMessage, novelApi, queryKeys } from '../api'
-import { excludeBlockedOverride } from '../config'
-import type { Novel, NovelFilters, NovelListResult } from '../types'
+import { hasActiveStructuredQuery, shouldBypassBlockedTags } from '../config'
+import type { GetNovelsParams, Novel, NovelFilters, NovelListResult } from '../types'
 import { useNovelQueryState } from './useNovelQueryState'
 import { useNovelShellState } from './useNovelShellState'
-import { useSources } from './useSources'
 import { useSystem } from './useSystem'
 
 export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> }) {
   const queryClient = useQueryClient()
-  const { filters, activeSection, navigateToSection, navigateSearch, navigateCardSearch } =
-    useNovelQueryState()
+  const {
+    filters,
+    activeSection,
+    navigateToSection,
+    navigateSearch,
+    navigateHistoryItem,
+    removeFilterChip,
+    navigateCardSearch,
+  } = useNovelQueryState()
   const { refreshNonce } = useNovelShellState()
-  const { shelves } = useSources()
   const { browseDefaults } = useSystem()
   const pageSize = computed(() => browseDefaults.value.page_size)
 
   const onlyBlocked = computed(() => Boolean(toValue(options?.onlyBlocked)))
-  const extraShelves = computed(() => shelves.value.map((entry) => entry.shelf))
-  const effectiveKeyword = computed(() => filters.value.keyword.trim())
-  const isSeriesDrilldown = computed(() =>
-    /(?:^|[;\s])series_id\s*:/i.test(filters.value.keyword),
-  )
+  const isSeriesDrilldown = computed(() => filters.value.series_id != null)
 
-  const listParams = computed(() => ({
-    keyword: effectiveKeyword.value,
+  const listParams = computed<Omit<GetNovelsParams, 'cursor' | 'per_page'>>(() => ({
+    view: filters.value.view,
+    source: filters.value.source,
+    series_id: filters.value.series_id,
+    author_id: filters.value.author_id,
+    tags: filters.value.tags.length > 0 ? filters.value.tags : undefined,
+    source_key: filters.value.source_key,
+    q: filters.value.q.trim() || undefined,
+    has_epub: filters.value.has_epub,
     order_by: filters.value.order_by,
     order_direction: filters.value.order_direction,
     min_like: filters.value.min_like,
     min_text: filters.value.min_text,
-    exclude_blocked: onlyBlocked.value
-      ? undefined
-      : excludeBlockedOverride(filters.value.keyword, extraShelves.value),
+    exclude_blocked: onlyBlocked.value ? undefined : shouldBypassBlockedTags(filters.value),
     only_blocked: onlyBlocked.value || undefined,
   }))
 
@@ -42,7 +48,7 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
       pageSize.value,
     ]),
     queryFn: async ({ pageParam, signal }) => {
-      const hasUserKeyword = Boolean(filters.value.keyword.trim())
+      const hasUserSearch = hasActiveStructuredQuery(filters.value)
       const result = await novelApi.getNovels(
         {
           ...listParams.value,
@@ -51,7 +57,7 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
         },
         signal,
       )
-      if (!pageParam && hasUserKeyword) {
+      if (!pageParam && hasUserSearch) {
         void queryClient.invalidateQueries({ queryKey: queryKeys.searchHistory() })
       }
       return result
@@ -59,7 +65,6 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
     initialPageParam: undefined as Record<string, unknown> | undefined,
     getNextPageParam: (lastPage) =>
       (lastPage.cursor as Record<string, unknown> | null | undefined) ?? undefined,
-    // §7.5: random browse must NEVER auto-refetch on tab focus or reconnect.
     staleTime: computed(() => (filters.value.order_by === 'random' ? Infinity : 30_000)),
     refetchOnWindowFocus: false,
     refetchOnReconnect: computed(() => filters.value.order_by !== 'random'),
@@ -85,13 +90,10 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
   const invalidateNovels = () => queryClient.invalidateQueries({ queryKey: queryKeys.novelsAll() })
 
   function matchesNovelCard(n: Novel, target: Novel): boolean {
-    if (n.id === target.id) return true
-    return Boolean(
-      target.is_series &&
-        target.series_id != null &&
-        n.is_series &&
-        n.series_id === target.series_id,
-    )
+    if (target.is_series && target.series_id != null) {
+      return Boolean(n.is_series && n.series_id === target.series_id)
+    }
+    return !n.is_series && n.id === target.id
   }
 
   function patchNovelInCache(updated: Novel) {
@@ -132,11 +134,13 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
                 return n.author_id === authorId ? { ...n, is_special_follow: payload.value } : n
               }
               if (payload.field === 'is_favourite' && payload.seriesId != null) {
-                return n.id === payload.id || (n.is_series && n.series_id === payload.seriesId)
+                return n.is_series && n.series_id === payload.seriesId
                   ? { ...n, is_favourite: payload.value }
                   : n
               }
-              return n.id === payload.id ? { ...n, [payload.field]: payload.value } : n
+              return !n.is_series && n.id === payload.id
+                ? { ...n, [payload.field]: payload.value }
+                : n
             }),
           })),
         }
@@ -153,16 +157,19 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
           ...old,
           pages: old.pages.map((page) => ({
             ...page,
-            novels: page.novels.filter(
-              (n) => n.id !== novelId && !(seriesId != null && n.is_series && n.series_id === seriesId),
-            ),
+            novels: page.novels.filter((n) => {
+              if (seriesId != null) {
+                return !(n.is_series && n.series_id === seriesId)
+              }
+              return n.is_series || n.id !== novelId
+            }),
           })),
         }
       },
     )
   }
 
-  const handleSearch = (keyword?: string) => navigateSearch(keyword ?? filters.value.keyword)
+  const handleSearch = (q?: string) => navigateSearch(q ?? filters.value.q)
 
   const resetFilters = () => navigateToSection('novels')
 
@@ -176,6 +183,8 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
     hasExcluded,
     isSeriesDrilldown,
     handleSearch,
+    handleHistorySelect: navigateHistoryItem,
+    removeFilterChip,
     handleLoadMore,
     handleCardSearch: navigateCardSearch,
     resetFilters,

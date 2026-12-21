@@ -16,7 +16,6 @@ from copixiv.db import models
 from copixiv.db.tx import read_transaction, run_write_transaction, run_write_transaction_sync
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
-from copixiv.features.authors.service import lookup_author_profile
 from copixiv.features.novels import field_policy
 from copixiv.features.novels.ingest.book_chapter import BookChapterIngestor
 from copixiv.features.novels.ingest.pipeline import IngestOutcome, ingest
@@ -30,7 +29,6 @@ from copixiv.features.novels.use_cases.update_metadata import (
     _text,
 )
 from copixiv.features.series.repo import SQLAlchemySeriesRepository
-from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.features.tags.resolver import TagAliasResolver
 from copixiv.pixiv.client import PixivClient
 from copixiv.storage.file_storage import FileStorage
@@ -49,13 +47,14 @@ async def update_series_metadata(
     changes: dict[str, Any],
     *,
     uow: SqlUnitOfWork,
-    client: PixivClient | None = None,
+    client: Any = None,
 ) -> NovelBase:
-    """Edit metadata for a folded series card (title/author where editable, plus union tags)."""
+    """Edit metadata for a folded series card (pure local DB; zero network side effects)."""
+    del client
     if not changes:
         raise ValidationError("没有要更新的字段")
 
-    def _prepare(tx: SqlUnitOfWork) -> tuple[str, list[str] | None, str | None]:
+    def _prepare(tx: SqlUnitOfWork) -> tuple[str, list[str] | None, str | None, int | None]:
         novel_repo = SQLAlchemyNovelRepository(tx.session)
         series_meta, chapters = novel_repo.get_series_book_bundle(series_id)
         if not chapters:
@@ -77,28 +76,22 @@ async def update_series_metadata(
         if "tags" in changes:
             norm_tags = _normalize_tags(changes["tags"], TagAliasResolver(tx.session))
 
-        return source, norm_tags, clean_title
+        target_aid: int | None = None
+        if "author_id" in changes and changes["author_id"] is not None:
+            target_aid = _author_id(changes["author_id"])
+            if SQLAlchemyAuthorRepository(tx.session).get_by_id(target_aid) is None:
+                raise ValidationError("作者不存在，请先从搜索结果中选择或新建/导入")
 
-    _source, norm_tags, clean_title = await read_transaction(uow, _prepare)
+        return source, norm_tags, clean_title, target_aid
+
+    _source, norm_tags, clean_title, target_author_id = await read_transaction(uow, _prepare)
 
     author_values: dict[str, Any] = {}
-    resolved_author: tuple[int, str] | None = None
-    target_author_id: int | None = None
-
     if "author_id" in changes:
-        raw_author = changes["author_id"]
-        if raw_author is None:
-            author_values = {"author_id": None}
-        else:
-            target_author_id = _author_id(raw_author)
-            profile = await lookup_author_profile(target_author_id, uow=uow, client=client)
-            author_values = {"author_id": target_author_id}
-            if profile.author_name:
-                resolved_author = (target_author_id, profile.author_name)
+        author_values = {"author_id": target_author_id if changes["author_id"] is not None else None}
 
     def _commit(tx: SqlUnitOfWork) -> NovelBase:
         novel_repo = SQLAlchemyNovelRepository(tx.session)
-        author_repo = SQLAlchemyAuthorRepository(tx.session)
         series_repo = SQLAlchemySeriesRepository(tx.session)
 
         _, cur_chapters = novel_repo.get_series_book_bundle(series_id)
@@ -107,17 +100,12 @@ async def update_series_metadata(
         chapter_ids = [ch.id for ch in cur_chapters]
 
         if "author_id" in changes:
-            if target_author_id is not None:
-                EntityResolver(tx.session).ensure_author_id(target_author_id)
-
             tx.session.execute(
                 update(models.Series)
                 .where(models.Series.series_id == series_id)
                 .values(author_id=target_author_id if changes["author_id"] is not None else None)
             )
             novel_repo.update_metadata_many(chapter_ids, author_values)
-            if resolved_author is not None:
-                author_repo.update_author_name(*resolved_author)
 
         if clean_title is not None:
             series_repo.update_series_name(series_id, clean_title)

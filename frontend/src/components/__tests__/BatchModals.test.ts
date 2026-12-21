@@ -97,9 +97,10 @@ describe('BatchTagModal & BatchDownloadModal', () => {
     expect(apiMocks.batchExportPreview).toHaveBeenCalledWith(
       {
         novel_ids: [101, 102, 103],
+        series_ids: [],
         format_mode: 'txt',
         naming_template: '{title}',
-        merge_series: false,
+        merge_series: true,
       },
       expect.any(AbortSignal),
     )
@@ -112,10 +113,11 @@ describe('BatchTagModal & BatchDownloadModal', () => {
 
     expect(apiMocks.submitBatchExport).toHaveBeenCalledWith({
       novel_ids: [101, 102, 103],
+      series_ids: [],
       format_mode: 'txt',
       zip_name: '批量导出',
       naming_template: '{title}',
-      merge_series: false,
+      merge_series: true,
     })
     expect(wrapper.emitted('task-submitted')).toEqual([[{ task_id: 42, matched: 3 }]])
     expect(wrapper.emitted('close')).toEqual([[]])

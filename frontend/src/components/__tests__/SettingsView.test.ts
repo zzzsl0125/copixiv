@@ -76,7 +76,9 @@ function makeConfig(overrides: Partial<SystemConfig> = {}): SystemConfig {
       backup_dir: './runtime/backups',
       exports_dir: './runtime/exports',
       cron_timezone: 'Asia/Shanghai',
-      api_key_enabled: false,
+      bind_host: '127.0.0.1',
+      port: 9000,
+      allowed_cidrs: ['127.0.0.0/8', '::1/128'],
       inheriting_proxy_sources: ['Pixiv'],
       allowed_hosts: ['*'],
       enabled_sources: ['Pixiv', 'Local'],
@@ -127,7 +129,9 @@ describe('Settings view (compact auto-save + tooltips)', () => {
           backup_dir: '/data/backups',
           exports_dir: '/data/exports',
           cron_timezone: 'Asia/Tokyo',
-          api_key_enabled: true,
+          bind_host: '0.0.0.0',
+          port: 9090,
+          allowed_cidrs: ['127.0.0.0/8', '10.126.126.0/24'],
           inheriting_proxy_sources: ['Pixiv', 'ESJZone'],
           allowed_hosts: ['reader.example.com'],
           enabled_sources: ['Pixiv', 'ESJZone', 'Local'],
@@ -155,7 +159,8 @@ describe('Settings view (compact auto-save + tooltips)', () => {
     expect(runtimeCard.text()).toContain('/data/novels')
     expect(runtimeCard.text()).toContain('/data/backups')
     expect(runtimeCard.text()).toContain('Asia/Tokyo')
-    expect(runtimeCard.text()).toContain('已开启')
+    expect(runtimeCard.text()).toContain('0.0.0.0:9090')
+    expect(runtimeCard.text()).toContain('10.126.126.0/24')
     expect(runtimeCard.text()).toContain('Pixiv、ESJZone、Local')
     expect(runtimeCard.text()).toContain('reader.example.com')
     expect(wrapper.get('[data-testid="settings-proxy-card"]').text()).toContain('Pixiv、ESJZone')

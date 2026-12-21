@@ -24,7 +24,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   search: [type: 'author' | 'series' | 'tag', value: string | number]
   'toggle-active': [id: number | string]
-  'toggle-batch-select': [id: number]
+  'toggle-batch-select': [novel: Novel]
   'toggle-favourite': [novel: Novel]
   'toggle-follow': [novel: Novel]
   download: [novel: Novel]
@@ -79,7 +79,7 @@ const badges = computed(() => {
 const handleCardClick = (e: Event) => {
   e.stopPropagation()
   if (props.batchMode) {
-    emit('toggle-batch-select', props.novel.id)
+    emit('toggle-batch-select', props.novel)
     return
   }
   emit('toggle-active', props.novel.id)
@@ -93,7 +93,7 @@ const handleTitleClick = (e: Event) => {
   if (props.batchMode) {
     e.preventDefault()
     e.stopPropagation()
-    emit('toggle-batch-select', props.novel.id)
+    emit('toggle-batch-select', props.novel)
     return
   }
   stopPropagation(e)

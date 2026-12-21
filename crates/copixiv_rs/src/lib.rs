@@ -293,6 +293,25 @@ impl PyNovelQueryEngine {
         py.allow_threads(|| self.index.list_matching_ids(filter_ref))
     }
 
+    fn list_matching_keys(&self, py: Python<'_>, filter: &PyQueryFilter) -> (Vec<i64>, Vec<i64>) {
+        let filter_ref = &filter.inner;
+        py.allow_threads(|| self.index.list_matching_keys(filter_ref))
+    }
+
+    fn filter_matching_keys(
+        &self,
+        py: Python<'_>,
+        novel_ids: Vec<i64>,
+        series_ids: Vec<i64>,
+        filter: &PyQueryFilter,
+    ) -> (Vec<i64>, Vec<i64>) {
+        let filter_ref = &filter.inner;
+        py.allow_threads(|| {
+            self.index
+                .filter_matching_keys(&novel_ids, &series_ids, filter_ref)
+        })
+    }
+
     #[pyo3(signature = (novel_ids, order_by = "like", descending = true))]
     fn sort_ids(
         &self,
@@ -303,6 +322,22 @@ impl PyNovelQueryEngine {
     ) -> PyResult<Vec<i64>> {
         let axis = SortAxis::parse(order_by).map_err(PyValueError::new_err)?;
         Ok(py.allow_threads(|| self.index.sort_ids(&novel_ids, axis, descending)))
+    }
+
+    #[pyo3(signature = (novel_ids, series_ids, order_by = "like", descending = true))]
+    fn sort_keys(
+        &self,
+        py: Python<'_>,
+        novel_ids: Vec<i64>,
+        series_ids: Vec<i64>,
+        order_by: &str,
+        descending: bool,
+    ) -> PyResult<Vec<(bool, i64)>> {
+        let axis = SortAxis::parse(order_by).map_err(PyValueError::new_err)?;
+        Ok(py.allow_threads(|| {
+            self.index
+                .sort_keys(&novel_ids, &series_ids, axis, descending)
+        }))
     }
 }
 

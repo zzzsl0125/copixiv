@@ -177,7 +177,7 @@ class SQLAlchemySeriesRepository:
         source: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        """Search series by exact ID or name substring, ordered by relevance and novel count."""
+        """Search series by exact ID, ``source_key``, or name substring."""
         capped_limit = max(1, min(int(limit), 50))
         cleaned = (q or "").strip()
         parsed_id = _parse_signed_int64(cleaned)
@@ -188,6 +188,7 @@ class SQLAlchemySeriesRepository:
                 models.Series.series_id,
                 models.Series.series_name,
                 models.Series.source,
+                models.Series.source_key,
                 models.Series.author_id,
                 novel_count_expr,
             )
@@ -196,6 +197,7 @@ class SQLAlchemySeriesRepository:
                 models.Series.series_id,
                 models.Series.series_name,
                 models.Series.source,
+                models.Series.source_key,
                 models.Series.author_id,
             )
         )
@@ -208,14 +210,18 @@ class SQLAlchemySeriesRepository:
         if cleaned:
             pattern = f"%{_escape_like(cleaned)}%"
             name_match = models.Series.series_name.ilike(pattern, escape="\\")
+            key_match = models.Series.source_key.ilike(pattern, escape="\\")
+            predicates: list[Any] = [name_match, key_match]
             if parsed_id is not None:
-                stmt = stmt.where(or_(models.Series.series_id == parsed_id, name_match))
-            else:
-                stmt = stmt.where(name_match)
+                predicates.append(models.Series.series_id == parsed_id)
+            stmt = stmt.where(or_(*predicates))
 
         order_by: list[Any] = []
-        if parsed_id is not None:
-            order_by.append(case((models.Series.series_id == parsed_id, 0), else_=1))
+        if cleaned:
+            exact_clauses: list[Any] = [func.lower(models.Series.source_key) == cleaned.lower()]
+            if parsed_id is not None:
+                exact_clauses.append(models.Series.series_id == parsed_id)
+            order_by.append(case((or_(*exact_clauses), 0), else_=1))
         order_by.extend([novel_count_expr.desc(), models.Series.series_id.asc()])
 
         rows = self.session.execute(stmt.order_by(*order_by).limit(capped_limit)).all()
@@ -224,8 +230,23 @@ class SQLAlchemySeriesRepository:
                 "series_id": int(row.series_id),
                 "series_name": row.series_name,
                 "source": str(row.source),
+                "source_key": str(row.source_key or ""),
                 "author_id": int(row.author_id) if row.author_id is not None else None,
                 "novel_count": int(row.novel_count or 0),
             }
             for row in rows
         ]
+
+    def get_search_item(self, series_id: int) -> dict[str, Any] | None:
+        """Return a single :class:`SeriesSearchItem` dict for *series_id*."""
+        series = self.session.get(models.Series, series_id)
+        if series is None:
+            return None
+        return {
+            "series_id": int(series.series_id),
+            "series_name": series.series_name,
+            "source": str(series.source),
+            "source_key": str(series.source_key or ""),
+            "author_id": int(series.author_id) if series.author_id is not None else None,
+            "novel_count": self.count_novels_by_series(series_id),
+        }

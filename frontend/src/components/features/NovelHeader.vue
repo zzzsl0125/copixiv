@@ -9,30 +9,31 @@ import { useToast } from '../../composables'
 import type { NovelFilters, SearchHistory } from '../../types'
 
 const props = defineProps<{
-  filters: Pick<NovelFilters, 'keyword' | 'order_by' | 'order_direction'>
+  filters: Pick<NovelFilters, 'q' | 'order_by' | 'order_direction'>
 }>()
 
 const emit = defineEmits<{
-  (e: 'search', keyword?: string): void
+  (e: 'search', q?: string): void
+  (e: 'select-history', item: SearchHistory): void
   (e: 'toggle-sidebar'): void
   (e: 'logo-click'): void
 }>()
 
 const toast = useToast()
 const queryClient = useQueryClient()
-const localKeyword = ref(props.filters.keyword)
+const localQuery = ref(props.filters.q)
 
 watch(
-  () => props.filters.keyword,
-  (newKeyword) => {
-    localKeyword.value = newKeyword
+  () => props.filters.q,
+  (nextQ) => {
+    localQuery.value = nextQ
   },
 )
 
 const performSearch = () => {
   showHistory.value = false
   void queryClient.invalidateQueries({ queryKey: queryKeys.searchHistory() })
-  emit('search', localKeyword.value)
+  emit('search', localQuery.value)
 }
 
 const showHistory = ref(false)
@@ -59,13 +60,9 @@ const handleFocus = () => {
 }
 
 const handleSelectItem = (item: SearchHistory) => {
-  if (item.type === 'keyword') {
-    localKeyword.value = item.value
-  } else {
-    localKeyword.value = `${item.type}:${item.value};`
-  }
-  performSearch()
   showHistory.value = false
+  void queryClient.invalidateQueries({ queryKey: queryKeys.searchHistory() })
+  emit('select-history', item)
 }
 
 const handleDeleteItem = async (id: number) => {
@@ -127,13 +124,13 @@ onBeforeUnmount(() => {
               <Search class="h-5 w-5 text-gray-400" />
             </div>
             <input
-              v-model="localKeyword"
+              v-model="localQuery"
               @keyup.enter="performSearch"
               @focus="handleFocus"
               type="text"
               autocomplete="off"
               aria-label="搜索小说"
-              placeholder="搜索标题 / 作者 / 系列 / 标签 / ID…"
+              placeholder="搜索标题 / 作者 / 系列 / 标签 / 作品链接或 ID…"
               class="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-md leading-5 bg-white placeholder-gray-500 focus:outline-none focus:placeholder-gray-400 focus:ring-1 focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
             />
             <SearchHistoryPopup

@@ -13,15 +13,17 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from copixiv.core.exceptions import NotFoundError, ValidationError
 from copixiv.core.models import SOURCE_PIXIV, TaskResult
-from copixiv.db.novel_snapshot import fetch_folded_sources
 from copixiv.db.tx import read_transaction
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
 from copixiv.features.novels.use_cases.batch_operations import BATCH_ID_CHUNK_SIZE
-from copixiv.features.system.service import resolve_export_retention_hours
+from copixiv.features.system.service import (
+    resolve_effective_export_format,
+    resolve_export_retention_hours,
+)
 from copixiv.log import logger
 from copixiv.storage.epub.builder import SeriesBookSpec, SeriesChapterSource
 from copixiv.storage.orphan_cleanup import EXPORT_FILE_PREFIX
@@ -33,11 +35,12 @@ EXPORT_TASK_NAME = "batch_export"
 
 
 class BatchExportArgs(BaseModel):
-    novel_ids: list[int]
-    format_mode: str = "txt"
+    novel_ids: list[int] = Field(default_factory=list)
+    series_ids: list[int] = Field(default_factory=list)
+    format_mode: str | None = None
     zip_name: str | None = None
     naming_template: str | None = None
-    merge_series: bool = False
+    merge_series: bool = True
 
 
 _EXPORT_MAX_AGE_SECONDS = 24 * 3600
@@ -50,99 +53,91 @@ _EXPORT_MAX_AGE_SECONDS = 24 * 3600
     lane="general",
 )
 async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
-    """Build the export ZIP as a background task.
-
-    The finished file lands at ``<download_dir>/batch_export_<task_id>.zip``
-    and is served by ``GET /api/novels/export/{task_id}/download``.  Old
-    export files (>24h) are swept on each run.
-    """
-    ids = sorted({int(i) for i in args.novel_ids})
-    if not ids:
+    """Build the export ZIP as a background task from typed ``{novel_ids, series_ids}``."""
+    novel_ids = sorted({int(i) for i in args.novel_ids})
+    series_ids = sorted({int(i) for i in args.series_ids})
+    if not novel_ids and not series_ids:
         raise ValidationError("没有可导出的小说")
-    total = len(ids)
 
-    # The download endpoint resolves ``batch_export_{task_id}.zip`` from the
-    # history row id, so an absent task id cannot produce a reachable file.
-    # ``task_id or 0`` used to write ``batch_export_0.zip`` — silently
-    # unreachable, and overwritten by the next such run.  Fail loudly instead.
     if ctx.task_id is None:
         raise ValidationError("导出任务缺少 task_id，无法生成可下载的文件")
 
-    retention_hours = (
-        await read_transaction(ctx.uow, lambda uw: resolve_export_retention_hours(uw.session))
-        if ctx.uow is not None
-        else 24
-    )
+    if ctx.uow is not None:
+        retention_hours, default_fmt = await read_transaction(
+            ctx.uow,
+            lambda uw: (
+                resolve_export_retention_hours(uw.session),
+                resolve_effective_export_format(uw.session),
+            ),
+        )
+    else:
+        retention_hours, default_fmt = 24, "txt"
+    effective_format_mode = args.format_mode or default_fmt
+
     export_dir = Path(ctx.exports_dir)
     download_root = Path(ctx.require_file_storage().download_dir)
     await asyncio.to_thread(_prepare_export_dir, export_dir, max_age_seconds=retention_hours * 3600)
 
     await ctx.report_progress("批量导出进行中：收集小说信息…")
 
-    novels: list[StoredNovel] = []
-    for i in range(0, total, BATCH_ID_CHUNK_SIZE):
-        chunk = ids[i : i + BATCH_ID_CHUNK_SIZE]
-
-        def _read_chunk(uw, chunk: list[int] = chunk) -> list[StoredNovel]:
-            return SQLAlchemyNovelRepository(uw.session).get_novels_by_ids(chunk)
-
-        # One read transaction per id chunk (one thread hop each).
-        novels.extend(await read_transaction(ctx.uow, _read_chunk))
-    if not novels:
-        raise ValidationError("所选小说均不存在")
-
     export_items: list[StoredNovel | SeriesExportEntry] = []
+    explicit_series_set: set[int] = set(series_ids)
+
     if args.merge_series:
-
-        def _read_folded_and_series_sources(uw):
-            folded = (
-                ctx.source_service.folded_sources(uw.session)
-                if ctx.source_service is not None
-                else fetch_folded_sources(uw.session)
-            )
-            sids = {n.series_id for n in novels if n.series_id is not None}
-            smap = SQLAlchemyNovelRepository(uw.session).get_series_sources(sids) if (folded and sids) else {}
-            return folded, smap
-
-        folded_sources, series_sources = await read_transaction(ctx.uow, _read_folded_and_series_sources)
-        seen_series: set[int] = set()
-        ordered_series_ids: list[int] = []
-        for novel in novels:
-            if (
-                novel.series_id is None
-                or (series_sources.get(novel.series_id) or novel.source) not in folded_sources
-            ):
-                export_items.append(novel)
-            elif novel.series_id not in seen_series:
-                seen_series.add(novel.series_id)
-                ordered_series_ids.append(novel.series_id)
-
-        for i in range(0, len(ordered_series_ids), BATCH_ID_CHUNK_SIZE):
+        # 1. Explicit series_ids always export as merged series books
+        for i in range(0, len(series_ids), BATCH_ID_CHUNK_SIZE):
             if ctx.cancel_event.is_set():
                 raise asyncio.CancelledError
-            sid_chunk = ordered_series_ids[i : i + BATCH_ID_CHUNK_SIZE]
+            sid_chunk = series_ids[i : i + BATCH_ID_CHUNK_SIZE]
 
-            def _read_series_chunk(uw, chunk: list[int] = sid_chunk):
+            def _read_explicit_series(uw, chunk: list[int] = sid_chunk):
                 return SQLAlchemyNovelRepository(uw.session).get_series_book_bundles(chunk)
 
-            bundles = await read_transaction(ctx.uow, _read_series_chunk)
+            bundles = await read_transaction(ctx.uow, _read_explicit_series)
             for sid in sid_chunk:
                 series_meta, chapters = bundles.get(sid, (None, []))
-                if not chapters:
-                    continue
-                export_items.append(_build_series_export_entry(sid, series_meta, chapters))
-        total = len(export_items)
+                if chapters:
+                    export_items.append(_build_series_export_entry(sid, series_meta, chapters))
+
+        # 2. Explicit novel_ids export as individual novels (excluding chapters already in series_ids)
+        novels: list[StoredNovel] = []
+        for i in range(0, len(novel_ids), BATCH_ID_CHUNK_SIZE):
+            chunk = novel_ids[i : i + BATCH_ID_CHUNK_SIZE]
+
+            def _read_chunk(uw, chunk: list[int] = chunk) -> list[StoredNovel]:
+                return SQLAlchemyNovelRepository(uw.session).get_novels_by_ids(chunk)
+
+            novels.extend(await read_transaction(ctx.uow, _read_chunk))
+
+        for novel in novels:
+            if novel.series_id is None or novel.series_id not in explicit_series_set:
+                export_items.append(novel)
+
+        total = len(series_ids) + len(novel_ids)
     else:
-        export_items = list(novels)
+        # Unmerged export: expand explicit series_ids to individual chapters
+        all_nids = set(novel_ids)
+        if series_ids:
+            expanded = await read_transaction(
+                ctx.uow,
+                lambda uw: SQLAlchemyNovelRepository(uw.session).list_novel_ids_by_series(series_ids),
+            )
+            all_nids.update(expanded)
+        ordered_nids = sorted(all_nids)
+        total = len(ordered_nids)
+        for i in range(0, len(ordered_nids), BATCH_ID_CHUNK_SIZE):
+            chunk = ordered_nids[i : i + BATCH_ID_CHUNK_SIZE]
+
+            def _read_unmerged_chunk(uw, chunk: list[int] = chunk) -> list[StoredNovel]:
+                return SQLAlchemyNovelRepository(uw.session).get_novels_by_ids(chunk)
+
+            export_items.extend(await read_transaction(ctx.uow, _read_unmerged_chunk))
 
     if not export_items:
         raise ValidationError("所选小说均不存在")
 
     await ctx.report_progress(f"批量导出进行中：打包中（共 {total} 篇）…")
 
-    # Throttled progress: the zip builder (worker thread) fires every 500
-    # files — only write a history update at most every ~3 seconds, and never
-    # overlap two progress writes.
     loop = asyncio.get_running_loop()
     last_progress_at = 0.0
     pending_progress: Future[None] | None = None
@@ -167,7 +162,7 @@ async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
                 build_batch_zip_to_file,
                 export_items,
                 out_path,
-                args.format_mode,
+                effective_format_mode,
                 args.naming_template,
                 on_progress,
                 download_root=download_root,

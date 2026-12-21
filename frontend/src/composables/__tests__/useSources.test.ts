@@ -64,7 +64,6 @@ function makeSource(source: string, overrides: Partial<SourceItem> = {}): Source
       enabled_by_default: true,
       capabilities: [],
       editable_fields: [],
-      settings_schema: [],
       credential_kinds: [],
       shelf: null,
     },
@@ -261,7 +260,7 @@ describe('useSources & useSourceCredentials', () => {
         shelf: {
           section_id: 'source_pixiv',
           label: 'Pixiv',
-          keyword: 'source:pixiv;',
+          source: 'pixiv',
           min_like: 0,
           min_text: 0,
           order_by: 'id',
@@ -283,7 +282,7 @@ describe('useSources & useSourceCredentials', () => {
         shelf: {
           section_id: 'esj',
           label: 'ESJ',
-          keyword: 'source:esj;',
+          source: 'esj',
           min_like: 0,
           min_text: 0,
           order_by: 'id',

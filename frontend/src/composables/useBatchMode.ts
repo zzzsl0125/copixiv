@@ -1,10 +1,18 @@
 import { computed, nextTick, ref, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
 import { getApiErrorMessage, novelApi, queryKeys } from '../api'
-import { excludeBlockedOverride } from '../config'
-import type { BatchScope, Novel, NovelFilters, OrderBy } from '../types'
+import { hasActiveStructuredQuery, shouldBypassBlockedTags } from '../config'
+import {
+  cardToSelectionKey,
+  selectionKeyString,
+  type BatchScope,
+  type GetNovelsParams,
+  type Novel,
+  type NovelFilters,
+  type OrderBy,
+  type SelectionKey,
+} from '../types'
 import { useNovelShellState } from './useNovelShellState'
-import { useSources } from './useSources'
 import { useSystem } from './useSystem'
 import { useToast } from './useToast'
 
@@ -13,9 +21,12 @@ export interface UseBatchModeOptions {
   afterLayout?: () => void
 }
 
+type CardTarget = Pick<Novel, 'id' | 'is_series' | 'series_id'> | SelectionKey
+
 /**
- * Batch-mode state machine backed by shared shell UI state, Vue Query count,
- * and a paged "view selected" collection view.
+ * Batch-mode state machine backed by shared typed selection sets
+ * (`selectedNovelIds`, `selectedSeriesIds`), Vue Query count, and a paged
+ * "view selected" collection view.
  */
 export function useBatchMode(
   filtersInput: MaybeRefOrGetter<NovelFilters>,
@@ -23,24 +34,27 @@ export function useBatchMode(
 ) {
   const shell = useNovelShellState()
   const toast = useToast()
-  const { shelves } = useSources()
   const { browseDefaults } = useSystem()
   const pageSize = computed(() => browseDefaults.value.page_size)
 
   const filters = computed(() => toValue(filtersInput))
   const isBatchMode = shell.isBatchMode
-  const selectedIds = shell.selectedIds
+  const selectedNovelIds = shell.selectedNovelIds
+  const selectedSeriesIds = shell.selectedSeriesIds
   const selectAllLoading = ref(false)
 
-  const extraShelves = computed(() => shelves.value.map((entry) => entry.shelf))
-  const effectiveKeyword = computed(() => filters.value.keyword.trim())
-  const excludeBlocked = () => excludeBlockedOverride(filters.value.keyword, extraShelves.value)
-
-  const countParams = computed(() => ({
-    keyword: effectiveKeyword.value,
+  const countParams = computed<Omit<GetNovelsParams, 'cursor' | 'per_page'>>(() => ({
+    view: filters.value.view,
+    source: filters.value.source,
+    series_id: filters.value.series_id,
+    author_id: filters.value.author_id,
+    tags: filters.value.tags.length > 0 ? filters.value.tags : undefined,
+    source_key: filters.value.source_key,
+    q: filters.value.q.trim() || undefined,
+    has_epub: filters.value.has_epub,
     min_like: filters.value.min_like,
     min_text: filters.value.min_text,
-    exclude_blocked: excludeBlocked(),
+    exclude_blocked: shouldBypassBlockedTags(filters.value),
   }))
 
   const countQuery = useQuery({
@@ -56,23 +70,27 @@ export function useBatchMode(
 
   /** Current filters actively narrow the list (vs. browsing the whole library). */
   const hasFilter = computed(
-    () => !!(filters.value.keyword.trim() || filters.value.min_like || filters.value.min_text),
+    () =>
+      hasActiveStructuredQuery(filters.value) ||
+      Boolean(filters.value.min_like) ||
+      Boolean(filters.value.min_text),
   )
 
-  const selectedCount = computed(() => selectedIds.value.size)
+  const selectedCount = computed(() => selectedNovelIds.value.size + selectedSeriesIds.value.size)
   const hasSelection = computed(() => selectedCount.value > 0)
 
-  /** Effective API scope — null when nothing is selected. */
+  /** Effective typed API scope — null when nothing is selected. */
   const scope = computed<BatchScope | null>(() => {
     if (!hasSelection.value) return null
     return {
-      novel_ids: [...selectedIds.value],
+      novel_ids: [...selectedNovelIds.value],
+      series_ids: [...selectedSeriesIds.value],
     }
   })
 
   // ---- 「查看已选」分页视图状态 ----
   const viewingSelected = ref(false)
-  const viewIds = ref<number[]>([])
+  const viewItems = ref<SelectionKey[]>([])
   const selectedNovels = ref<Novel[]>([])
   const viewOffset = ref(0)
   const viewSorting = ref(false)
@@ -81,17 +99,31 @@ export function useBatchMode(
   let viewSeq = 0
 
   const viewLoading = computed(() => viewSorting.value || viewPageLoading.value)
-  const viewHasMore = computed(() => viewOffset.value < viewIds.value.length)
+  const viewHasMore = computed(() => viewOffset.value < viewItems.value.length)
   const viewShownCount = computed(() => selectedNovels.value.length)
-  const viewTotalCount = computed(() => viewIds.value.length)
+  const viewTotalCount = computed(() => viewItems.value.length)
 
-  function pruneStaleSelectedIds(staleIds: Iterable<number>) {
-    const next = new Set(selectedIds.value)
-    let changed = false
-    for (const id of staleIds) {
-      if (next.delete(id)) changed = true
+  function currentSelectionKeys(): SelectionKey[] {
+    return [
+      ...[...selectedNovelIds.value].map((id): SelectionKey => ({ kind: 'novel', id })),
+      ...[...selectedSeriesIds.value].map((id): SelectionKey => ({ kind: 'series', id })),
+    ]
+  }
+
+  function pruneStaleKeys(staleKeys: Iterable<SelectionKey>) {
+    const nextNovels = new Set(selectedNovelIds.value)
+    const nextSeries = new Set(selectedSeriesIds.value)
+    let novelsChanged = false
+    let seriesChanged = false
+    for (const key of staleKeys) {
+      if (key.kind === 'series') {
+        if (nextSeries.delete(key.id)) seriesChanged = true
+      } else if (nextNovels.delete(key.id)) {
+        novelsChanged = true
+      }
     }
-    if (changed) selectedIds.value = next
+    if (novelsChanged) selectedNovelIds.value = nextNovels
+    if (seriesChanged) selectedSeriesIds.value = nextSeries
   }
 
   function resetSelectedView() {
@@ -100,7 +132,7 @@ export function useBatchMode(
     viewSorting.value = false
     viewPageLoading.value = false
     viewLoadingMore.value = false
-    viewIds.value = []
+    viewItems.value = []
     selectedNovels.value = []
     viewOffset.value = 0
   }
@@ -118,36 +150,40 @@ export function useBatchMode(
   }
 
   async function fetchSelectedPage(seq: number) {
-    while (viewOffset.value < viewIds.value.length) {
-      const pageIds = viewIds.value.slice(viewOffset.value, viewOffset.value + pageSize.value)
-      if (pageIds.length === 0) return
-      const result = await novelApi.getNovelsByIds(pageIds)
+    while (viewOffset.value < viewItems.value.length) {
+      const pageKeys = viewItems.value.slice(viewOffset.value, viewOffset.value + pageSize.value)
+      if (pageKeys.length === 0) return
+      const result = await novelApi.getNovelsByIds({ items: pageKeys })
       if (seq !== viewSeq) return
 
-      const returnedIds = new Set(result.novels.map((n) => n.id))
-      const missingIds = pageIds.filter((id) => !returnedIds.has(id))
-      if (missingIds.length > 0) {
-        const missingSet = new Set(missingIds)
-        viewIds.value = viewIds.value.filter((id) => !missingSet.has(id))
-        pruneStaleSelectedIds(missingIds)
+      const returnedKeySet = new Set(
+        result.novels.map((n) => selectionKeyString(cardToSelectionKey(n))),
+      )
+      const missingKeys = pageKeys.filter((k) => !returnedKeySet.has(selectionKeyString(k)))
+      if (missingKeys.length > 0) {
+        const missingSet = new Set(missingKeys.map(selectionKeyString))
+        viewItems.value = viewItems.value.filter((k) => !missingSet.has(selectionKeyString(k)))
+        pruneStaleKeys(missingKeys)
       }
 
-      const activeIds = new Set(viewIds.value)
-      const keptCount = pageIds.filter((id) => activeIds.has(id)).length
+      const activeKeySet = new Set(viewItems.value.map(selectionKeyString))
+      const keptCount = pageKeys.filter((k) => activeKeySet.has(selectionKeyString(k))).length
       viewOffset.value += keptCount
-      const added = result.novels.filter((n) => activeIds.has(n.id))
+      const added = result.novels.filter((n) =>
+        activeKeySet.has(selectionKeyString(cardToSelectionKey(n))),
+      )
       selectedNovels.value.push(...added)
 
-      if (added.length > 0 || viewOffset.value >= viewIds.value.length) break
+      if (added.length > 0 || viewOffset.value >= viewItems.value.length) break
     }
   }
 
-  async function startSelectedPages(idList: number[], seq: number) {
-    viewIds.value = [...idList]
+  async function startSelectedPages(keys: SelectionKey[], seq: number) {
+    viewItems.value = [...keys]
     selectedNovels.value = []
     viewOffset.value = 0
     viewLoadingMore.value = false
-    if (viewIds.value.length === 0) {
+    if (viewItems.value.length === 0) {
       viewPageLoading.value = false
       return
     }
@@ -159,27 +195,32 @@ export function useBatchMode(
     }
   }
 
-  async function reloadSelectedIds(seq: number): Promise<boolean> {
-    const ids = [...selectedIds.value]
-    if (ids.length === 0) return false
+  async function reloadSelectedItems(seq: number): Promise<boolean> {
+    const allKeys = currentSelectionKeys()
+    if (allKeys.length === 0) return false
     const orderBy = scopeOrderBy()
     viewSorting.value = true
     try {
-      let sortedIds = ids
-      if (orderBy === 'id') {
-        const dir = filters.value.order_direction === 'ASC' ? 1 : -1
-        sortedIds = [...ids].sort((a, b) => dir * (Math.abs(a) - Math.abs(b)))
-      } else if (orderBy) {
-        const result = await novelApi.sortNovelIds(ids, orderBy, filters.value.order_direction)
+      let sortedKeys = allKeys
+      if (orderBy) {
+        const result = await novelApi.sortNovelIds(
+          {
+            novel_ids: [...selectedNovelIds.value],
+            series_ids: [...selectedSeriesIds.value],
+          },
+          orderBy,
+          filters.value.order_direction,
+        )
         if (seq !== viewSeq) return false
-        const valid = new Set(result.ids)
-        const stale = ids.filter((id) => !valid.has(id))
-        if (stale.length > 0) pruneStaleSelectedIds(stale)
-        sortedIds = result.ids
+        const returnedItems = result.items ?? []
+        const validSet = new Set(returnedItems.map(selectionKeyString))
+        const stale = allKeys.filter((k) => !validSet.has(selectionKeyString(k)))
+        if (stale.length > 0) pruneStaleKeys(stale)
+        sortedKeys = returnedItems
       }
-      await startSelectedPages(sortedIds, seq)
+      await startSelectedPages(sortedKeys, seq)
       if (seq !== viewSeq) return false
-      if (selectedIds.value.size === 0) {
+      if (selectedCount.value === 0) {
         await closeView()
         return false
       }
@@ -192,7 +233,7 @@ export function useBatchMode(
   async function refreshSelectedView(errorFallback: string) {
     const seq = ++viewSeq
     try {
-      const active = await reloadSelectedIds(seq)
+      const active = await reloadSelectedItems(seq)
       if (!active) return
       window.scrollTo({ top: 0 })
       await nextTick()
@@ -209,7 +250,7 @@ export function useBatchMode(
       await closeView()
       return
     }
-    if (selectedIds.value.size === 0) return
+    if (selectedCount.value === 0) return
     viewingSelected.value = true
     await refreshSelectedView('加载已选小说失败')
   }
@@ -222,7 +263,7 @@ export function useBatchMode(
     viewLoadingMore.value = true
     try {
       await fetchSelectedPage(seq)
-      if (seq === viewSeq && selectedIds.value.size === 0) {
+      if (seq === viewSeq && selectedCount.value === 0) {
         await closeView()
       }
     } catch (err: unknown) {
@@ -233,22 +274,25 @@ export function useBatchMode(
     }
   }
 
-  function removeIdFromView(id: number) {
-    const idx = viewIds.value.indexOf(id)
+  function removeKeyFromView(key: SelectionKey) {
+    const targetStr = selectionKeyString(key)
+    const idx = viewItems.value.findIndex((k) => selectionKeyString(k) === targetStr)
     if (idx === -1) return
-    viewIds.value.splice(idx, 1)
+    viewItems.value.splice(idx, 1)
     if (idx < viewOffset.value) {
       viewOffset.value -= 1
-      selectedNovels.value = selectedNovels.value.filter((n) => n.id !== id)
+      selectedNovels.value = selectedNovels.value.filter(
+        (n) => selectionKeyString(cardToSelectionKey(n)) !== targetStr,
+      )
     }
   }
 
-  function syncViewAfterRemoval(removedIds: Iterable<number>) {
+  function syncViewAfterRemoval(removedKeys: Iterable<SelectionKey>) {
     if (!viewingSelected.value) return
-    for (const id of removedIds) {
-      removeIdFromView(id)
+    for (const key of removedKeys) {
+      removeKeyFromView(key)
     }
-    if (selectedIds.value.size === 0) {
+    if (selectedCount.value === 0) {
       void closeView()
       return
     }
@@ -277,30 +321,32 @@ export function useBatchMode(
   }
 
   async function clearSelectionInScope() {
-    const ids = [...selectedIds.value]
-    if (ids.length === 0) return null
+    const totalSelected = selectedCount.value
+    if (totalSelected === 0) return null
     if (!hasFilter.value) {
-      const removed = ids.length
-      selectedIds.value = new Set()
+      shell.clearSelection()
       if (viewingSelected.value) void closeView()
-      return { removed, remaining: 0 }
+      return { removed: totalSelected, remaining: 0 }
     }
     try {
       const result = await novelApi.matchNovelIds({
-        novel_ids: ids,
-        keyword: effectiveKeyword.value,
-        min_like: filters.value.min_like,
-        min_text: filters.value.min_text,
-        exclude_blocked: excludeBlocked(),
+        ...countParams.value,
+        novel_ids: [...selectedNovelIds.value],
+        series_ids: [...selectedSeriesIds.value],
       })
-      const next = new Set(selectedIds.value)
-      const removedIds: number[] = []
-      for (const id of result.matching_ids) {
-        if (next.delete(id)) removedIds.push(id)
+      const nextNovels = new Set(selectedNovelIds.value)
+      const nextSeries = new Set(selectedSeriesIds.value)
+      const removedKeys: SelectionKey[] = []
+      for (const id of result.matching_novel_ids ?? []) {
+        if (nextNovels.delete(id)) removedKeys.push({ kind: 'novel', id })
       }
-      selectedIds.value = next
-      syncViewAfterRemoval(removedIds)
-      return { removed: removedIds.length, remaining: next.size }
+      for (const id of result.matching_series_ids ?? []) {
+        if (nextSeries.delete(id)) removedKeys.push({ kind: 'series', id })
+      }
+      selectedNovelIds.value = nextNovels
+      selectedSeriesIds.value = nextSeries
+      syncViewAfterRemoval(removedKeys)
+      return { removed: removedKeys.length, remaining: nextNovels.size + nextSeries.size }
     } catch (err: unknown) {
       toast.error(getApiErrorMessage(err, '清除选择失败'))
       return null
@@ -311,21 +357,24 @@ export function useBatchMode(
     if (selectAllLoading.value) return null
     selectAllLoading.value = true
     try {
-      const result = await novelApi.getNovelIds({
-        keyword: effectiveKeyword.value,
-        min_like: filters.value.min_like,
-        min_text: filters.value.min_text,
-        exclude_blocked: excludeBlocked(),
-      })
-      const next = new Set(selectedIds.value)
+      const result = await novelApi.getNovelIds(countParams.value)
+      const nextNovels = new Set(selectedNovelIds.value)
+      const nextSeries = new Set(selectedSeriesIds.value)
       let added = 0
-      for (const id of result.ids) {
-        if (!next.has(id)) {
-          next.add(id)
+      for (const id of result.novel_ids ?? []) {
+        if (!nextNovels.has(id)) {
+          nextNovels.add(id)
           added++
         }
       }
-      selectedIds.value = next
+      for (const id of result.series_ids ?? []) {
+        if (!nextSeries.has(id)) {
+          nextSeries.add(id)
+          added++
+        }
+      }
+      selectedNovelIds.value = nextNovels
+      selectedSeriesIds.value = nextSeries
       return { added, total: result.total }
     } catch (err: unknown) {
       toast.error(getApiErrorMessage(err, '全选匹配失败'))
@@ -335,44 +384,54 @@ export function useBatchMode(
     }
   }
 
-  function removeCard(id: number) {
-    if (!selectedIds.value.has(id)) return
-    const next = new Set(selectedIds.value)
-    next.delete(id)
-    selectedIds.value = next
-    syncViewAfterRemoval([id])
+  function isCardSelected(target: CardTarget): boolean {
+    const key = cardToSelectionKey(target)
+    return key.kind === 'series'
+      ? selectedSeriesIds.value.has(key.id)
+      : selectedNovelIds.value.has(key.id)
   }
 
-  function toggleCard(id: number) {
-    if (selectedIds.value.has(id)) {
-      removeCard(id)
+  function removeCard(target: CardTarget) {
+    const key = cardToSelectionKey(target)
+    if (key.kind === 'series') {
+      if (!selectedSeriesIds.value.has(key.id)) return
+      const next = new Set(selectedSeriesIds.value)
+      next.delete(key.id)
+      selectedSeriesIds.value = next
+    } else {
+      if (!selectedNovelIds.value.has(key.id)) return
+      const next = new Set(selectedNovelIds.value)
+      next.delete(key.id)
+      selectedNovelIds.value = next
+    }
+    syncViewAfterRemoval([key])
+  }
+
+  function toggleCard(target: CardTarget) {
+    const key = cardToSelectionKey(target)
+    if (isCardSelected(key)) {
+      removeCard(key)
       return
     }
-    const next = new Set(selectedIds.value)
-    next.add(id)
-    selectedIds.value = next
+    if (key.kind === 'series') {
+      const next = new Set(selectedSeriesIds.value)
+      next.add(key.id)
+      selectedSeriesIds.value = next
+    } else {
+      const next = new Set(selectedNovelIds.value)
+      next.add(key.id)
+      selectedNovelIds.value = next
+    }
   }
 
-  function isCardSelected(id: number): boolean {
-    return selectedIds.value.has(id)
-  }
-
-  /** 元数据编辑保存后原地替换已选视图里的那一本（不重取）。 */
   function patchSelectedNovel(updated: Novel) {
+    const targetStr = selectionKeyString(cardToSelectionKey(updated))
     const index = selectedNovels.value.findIndex(
-      (novel) =>
-        novel.id === updated.id ||
-        Boolean(
-          updated.is_series &&
-            updated.series_id != null &&
-            novel.is_series &&
-            novel.series_id === updated.series_id,
-        ),
+      (novel) => selectionKeyString(cardToSelectionKey(novel)) === targetStr,
     )
     if (index >= 0) selectedNovels.value[index] = updated
   }
 
-  /** Toggle a novel's state field (or author-wide special follow) in active selected view. */
   function patchSelectedNovelState(
     payload: {
       id: number
@@ -394,7 +453,7 @@ export function useBatchMode(
         novel.series_id === payload.seriesId
       ) {
         novel.is_favourite = payload.value
-      } else if (novel.id === payload.id) {
+      } else if (!novel.is_series && novel.id === payload.id) {
         novel[payload.field] = payload.value
       }
     }
@@ -431,7 +490,8 @@ export function useBatchMode(
 
   return {
     isBatchMode,
-    selectedIds,
+    selectedNovelIds,
+    selectedSeriesIds,
     matchedCount,
     matchedTruncated,
     countLoading,

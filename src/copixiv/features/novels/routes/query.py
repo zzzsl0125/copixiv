@@ -1,20 +1,20 @@
-"""Novel query endpoints — search, counts, ID scoping, and sorting."""
+"""Novel query endpoints — structured filters, counts, typed ID scoping, and sorting."""
 
 from __future__ import annotations
 
 import json
+import re
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 
-from copixiv.core.search import QuerySpec, SearchConditions, parse_search_keyword
+from copixiv.core.search import QuerySpec, SearchConditions
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.deps import (
     SessionFactoryDep,
     SourceRegistryDep,
     SourceServiceDep,
     UowDep,
-    require_api_key,
 )
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.novels.schemas import (
@@ -27,21 +27,91 @@ from copixiv.features.novels.schemas import (
     NovelListResponse,
     NovelsByIdsRequest,
     NovelsByIdsResponse,
+    SelectionKey,
     SortIdsRequest,
+    SortIdsResponse,
 )
 from copixiv.features.search_history import record_search_history
+from copixiv.sources.registry import SourceRegistry
 
-_SHELF_NAVIGATION_TYPES = frozenset({"is_favourite", "is_special_follow", "source"})
+router = APIRouter()
 
-
-def _filter_recordable_conditions(conditions: SearchConditions | None) -> SearchConditions:
-    """Drop pure shelf-navigation DSL filters so only real search terms are recorded."""
-    if not conditions:
-        return []
-    return [(qtype, value) for qtype, value in conditions if qtype not in _SHELF_NAVIGATION_TYPES]
+_BARE_EXTERNAL_ID_RE = re.compile(r"^\d{7,}$")
 
 
-router = APIRouter(dependencies=[Depends(require_api_key)])
+def build_query_conditions(
+    params: NovelFilterParams,
+    *,
+    source_registry: SourceRegistry | None = None,
+) -> tuple[SearchConditions, SearchConditions]:
+    """Compile structured query parameters into ``(all_conditions, recordable_conditions)``.
+
+    ``q`` is treated as pure free text (never split on ``;``), except when it matches
+    a registered external URL / prefixed ref or a bare external ID (7+ digits), in
+    which case it resolves cleanly to exact ``source_key`` matching.
+    """
+    conditions: SearchConditions = []
+    recordable: SearchConditions = []
+
+    if params.view == "favourites":
+        conditions.append(("is_favourite", "true"))
+    elif params.view == "special_follow":
+        conditions.append(("is_special_follow", "true"))
+
+    clean_source = params.source.strip() if params.source else ""
+    if clean_source:
+        conditions.append(("source", clean_source))
+
+    if params.series_id is not None:
+        val = str(params.series_id)
+        conditions.append(("series_id", val))
+        recordable.append(("series_id", val))
+
+    if params.author_id is not None:
+        val = str(params.author_id)
+        conditions.append(("author_id", val))
+        recordable.append(("author_id", val))
+
+    for raw_tag in params.tags:
+        tag = raw_tag.strip()
+        if tag:
+            conditions.append(("tags", tag))
+            recordable.append(("tags", tag))
+
+    clean_source_key = params.source_key.strip() if params.source_key else ""
+    if clean_source_key:
+        conditions.append(("source_key", clean_source_key))
+        recordable.append(("source_key", clean_source_key))
+
+    if params.has_epub is not None:
+        conditions.append(("has_epub", "true" if params.has_epub else "false"))
+
+    clean_q = params.q.strip() if params.q else ""
+    if clean_q:
+        parsed = (
+            source_registry.parse_ref(clean_q, preferred_source=clean_source or None)
+            if source_registry is not None
+            else None
+        )
+        if parsed is not None:
+            if not clean_source:
+                conditions.append(("source", parsed.source))
+            if parsed.kind == "chapter" and parsed.chapter_key:
+                skey = (
+                    f"{parsed.series_key}:{parsed.chapter_key}" if parsed.series_key else parsed.chapter_key
+                )
+            else:
+                skey = parsed.series_key
+            conditions.append(("source_key", skey))
+            recordable.append(("source_key", skey))
+        elif _BARE_EXTERNAL_ID_RE.fullmatch(clean_q):
+            conditions.append(("source_key", clean_q))
+            recordable.append(("source_key", clean_q))
+        else:
+            conditions.append(("keyword", clean_q))
+            recordable.append(("keyword", clean_q))
+
+    return conditions, recordable
 
 
 def parse_json_param(value: str | None, name: str) -> dict | None:
@@ -66,11 +136,11 @@ def get_novels(
     source_registry: SourceRegistryDep,
     params: Annotated[NovelListParams, Query()],
 ):
-    conditions = parse_search_keyword(params.keyword) if params.keyword else None
+    conditions, recordable = build_query_conditions(params, source_registry=source_registry)
     cursor_dict = parse_json_param(params.cursor, "cursor")
 
     spec = QuerySpec(
-        conditions=conditions or [],
+        conditions=conditions,
         order_by=params.order_by,
         order_direction=params.order_direction,
         cursor=cursor_dict,
@@ -91,11 +161,10 @@ def get_novels(
         if conditions and cursor_dict is None and not params.only_blocked:
             results["has_excluded"] = repo.has_excluded_novels(spec)
 
-    recordable_conditions = _filter_recordable_conditions(conditions)
-    if recordable_conditions and cursor_dict is None and not params.only_blocked and background_tasks:
+    if recordable and cursor_dict is None and not params.only_blocked and background_tasks:
         background_tasks.add_task(
             record_search_history,
-            recordable_conditions,
+            recordable,
             lambda: SqlUnitOfWork(session_factory),
         )
 
@@ -105,17 +174,13 @@ def get_novels(
 @router.get("/count", response_model=NovelCountResponse)
 def count_novels(
     uow: UowDep,
+    source_registry: SourceRegistryDep,
     params: Annotated[NovelFilterParams, Query()],
 ):
-    """匹配数（**有界**）+ 截断标志。
-
-    计数由 ``repo.COUNT_CAP`` 封顶（见 :class:`NovelCount`）：``total`` 保持
-    老客户端的读法不变，但被截断时它只是下界 —— ``truncated: true`` 表示真实
-    匹配数 > ``total``（调用方应显示 ``total+`` / ``≥ total``）。
-    """
-    conditions = parse_search_keyword(params.keyword) if params.keyword else None
+    """Bounded count of visible cards matching structured filters."""
+    conditions, _ = build_query_conditions(params, source_registry=source_registry)
     spec = QuerySpec(
-        conditions=conditions or [],
+        conditions=conditions,
         min_like=params.min_like,
         min_text=params.min_text,
         exclude_blocked_tags=params.exclude_blocked,
@@ -131,47 +196,45 @@ def count_novels(
 @router.get("/ids", response_model=NovelIdsResponse)
 def get_matching_novel_ids(
     uow: UowDep,
+    source_registry: SourceRegistryDep,
     params: Annotated[NovelFilterParams, Query()],
 ):
-    """All VISIBLE IDs matching the filters — powers the 「全选匹配」bulk-add action.
-
-    No size cap: the selection itself may be any size (operations beyond
-    the sync cap run as background tasks).
-
-    ``total`` 直接取 ID 列表长度（精确、免费），**不**再打一次有界计数：
-    有界计数的值会与这里完整返回的 ID 数不一致。
-    """
-    conditions = parse_search_keyword(params.keyword) if params.keyword else None
+    """All visible typed ``{novel_ids, series_ids}`` matching the current filters."""
+    conditions, _ = build_query_conditions(params, source_registry=source_registry)
     spec = QuerySpec(
-        conditions=conditions or [],
+        conditions=conditions,
         min_like=params.min_like,
         min_text=params.min_text,
         exclude_blocked_tags=params.exclude_blocked,
     )
     with uow.begin(read_only=True):
-        ids = SQLAlchemyNovelRepository(uow.session).list_matching_ids(spec)
-    return NovelIdsResponse(ids=ids, total=len(ids))
+        novel_ids, series_ids = SQLAlchemyNovelRepository(uow.session).list_matching_keys(spec)
+    return NovelIdsResponse(
+        novel_ids=novel_ids,
+        series_ids=series_ids,
+        total=len(novel_ids) + len(series_ids),
+    )
 
 
-@router.post("/sort-ids", response_model=NovelIdsResponse)
+@router.post("/sort-ids", response_model=SortIdsResponse)
 def sort_novel_ids(
     body: SortIdsRequest,
     uow: UowDep,
 ):
-    """Order an explicit id list by a novel column — 「查看已选」排序.
-
-    Returns the same ids ordered by id/like/view/text/create_time (missing ids dropped).
-    """
-    ids = sorted({int(i) for i in body.novel_ids})
-    if not ids:
-        return NovelIdsResponse(ids=[], total=0)
+    """Order an explicit typed selection by a novel column — 「查看已选」排序."""
+    if not body.novel_ids and not body.series_ids:
+        return SortIdsResponse(items=[], total=0)
     with uow.begin(read_only=True):
-        ordered = SQLAlchemyNovelRepository(uow.session).sort_novel_ids(
-            ids,
+        ordered = SQLAlchemyNovelRepository(uow.session).sort_selection_keys(
+            body.novel_ids,
+            body.series_ids,
             body.order_by,
             body.order_direction,
         )
-    return NovelIdsResponse(ids=ordered, total=len(ordered))
+    items = [
+        SelectionKey(kind="series" if is_series else "novel", id=item_id) for is_series, item_id in ordered
+    ]
+    return SortIdsResponse(items=items, total=len(items))
 
 
 @router.post("/by-ids", response_model=NovelsByIdsResponse)
@@ -181,13 +244,17 @@ def get_novels_by_ids(
     source_service: SourceServiceDep,
     source_registry: SourceRegistryDep,
 ):
-    """Novel details for an explicit ID list — powers the 「查看已选」view.
-
-    Preserves the caller's ID order; missing IDs are dropped.
-    """
+    """Hydrated cards for an explicit typed selection — powers the 「查看已选」view."""
+    ordered_items = (
+        [(item.kind == "series", int(item.id)) for item in body.items] if body.items is not None else None
+    )
     with uow.begin(read_only=True):
         repo = SQLAlchemyNovelRepository(uow.session)
-        novels = repo.get_novel_cards_by_ids(body.novel_ids)
+        novels = repo.get_cards_by_keys(
+            body.novel_ids,
+            body.series_ids,
+            items=ordered_items,
+        )
         repo.hydrate_links(
             novels,
             source_service=source_service,
@@ -200,24 +267,23 @@ def get_novels_by_ids(
 def match_novel_ids(
     body: MatchIdsRequest,
     uow: UowDep,
-    exclude_blocked: Annotated[bool | None, Query()] = None,
+    source_registry: SourceRegistryDep,
 ):
-    """Subset of *novel_ids* that match the filters — scoped 「清除选择」.
-
-    Intersects the accumulated selection with the CURRENT search scope so
-    the clear action only removes what belongs to the visible scope (the
-    rest of the selection survives across searches).
-    """
-    conditions = parse_search_keyword(body.keyword) if body.keyword else None
+    """Intersect a typed selection with the current structured filter scope."""
+    conditions, _ = build_query_conditions(body, source_registry=source_registry)
     scope_spec = QuerySpec(
-        conditions=conditions or [],
+        conditions=conditions,
         min_like=body.min_like,
         min_text=body.min_text,
-        exclude_blocked_tags=exclude_blocked,
+        exclude_blocked_tags=body.exclude_blocked,
     )
     with uow.begin(read_only=True):
-        matching = SQLAlchemyNovelRepository(uow.session).filter_ids_in_scope(
+        matched_novels, matched_series = SQLAlchemyNovelRepository(uow.session).filter_keys_in_scope(
             body.novel_ids,
+            body.series_ids,
             scope_spec,
         )
-    return MatchIdsResponse(matching_ids=matching)
+    return MatchIdsResponse(
+        matching_novel_ids=matched_novels,
+        matching_series_ids=matched_series,
+    )

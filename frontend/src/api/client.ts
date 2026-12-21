@@ -1,32 +1,16 @@
-import createClient, { type Middleware } from 'openapi-fetch'
+import createClient from 'openapi-fetch'
 import type { paths } from '../types/api.generated'
 import { ApiError, extractFastApiDetail } from './errors'
 
 const apiBaseUrl = '/api'
 
-// Optional backend API key (config.yaml `security.api_key`). Empty means
-// disabled; when configured at build time every proxied /api request carries
-// X-API-Key via the middleware below.
-const apiKey = (import.meta.env.VITE_API_KEY as string | undefined) || ''
-
-const authMiddleware: Middleware = {
-  onRequest({ request }) {
-    if (apiKey) {
-      request.headers.set('X-API-Key', apiKey)
-    }
-    return request
-  },
-}
-
 export const apiClient = createClient<paths>({
   baseUrl: '',
   querySerializer: {
-    // FastAPI binds repeated query params (excluded_ids=1&excluded_ids=2) to list[int].
+    // FastAPI binds repeated query params (tags=a&tags=b) to list[str].
     array: { style: 'form', explode: true },
   },
 })
-
-apiClient.use(authMiddleware)
 
 export function unwrap<T>(
   result: { data?: T; error?: unknown; response: Response },
@@ -56,16 +40,11 @@ export function unwrapVoid(
 }
 
 /**
- * Build a browser-navigable API URL for a download. When an API key is
- * configured it is appended as `?api_key=` because a plain anchor/window
- * navigation cannot carry the X-API-Key header — this lets us download by
- * navigating directly to the endpoint (blob: object URLs are unsupported in
- * some in-app browsers / WebViews, so the frontend must not rely on them).
+ * Build a browser-navigable API URL for direct downloads (plain anchor / window
+ * navigation avoids blob: URL issues in WebViews).
  */
 export function buildApiUrl(path: string): string {
-  if (!apiKey) return `${apiBaseUrl}${path}`
-  const sep = path.includes('?') ? '&' : '?'
-  return `${apiBaseUrl}${path}${sep}api_key=${encodeURIComponent(apiKey)}`
+  return `${apiBaseUrl}${path}`
 }
 
 /**
@@ -80,7 +59,6 @@ export function uploadWithProgress<T>(
   return new Promise<T>((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', `${apiBaseUrl}${path}`)
-    if (apiKey) xhr.setRequestHeader('X-API-Key', apiKey)
 
     const onAbort = () => xhr.abort()
     options?.signal?.addEventListener('abort', onAbort, { once: true })

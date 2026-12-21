@@ -754,6 +754,82 @@ class SQLAlchemyNovelReadRepository:
         existing.sort(key=functools.cmp_to_key(_cmp_ids))
         return existing
 
+    def sort_selection_keys(
+        self,
+        novel_ids: Sequence[int],
+        series_ids: Sequence[int],
+        order_by: str = "like",
+        order_direction: str = "DESC",
+    ) -> list[tuple[bool, int]]:
+        """Sort explicit ``(novel_ids, series_ids)`` together, returning ``[(is_series, id), ...]``."""
+        unique_nids = list(dict.fromkeys(int(nid) for nid in novel_ids))
+        unique_sids = list(dict.fromkeys(int(sid) for sid in series_ids))
+        if not unique_nids and not unique_sids:
+            return []
+        if order_by not in ("id", "like", "view", "text", "create_time"):
+            return [(True, sid) for sid in unique_sids] + [(False, nid) for nid in unique_nids]
+
+        descending = order_direction.upper() == "DESC"
+        eng = self._require_engine()
+        rust_novels = eng.get_novel_rows_by_ids(unique_nids) if unique_nids else []
+        rust_series = eng.get_series_rows_by_ids(unique_sids) if unique_sids else []
+        if len(rust_novels) == len(unique_nids) and len(rust_series) == len(unique_sids):
+            return eng.sort_keys(unique_nids, unique_sids, order_by=order_by, descending=descending)
+
+        # Fallback merge for items not indexed as top-level docs (e.g., chapters of a folded series)
+        sort_vals: dict[tuple[bool, int], tuple[Any, int]] = {}
+        for rec in rust_novels:
+            sort_vals[(False, int(rec.id))] = (_slim_sort_value(rec, order_by), int(rec.id))
+        for rec in rust_series:
+            if rec.series_id is not None:
+                sort_vals[(True, int(rec.series_id))] = (_slim_sort_value(rec, order_by), int(rec.id))
+
+        missing_nids = [nid for nid in unique_nids if (False, nid) not in sort_vals]
+        if missing_nids:
+            cols: dict[str, Any] = {
+                "id": models.Novel.id,
+                "like": models.Novel.likes,
+                "view": models.Novel.views,
+                "text": models.Novel.char_count,
+                "create_time": models.Novel.create_time,
+            }
+            col = cols[order_by]
+            rows = self.session.execute(
+                select(models.Novel.id, col).where(models.Novel.id == any_(cast(Any, missing_nids)))
+            ).all()
+            for nid, raw_val in rows:
+                nid_int = int(nid)
+                if order_by == "id":
+                    val: Any = nid_int
+                elif order_by == "create_time":
+                    val = datetime_to_us(raw_val) if raw_val is not None else None
+                else:
+                    val = raw_val
+                sort_vals[(False, nid_int)] = (val, nid_int)
+
+        missing_sids = [sid for sid in unique_sids if (True, sid) not in sort_vals]
+        for sid in missing_sids:
+            card = self.get_folded_series_card(sid)
+            if card is not None:
+                if order_by == "create_time":
+                    val = datetime_to_us(card.create_time) if card.create_time is not None else None
+                else:
+                    val = getattr(card, order_by, card.id)
+                sort_vals[(True, sid)] = (val, int(card.id))
+
+        keys: list[tuple[bool, int]] = [
+            *[(True, sid) for sid in unique_sids if (True, sid) in sort_vals],
+            *[(False, nid) for nid in unique_nids if (False, nid) in sort_vals],
+        ]
+
+        def _cmp_keys(a: tuple[bool, int], b: tuple[bool, int]) -> int:
+            va, ta = sort_vals[a]
+            vb, tb = sort_vals[b]
+            return _compare_field_tie(va, ta, vb, tb, descending=descending)
+
+        keys.sort(key=functools.cmp_to_key(_cmp_keys))
+        return keys
+
     def _query_series_chapters_pg(
         self,
         spec: QuerySpec,
@@ -1051,6 +1127,14 @@ class SQLAlchemyNovelReadRepository:
         eng = self._require_engine()
         return eng.list_matching_ids(self._compile_engine_query(spec))
 
+    def list_matching_keys(self, spec: QuerySpec) -> tuple[list[int], list[int]]:
+        """Return visible ``(novel_ids, series_ids)`` matching *spec*, unpaginated."""
+        explicit_sid = self._extract_explicit_series_id(spec)
+        if explicit_sid is not None:
+            return sorted(c.id for c in self._query_series_chapters_pg(spec, explicit_sid)), []
+        eng = self._require_engine()
+        return eng.list_matching_keys(self._compile_engine_query(spec))
+
     def filter_ids_in_scope(
         self,
         novel_ids: list[int],
@@ -1066,6 +1150,47 @@ class SQLAlchemyNovelReadRepository:
             )
         eng = self._require_engine()
         return eng.list_matching_ids(self._compile_engine_query(spec, restrict_ids=novel_ids))
+
+    def filter_keys_in_scope(
+        self,
+        novel_ids: Sequence[int],
+        series_ids: Sequence[int],
+        spec: QuerySpec,
+    ) -> tuple[list[int], list[int]]:
+        """Intersect explicit ``(novel_ids, series_ids)`` with *spec*."""
+        if not novel_ids and not series_ids:
+            return [], []
+        explicit_sid = self._extract_explicit_series_id(spec)
+        if explicit_sid is not None:
+            matched_novels = (
+                sorted(
+                    c.id
+                    for c in self._query_series_chapters_pg(
+                        spec,
+                        explicit_sid,
+                        restrict_ids=list(novel_ids),
+                    )
+                )
+                if novel_ids
+                else []
+            )
+            return matched_novels, []
+        eng = self._require_engine()
+        return eng.filter_matching_keys(novel_ids, series_ids, self._compile_engine_query(spec))
+
+    def list_novel_ids_by_series(self, series_ids: Sequence[int]) -> list[int]:
+        """Return every novel ID belonging to any series in *series_ids*."""
+        unique_sids = sorted({int(sid) for sid in series_ids})
+        if not unique_sids:
+            return []
+        rows = (
+            self.session.execute(
+                select(models.Novel.id).where(models.Novel.series_id == any_(cast(Any, unique_sids)))
+            )
+            .scalars()
+            .all()
+        )
+        return sorted(int(nid) for nid in rows)
 
     def get_novel_cards_by_ids(self, novel_ids: list[int]) -> list[NovelBase]:
         """Return card-projection novel models for the given IDs, in caller order."""
@@ -1088,6 +1213,52 @@ class SQLAlchemyNovelReadRepository:
                     is_special_follow=bool(is_sf),
                 )
         return [by_id[int(nid)] for nid in novel_ids if int(nid) in by_id]
+
+    def get_cards_by_keys(
+        self,
+        novel_ids: Sequence[int] = (),
+        series_ids: Sequence[int] = (),
+        *,
+        items: Sequence[tuple[bool, int]] | None = None,
+    ) -> list[NovelBase]:
+        """Return cards for explicit ``(novel_ids, series_ids)`` or ordered ``[(is_series, id)]``."""
+        if items is not None:
+            req_nids = [int(item_id) for is_s, item_id in items if not is_s]
+            req_sids = [int(item_id) for is_s, item_id in items if is_s]
+        else:
+            req_nids = [int(nid) for nid in novel_ids]
+            req_sids = [int(sid) for sid in series_ids]
+
+        eng = self._require_engine()
+        novels_by_id: dict[int, NovelBase] = {}
+        if req_nids:
+            for card in self.get_novel_cards_by_ids(list(dict.fromkeys(req_nids))):
+                novels_by_id[int(card.id)] = card
+
+        series_by_id: dict[int, NovelBase] = {}
+        if req_sids:
+            unique_sids = list(dict.fromkeys(req_sids))
+            for rec in eng.get_series_rows_by_ids(unique_sids):
+                if rec.series_id is not None:
+                    series_by_id[int(rec.series_id)] = _novel_from_record(rec)
+            for sid in unique_sids:
+                if sid not in series_by_id:
+                    folded_card = self.get_folded_series_card(sid)
+                    if folded_card is not None:
+                        series_by_id[sid] = folded_card
+
+        if items is not None:
+            out: list[NovelBase] = []
+            for is_series, item_id in items:
+                lookup = series_by_id if is_series else novels_by_id
+                found = lookup.get(int(item_id))
+                if found is not None:
+                    out.append(found)
+            return out
+
+        out = [series_by_id[sid] for sid in req_sids if sid in series_by_id]
+        out.extend(novels_by_id[nid] for nid in req_nids if nid in novels_by_id)
+        return out
 
     def get_series_chapters(self, series_id: int) -> list[StoredNovel]:
         """Return all chapters of *series_id* ordered by chapter index then ID."""

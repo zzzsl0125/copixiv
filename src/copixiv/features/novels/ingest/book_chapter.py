@@ -298,7 +298,7 @@ class BookChapterIngestor:
             return await read_transaction(uow, _read)
 
         plugin = self._source_registry.get(source) if self._source_registry is not None else None
-        defaults = plugin.manifest.default_config() if plugin is not None else {}
+        defaults = plugin.default_config() if plugin is not None else {}
         return SourceRuntimeConfig.from_values(source, True, defaults), ()
 
     async def _record_chapter_failure(

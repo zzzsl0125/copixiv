@@ -102,7 +102,7 @@ describe('Phase 1C regression fixes', () => {
 
     const wrapper = mount(NovelHeader, {
       props: {
-        filters: { keyword: '', order_by: 'random', order_direction: 'DESC' },
+        filters: { q: '', order_by: 'random', order_direction: 'DESC' },
       },
       global: {
         provide: {

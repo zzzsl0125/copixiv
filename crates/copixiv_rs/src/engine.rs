@@ -171,8 +171,35 @@ impl NovelIndex {
         self.inner.read().list_matching_ids(filter)
     }
 
+    pub fn list_matching_keys(&self, filter: &QueryFilter) -> (Vec<i64>, Vec<i64>) {
+        self.inner.read().list_matching_keys(filter)
+    }
+
+    pub fn filter_matching_keys(
+        &self,
+        novel_ids: &[i64],
+        series_ids: &[i64],
+        filter: &QueryFilter,
+    ) -> (Vec<i64>, Vec<i64>) {
+        self.inner
+            .read()
+            .filter_matching_keys(novel_ids, series_ids, filter)
+    }
+
     pub fn sort_ids(&self, novel_ids: &[i64], axis: SortAxis, descending: bool) -> Vec<i64> {
         self.inner.read().sort_ids(novel_ids, axis, descending)
+    }
+
+    pub fn sort_keys(
+        &self,
+        novel_ids: &[i64],
+        series_ids: &[i64],
+        axis: SortAxis,
+        descending: bool,
+    ) -> Vec<(bool, i64)> {
+        self.inner
+            .read()
+            .sort_keys(novel_ids, series_ids, axis, descending)
     }
 }
 
@@ -565,5 +592,44 @@ mod tests {
         assert_eq!(sk_rows.len(), 1);
         assert_eq!(sk_rows[0].id, 30);
         assert_eq!(sk_rows[0].source_key, "esj:30");
+    }
+
+    #[test]
+    fn typed_key_list_filter_and_sort_separate_novels_and_series() {
+        let mut s_card = custom_row(100, "esj", Some(1), Some(50), "Folded Book", vec!["magic"]);
+        s_card.is_series = true;
+        s_card.chapter_count = 3;
+        s_card.like = 500;
+
+        let mut n_low = sample_row(10, "Standalone Low", vec!["magic"]);
+        n_low.like = 100;
+        let mut n_high = sample_row(20, "Standalone High", vec!["romance"]);
+        n_high.like = 900;
+
+        let mut b = StagingBuilder::new(8);
+        b.push_batch(vec![n_low, n_high, s_card]);
+        let engine = NovelIndex::new();
+        engine.swap_state(b.finalize(vec![], true));
+
+        let (nids, sids) = engine.list_matching_keys(&QueryFilter::default());
+        assert_eq!(nids, vec![10, 20]);
+        assert_eq!(sids, vec![50]);
+
+        let f_magic = QueryFilter {
+            tags: vec!["magic".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            engine.filter_matching_keys(&[10, 20, 999], &[50, 888], &f_magic),
+            (vec![10], vec![50])
+        );
+
+        let sorted = engine.sort_keys(
+            &[10, 20],
+            &[50],
+            SortAxis::Numeric(NumericField::Like),
+            true,
+        );
+        assert_eq!(sorted, vec![(false, 20), (true, 50), (false, 10)]);
     }
 }

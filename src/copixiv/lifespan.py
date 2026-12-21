@@ -83,8 +83,8 @@ def create_lifespan(
             def _load_startup_runtime() -> tuple[str | None, tuple[bool, str, str]]:
                 uow = SqlUnitOfWork(sf)
                 with uow.begin(read_only=True):
-                    proxy = resolve_effective_global_proxy(uow.session, config) or None
-                    telegram = resolve_effective_telegram(uow.session, config)
+                    proxy = resolve_effective_global_proxy(uow.session) or None
+                    telegram = resolve_effective_telegram(uow.session)
                     return proxy, telegram
 
             proxy_url, (tg_enabled, tg_token, tg_chat_id) = await asyncio.to_thread(_load_startup_runtime)
@@ -94,14 +94,9 @@ def create_lifespan(
 
             account_pool = AccountPool(
                 http_client=http_manager.get_client(SOURCE_PIXIV),
-                min_interval=config.pixiv_client.min_interval,
-                cooling_duration=config.pixiv_client.cooling_duration,
                 http_client_borrower=lambda: http_manager.borrow(SOURCE_PIXIV),
             )
-            client = PixivClient(
-                account_pool=account_pool,
-                max_concurrency=config.pixiv_client.max_concurrency,
-            )
+            client = PixivClient(account_pool=account_pool)
 
             source_registry = SourceRegistry(
                 [
@@ -109,15 +104,12 @@ def create_lifespan(
                         http_manager=http_manager,
                         account_pool=account_pool,
                         client=client,
-                        default_min_interval=config.pixiv_client.min_interval,
-                        default_cooling_duration=config.pixiv_client.cooling_duration,
-                        default_max_concurrency=config.pixiv_client.max_concurrency,
                     ),
                     LocalSourcePlugin(),
                     EsjSourcePlugin(http_manager=http_manager),
                 ]
             )
-            source_service = SourceService(sf, source_registry, http_manager, config)
+            source_service = SourceService(sf, source_registry, http_manager)
             account_pool.set_on_invalid(source_service.mark_pixiv_token_invalid)
             await asyncio.to_thread(source_service.bootstrap)
             await http_manager.aclose_retired()

@@ -17,19 +17,38 @@ from copixiv.features.novels.ingest import persist_novels
 from copixiv.middleware import HostValidationMiddleware
 
 
-def _build_test_app(db_session_factory, tmp_path: Path, *, api_key: str = ""):
-    return make_test_app(db_session_factory, tmp_path, api_key=api_key)
+def _build_test_app(
+    db_session_factory,
+    tmp_path: Path,
+    *,
+    allowed_cidrs: list[str] | None = None,
+    allowed_hosts: list[str] | None = None,
+    allowed_origins: list[str] | None = None,
+):
+    return make_test_app(
+        db_session_factory,
+        tmp_path,
+        allowed_cidrs=allowed_cidrs,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
 
 
-def test_security_middlewares_host_and_api_key(db_session_factory, tmp_path: Path):
-    app = _build_test_app(db_session_factory, tmp_path, api_key="secret-xyz")
+def test_security_middlewares_cidr_host_and_csrf(db_session_factory, tmp_path: Path):
+    from copixiv.middleware import AllowedCidrMiddleware
+
+    app = _build_test_app(
+        db_session_factory,
+        tmp_path,
+        allowed_cidrs=["127.0.0.0/8", "::1/128", "10.144.0.0/16"],
+        allowed_hosts=["nas.local"],
+    )
     with TestClient(app, base_url="http://localhost") as client:
-        # Invalid Host rejected with 400 (even with valid API key or CORS preflight OPTIONS)
-        bad_host = client.get(
-            "/api/novels",
-            headers={"Host": "evil.example", "X-API-Key": "secret-xyz"},
-        )
-        assert bad_host.status_code == 400
+        # Invalid Host rejected with 400 (including CORS preflight OPTIONS)
+        assert client.get("/api/novels", headers={"Host": "evil.example"}).status_code == 400
+        assert client.get("/api/novels", headers={"Host": "8.8.8.8"}).status_code == 400
+        assert client.get("/api/novels", headers={"Host": "10.144.1.5"}).status_code == 200
+        assert client.get("/api/novels", headers={"Host": "nas.local"}).status_code == 200
 
         bad_preflight = client.options(
             "/api/novels",
@@ -41,44 +60,72 @@ def test_security_middlewares_host_and_api_key(db_session_factory, tmp_path: Pat
         )
         assert bad_preflight.status_code == 400
 
-        # Standard routes require X-API-Key header (?api_key query param is rejected)
-        assert client.get("/api/novels").status_code == 401
-        assert client.get("/api/novels?api_key=secret-xyz").status_code == 401
-        assert client.get("/api/novels", headers={"X-API-Key": "wrong"}).status_code == 401
+        # Localhost requests need zero API key friction (no X-API-Key / ?api_key=)
+        assert client.get("/api/novels").status_code == 200
+        assert client.get("/api/novels/999999/download").status_code == 404
+        assert client.get("/api/novels/export/999999/download").status_code == 404
 
-        # Valid X-API-Key allowed
-        ok = client.get("/api/novels", headers={"X-API-Key": "secret-xyz"})
-        assert ok.status_code == 200
+        # Mutating requests reject cross-origin Origin / cross-site Sec-Fetch-Site with 403
+        assert (
+            client.post(
+                "/api/tag-preferences",
+                json={"tag": "csrf_test", "preference": "blocked"},
+                headers={"Origin": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/tag-preferences",
+                json={"tag": "csrf_test", "preference": "blocked"},
+                headers={"Origin": "null"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/tag-preferences",
+                json={"tag": "csrf_test", "preference": "blocked"},
+                headers={"Sec-Fetch-Site": "cross-site"},
+            ).status_code
+            == 403
+        )
+        # Same-origin and allow-listed origins pass cleanly
+        assert client.post(
+            "/api/tag-preferences",
+            json={"tag": "csrf_ok", "preference": "blocked"},
+            headers={"Origin": "http://localhost", "Sec-Fetch-Site": "same-origin"},
+        ).status_code in (200, 201)
 
-        # Download routes reject missing/wrong key (401) and accept ?api_key query param (404 when absent)
-        assert client.get("/api/novels/999999/download").status_code == 401
-        assert client.get("/api/novels/export/999999/download").status_code == 401
-        assert client.get("/api/novels/999999/download?api_key=wrong").status_code == 401
-        assert client.get("/api/novels/999999/download?api_key=secret-xyz").status_code == 404
-        assert client.get("/api/novels/export/999999/download?api_key=secret-xyz").status_code == 404
-
-    # Duplicate Host headers rejected at ASGI layer
-    async def _run_dup_host() -> int:
-        sent: list[dict] = []
-
+    # Duplicate Host headers rejected & non-CIDR client IPs rejected at ASGI layer
+    async def _run_asgi_checks() -> tuple[int, int, int]:
         async def _dummy_app(_scope, _receive, _send):
             await _send({"type": "http.response.start", "status": 200, "headers": []})
 
         async def _recv():
             return {"type": "http.request"}
 
-        async def _send(msg):
-            sent.append(msg)
+        async def _call(mw, scope) -> int:
+            sent: list[dict] = []
 
-        mw = HostValidationMiddleware(_dummy_app)
-        scope = {
-            "type": "http",
-            "headers": [(b"host", b"localhost"), (b"host", b"evil.example")],
-        }
-        await mw(scope, _recv, _send)
-        return sent[0]["status"]
+            async def _send(msg):
+                sent.append(msg)
 
-    assert asyncio.run(_run_dup_host()) == 400
+            await mw(scope, _recv, _send)
+            return sent[0]["status"]
+
+        dup_host_status = await _call(
+            HostValidationMiddleware(_dummy_app),
+            {"type": "http", "headers": [(b"host", b"localhost"), (b"host", b"evil.example")]},
+        )
+        cidr_mw = AllowedCidrMiddleware(_dummy_app, allowed_cidrs=["127.0.0.0/8", "10.144.0.0/16"])
+        blocked_ip = await _call(cidr_mw, {"type": "http", "client": ("198.51.100.7", 12345), "headers": []})
+        allowed_easytier = await _call(
+            cidr_mw, {"type": "http", "client": ("::ffff:10.144.2.9", 12345), "headers": []}
+        )
+        return dup_host_status, blocked_ip, allowed_easytier
+
+    assert asyncio.run(_run_asgi_checks()) == (400, 403, 200)
 
 
 def test_novels_query_validation_and_patch_policy(
@@ -102,8 +149,8 @@ def test_novels_query_validation_and_patch_policy(
 
     app = _build_test_app(db_session_factory, tmp_path)
     with TestClient(app, base_url="http://localhost") as client:
-        bad_query = client.get("/api/novels", params={"keyword": "id:notanint"})
-        assert bad_query.status_code == 400
+        bad_query = client.get("/api/novels", params={"author_id": "notanint"})
+        assert bad_query.status_code == 422
 
         non_dict_cursor = client.get("/api/novels", params={"cursor": "[]"})
         assert non_dict_cursor.status_code == 400
@@ -254,7 +301,7 @@ def test_lifespan_defers_runtime_init_and_cleans_up_resources(
     import os
 
     from copixiv.app import create_app
-    from copixiv.config import AppConfig, BackupConfig, PathConfig, SecurityConfig
+    from copixiv.config import AppConfig, ServerConfig
     from copixiv.db.engine import create_database_engine
 
     test_db_url = os.environ.get(
@@ -275,9 +322,8 @@ def test_lifespan_defers_runtime_init_and_cleans_up_resources(
     owned_app = create_app(
         config=AppConfig(
             database_url=test_db_url,
-            path=PathConfig(download=str(tmp_path / "dl")),
-            backup=BackupConfig(dir=str(tmp_path / "bk")),
-            security=SecurityConfig(allowed_hosts=["localhost"]),
+            data_dir=str(tmp_path),
+            server=ServerConfig(allowed_hosts=["localhost"]),
         ),
         log_dir=str(tmp_path / "logs"),
         skip_init_db=True,

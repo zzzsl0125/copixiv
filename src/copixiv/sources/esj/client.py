@@ -7,7 +7,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TypeVar
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, urljoin
 from weakref import WeakKeyDictionary
 
 import httpx
@@ -15,9 +15,13 @@ from pydantic import JsonValue
 
 from copixiv.core.exceptions import DomainError, NotFoundError, SourceChallengeError, ValidationError
 from copixiv.core.models import SOURCE_ESJ
-from copixiv.core.sources import SourceCredentialRecord, SourceRuntimeConfig, SourceTestResult
+from copixiv.core.sources import (
+    SourceCredentialRecord,
+    SourceRuntimeConfig,
+    SourceTestResult,
+    validate_esj_base_url,
+)
 from copixiv.sources.esj.parser import (
-    DEFAULT_ESJ_BASE_URL,
     extract_jinjing_token,
     is_challenge_html,
     is_password_challenge_html,
@@ -98,20 +102,8 @@ class EsjRequestError(EsjError):
 
 
 def normalize_esj_base_url(raw: str | None) -> str:
-    """Validate and normalize an ESJZone base URL (defaulting blank input)."""
-    if raw is None:
-        return DEFAULT_ESJ_BASE_URL
-    cleaned = raw.strip()
-    if not cleaned:
-        return DEFAULT_ESJ_BASE_URL
-    if "://" not in cleaned:
-        cleaned = f"https://{cleaned}"
-    parsed = urlparse(cleaned)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.netloc:
-        raise ValidationError("ESJ 站点地址必须是有效的 http/https URL")
-    path = parsed.path.rstrip("/")
-    return f"{scheme}://{parsed.netloc}{path}"
+    """Validate and normalize an ESJZone base URL (defaulting blank input, blocking SSRF targets)."""
+    return validate_esj_base_url(raw)
 
 
 def resolve_esj_base_url(runtime: SourceRuntimeConfig) -> str:

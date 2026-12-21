@@ -1059,7 +1059,7 @@ def test_cross_source_novel_hydration_and_dynamic_esj_base_url(
 
             drill_res = client.get(
                 "/api/novels",
-                params={"keyword": f"series_id:{esj_sid};", "order_by": "id", "order_direction": "ASC"},
+                params={"series_id": esj_sid, "order_by": "id", "order_direction": "ASC"},
             )
             assert drill_res.status_code == 200
             drill_items = drill_res.json()["novels"]
@@ -1116,7 +1116,7 @@ def test_cross_source_novel_hydration_and_dynamic_esj_base_url(
         assert dis.status_code == 200
         assert dis.json()["enabled"] is False
 
-        esj_only = client.get("/api/novels", params={"keyword": "source:esj;", "order_by": "id"})
+        esj_only = client.get("/api/novels", params={"source": "esj", "order_by": "id"})
         assert esj_only.status_code == 200
         assert [n["id"] for n in esj_only.json()["novels"]] == [esj_nid]
         _assert_hydration(
@@ -1241,6 +1241,7 @@ def test_author_and_series_search_routes_and_filters(
                 "author_id": 10,
                 "author_name": "山田太郎_ESJ",
                 "source": SOURCE_ESJ,
+                "source_key": "uid:10",
                 "novel_count": 2,
             }
         ]
@@ -1258,6 +1259,7 @@ def test_author_and_series_search_routes_and_filters(
                 "author_id": 200,
                 "author_name": "山田Pixiv",
                 "source": SOURCE_PIXIV,
+                "source_key": "200",
                 "novel_count": 1,
             }
         ]
@@ -1293,6 +1295,7 @@ def test_author_and_series_search_routes_and_filters(
                 "series_id": 300,
                 "series_name": "異世界冒險_Pixiv",
                 "source": SOURCE_PIXIV,
+                "source_key": "300",
                 "author_id": 200,
                 "novel_count": 1,
             }
@@ -1305,6 +1308,7 @@ def test_author_and_series_search_routes_and_filters(
                 "series_id": 10,
                 "series_name": "異世界冒險_ESJ",
                 "source": SOURCE_ESJ,
+                "source_key": "10",
                 "author_id": 10,
                 "novel_count": 2,
             }

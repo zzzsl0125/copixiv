@@ -13,6 +13,8 @@ from copixiv.lifespan import create_lifespan, resolve_config
 from copixiv.log import logger, setup_logging
 from copixiv.middleware import (
     AccessLogMiddleware,
+    AllowedCidrMiddleware,
+    CsrfProtectionMiddleware,
     HostValidationMiddleware,
 )
 
@@ -29,9 +31,6 @@ _INDEX_CACHE = {"Cache-Control": "no-cache"}
 
 def mount_routers(app: FastAPI) -> None:
     """Mount every API router on *app*."""
-    from fastapi import Depends
-
-    from copixiv.deps import require_api_key
     from copixiv.features import search_history
     from copixiv.features.authors import api as authors
     from copixiv.features.failures import api as failed_novels
@@ -44,71 +43,57 @@ def mount_routers(app: FastAPI) -> None:
     from copixiv.features.tags import preferences as tag_preferences
     from copixiv.tasks import api as tasks
 
-    auth = [Depends(require_api_key)]
-
     app.include_router(
         authors.router,
         prefix="/api/novels/author",
         tags=["novels"],
-        dependencies=auth,
     )
     app.include_router(
         series.router,
         prefix="/api/novels/series",
         tags=["novels"],
-        dependencies=auth,
     )
-    # Each novels sub-router applies require_api_key or require_download_api_key;
-    # mount individually so ``@router.get("")`` gets a non-empty prefix.
     for sub_router in novels.ROUTERS:
         app.include_router(sub_router, prefix="/api/novels", tags=["novels"])
     app.include_router(
         tasks.router,
         prefix="/api/tasks",
         tags=["tasks"],
-        dependencies=auth,
     )
     app.include_router(
         system.router,
         prefix="/api/system",
         tags=["system"],
-        dependencies=auth,
     )
     app.include_router(
         tag_preferences.router,
         prefix="/api/tag-preferences",
         tags=["tag_preferences"],
-        dependencies=auth,
     )
     app.include_router(
         tag_aliases.router,
         prefix="/api/tag-aliases",
         tags=["tag_aliases"],
-        dependencies=auth,
     )
     app.include_router(
         search_history.router,
         prefix="/api/search-history",
         tags=["search_history"],
-        dependencies=auth,
     )
     app.include_router(
         sources.router,
         prefix="/api/sources",
         tags=["sources"],
-        dependencies=auth,
     )
     app.include_router(
         failed_novels.router,
         prefix="/api/failed-novels",
         tags=["failed-novels"],
-        dependencies=auth,
     )
     app.include_router(
         library.router,
         prefix="/api/library",
         tags=["library"],
-        dependencies=auth,
     )
 
 
@@ -169,16 +154,25 @@ def create_app(
         GZipMiddleware,
     )
 
-    # Order (outermost -> innermost): Host -> AccessLog -> CORS -> GZip
+    # Order (outermost -> innermost): CIDR -> Host -> CSRF -> AccessLog -> CORS -> GZip
     middlewares = [
         Middleware(
+            AllowedCidrMiddleware,
+            allowed_cidrs=resolved_config.server.allowed_cidrs,
+        ),
+        Middleware(
             HostValidationMiddleware,
-            allowed_hosts=resolved_config.security.allowed_hosts,
+            allowed_hosts=resolved_config.server.allowed_hosts,
+            allowed_cidrs=resolved_config.server.allowed_cidrs,
+        ),
+        Middleware(
+            CsrfProtectionMiddleware,
+            allowed_origins=resolved_config.server.allowed_origins or [],
         ),
         Middleware(AccessLogMiddleware),
         Middleware(
             CORSMiddleware,
-            allow_origins=resolved_config.security.allowed_origins or [],
+            allow_origins=resolved_config.server.allowed_origins or [],
             allow_credentials=False,
             allow_methods=["*"],
             allow_headers=["*"],
@@ -243,14 +237,16 @@ def main() -> None:
     """Run the uvicorn server (used by the ``copixiv`` console script)."""
     import uvicorn
 
-    port = int(os.environ.get("PORT", "9000"))
+    cfg = resolve_config(None)
+    host = os.environ.get("HOST") or cfg.server.bind_host
+    port = int(os.environ.get("PORT") or cfg.server.port)
     ensure_port_free(port)
 
     try:
         uvicorn.run(
             "copixiv.app:create_app",
             factory=True,
-            host="0.0.0.0",
+            host=host,
             port=port,
             reload=os.environ.get("COPIXIV_RELOAD") == "1",
             log_config=None,

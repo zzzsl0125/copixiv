@@ -36,6 +36,20 @@ def resolve_batch_scope(
     return ids
 
 
+def resolve_batch_scope_keys(
+    novel_ids: Sequence[int],
+    series_ids: Sequence[int] = (),
+    *,
+    empty_message: str = "请先勾选要操作的小说",
+) -> tuple[list[int], list[int]]:
+    """Deduplicate, sort, and validate a non-empty typed ``(novel_ids, series_ids)`` scope."""
+    nids = sorted({int(i) for i in novel_ids})
+    sids = sorted({int(i) for i in series_ids})
+    if not nids and not sids:
+        raise ValidationError(empty_message)
+    return nids, sids
+
+
 def delete_novel_paths(file_storage: FileStorage, paths: Sequence[str | None]) -> None:
     """Best-effort delete novel files on disk."""
     for path in paths:
@@ -51,17 +65,22 @@ def batch_delete(
     *,
     uow: SqlUnitOfWork,
     file_storage: FileStorage,
+    series_ids: Sequence[int] = (),
     defer_file_cleanup: Callable[[list[str]], None] | None = None,
 ) -> int:
-    """Delete all novels in a resolved ID list, then clean up their files.
-
-    DB first, files second — the same order as :func:`~copixiv.features.novels.use_cases.delete_novel.delete_novel`:
-    a failed DB delete must not leave rows pointing at deleted files.
-    File cleanup stays best-effort so a disk hiccup cannot fail the API
-    call after the rows are already gone.
-    """
+    """Delete all novels in a resolved ID list (plus any explicitly targeted series rows), then clean up files."""
     deleted_count = 0
     all_paths: list[str] = []
+    unique_sids = sorted({int(sid) for sid in series_ids})
+    for sid in unique_sids:
+
+        def _delete_one_series(tx: SqlUnitOfWork, target_sid: int = sid) -> tuple[int, list[str]]:
+            return SQLAlchemyNovelRepository(tx.session).delete_series(target_sid)
+
+        count, paths = run_write_transaction_sync(uow, _delete_one_series)
+        deleted_count += count
+        all_paths.extend(paths)
+
     for i in range(0, len(novel_ids), BATCH_ID_CHUNK_SIZE):
         chunk = novel_ids[i : i + BATCH_ID_CHUNK_SIZE]
 

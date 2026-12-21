@@ -1,6 +1,6 @@
 """Single-novel action endpoints — favourite, edit, sync, delete."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter
 
 from copixiv.db.tx import read_transaction, run_write_transaction_sync
 from copixiv.deps import (
@@ -10,7 +10,6 @@ from copixiv.deps import (
     SourceRegistryDep,
     SourceServiceDep,
     UowDep,
-    require_api_key,
 )
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.novels.schemas import NovelBase, NovelUpdateRequest
@@ -20,7 +19,7 @@ from copixiv.features.novels.use_cases.update_metadata import (
     update_novel_metadata as _update_novel_metadata,
 )
 
-router = APIRouter(dependencies=[Depends(require_api_key)])
+router = APIRouter()
 
 
 @router.post("/{novel_id}/favourite", status_code=204)
@@ -35,36 +34,14 @@ async def update_novel_metadata(
     novel_id: int,
     body: NovelUpdateRequest,
     uow: UowDep,
-    client: PixivClientDep,
     source_registry: SourceRegistryDep,
     source_service: SourceServiceDep,
 ):
-    """编辑单本小说的元数据（卡片「编辑」按钮）—— docs/NOVEL_EDIT_DESIGN.md §5。
-
-    PATCH 三态：未提交的键不动，显式 ``null`` 清空（``series_index`` /
-    ``create_time`` / ``tags`` / ``author_id`` / ``series_id``）。
-    只提交**发生变化的字段**是前端的约定，服务端不做 diff（写同样的值也是幂等的）。
-
-    ``title`` / ``author_id`` / ``series_id`` 仅本地书可改
-    （2026-09-22 起收掉；清单与
-    400 文案的唯一所有者在 ``features/novels/field_policy.py``），pixiv 书提交
-    → 400；结构性字段（``source`` / ``path`` / ``id`` / ``has_epub`` …）在 schema
-    层就被 ``extra="forbid"`` 拒掉 → 422（``author_name`` / ``series_name``
-    自 2026-09-19 起也在其中：它们是 id 的解析结果，不是可编辑值）。响应是更新后的
-    **完整**对象，前端据此原地替换卡片（不整页重取）；同一份对象里带
-    ``editable_fields``，前端据此置灰输入框。
-
-    pixiv 书那三列错配之后的出口是**同步**（``POST /{novel_id}/sync``）：按 id
-    从来源重抓一遍、恢复来源值，而不是靠手改。
-
-    ``author_id`` / ``series_id`` 是仅有的可能触发网络请求的字段（本地表没有
-    这个名字时问一次 Pixiv）。失败**不致命**：id 照写，名字留 NULL 待补。
-    """
+    """Update a single novel's editable metadata (pure local DB; zero network side effects)."""
     updated = await _update_novel_metadata(
         novel_id,
         body.model_dump(exclude_unset=True),
         uow=uow,
-        client=client,
     )
     await read_transaction(
         uow,

@@ -158,6 +158,74 @@ impl EngineState {
         ids
     }
 
+    pub fn list_matching_keys(&self, filter: &QueryFilter) -> (Vec<i64>, Vec<i64>) {
+        let (mask, matchers) = self.resolve_candidates(filter);
+        let min_like = filter.min_like.unwrap_or(0);
+        let min_text = filter.min_text.unwrap_or(0);
+        let bm = self.verify_all_matching(&mask, min_like, min_text, &matchers);
+        let mut novel_ids: Vec<i64> = Vec::new();
+        let mut series_ids: Vec<i64> = Vec::new();
+        for d in bm.iter() {
+            match self.doc_keys[d as usize] {
+                crate::model::DocKey::Novel(nid) => novel_ids.push(nid),
+                crate::model::DocKey::Series(sid) => series_ids.push(sid),
+            }
+        }
+        novel_ids.par_sort_unstable();
+        series_ids.par_sort_unstable();
+        (novel_ids, series_ids)
+    }
+
+    pub fn filter_matching_keys(
+        &self,
+        novel_ids: &[i64],
+        series_ids: &[i64],
+        filter: &QueryFilter,
+    ) -> (Vec<i64>, Vec<i64>) {
+        if novel_ids.is_empty() && series_ids.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let (mask, matchers) = self.resolve_candidates(filter);
+        let min_like = filter.min_like.unwrap_or(0);
+        let min_text = filter.min_text.unwrap_or(0);
+
+        let mut matched_novels: Vec<i64> = Vec::new();
+        let mut seen_novels =
+            FxHashSet::with_capacity_and_hasher(novel_ids.len(), Default::default());
+        for &nid in novel_ids {
+            if !seen_novels.insert(nid) {
+                continue;
+            }
+            if let Some(&doc) = self.key_to_doc.get(&crate::model::DocKey::Novel(nid)) {
+                if mask.contains_slot(doc, &self.alive)
+                    && self.doc_passes_inline(doc, min_like, min_text, &matchers)
+                {
+                    matched_novels.push(nid);
+                }
+            }
+        }
+
+        let mut matched_series: Vec<i64> = Vec::new();
+        let mut seen_series =
+            FxHashSet::with_capacity_and_hasher(series_ids.len(), Default::default());
+        for &sid in series_ids {
+            if !seen_series.insert(sid) {
+                continue;
+            }
+            if let Some(&doc) = self.key_to_doc.get(&crate::model::DocKey::Series(sid)) {
+                if mask.contains_slot(doc, &self.alive)
+                    && self.doc_passes_inline(doc, min_like, min_text, &matchers)
+                {
+                    matched_series.push(sid);
+                }
+            }
+        }
+
+        matched_novels.sort_unstable();
+        matched_series.sort_unstable();
+        (matched_novels, matched_series)
+    }
+
     pub fn sort_ids(&self, novel_ids: &[i64], axis: SortAxis, descending: bool) -> Vec<i64> {
         if novel_ids.is_empty() {
             return Vec::new();
@@ -184,6 +252,52 @@ impl EngineState {
         }
         docs.into_iter()
             .map(|d| self.latest_novel_ids[d as usize])
+            .collect()
+    }
+
+    pub fn sort_keys(
+        &self,
+        novel_ids: &[i64],
+        series_ids: &[i64],
+        axis: SortAxis,
+        descending: bool,
+    ) -> Vec<(bool, i64)> {
+        if novel_ids.is_empty() && series_ids.is_empty() {
+            return Vec::new();
+        }
+        let cap = novel_ids.len() + series_ids.len();
+        let mut docs: Vec<u32> = Vec::with_capacity(cap);
+        let mut seen = FxHashSet::with_capacity_and_hasher(cap, Default::default());
+        for &nid in novel_ids {
+            if let Some(&doc) = self.key_to_doc.get(&crate::model::DocKey::Novel(nid)) {
+                if self.alive.contains(doc) && seen.insert(doc) {
+                    docs.push(doc);
+                }
+            }
+        }
+        for &sid in series_ids {
+            if let Some(&doc) = self.key_to_doc.get(&crate::model::DocKey::Series(sid)) {
+                if self.alive.contains(doc) && seen.insert(doc) {
+                    docs.push(doc);
+                }
+            }
+        }
+        if let SortAxis::Numeric(field) = axis {
+            docs.sort_unstable_by(|&a, &b| {
+                let ka = self.numeric_key(field, a);
+                let kb = self.numeric_key(field, b);
+                if descending {
+                    ka.cmp(&kb)
+                } else {
+                    kb.cmp(&ka)
+                }
+            });
+        }
+        docs.into_iter()
+            .map(|d| match self.doc_keys[d as usize] {
+                crate::model::DocKey::Novel(nid) => (false, nid),
+                crate::model::DocKey::Series(sid) => (true, sid),
+            })
             .collect()
     }
 

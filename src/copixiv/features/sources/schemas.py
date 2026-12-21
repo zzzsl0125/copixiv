@@ -8,8 +8,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from copixiv.core.sources import (
     CredentialFieldType,
+    EsjConfig,
     IntakeAction,
-    SettingFieldType,
+    LocalConfig,
+    PixivConfig,
 )
 
 
@@ -20,27 +22,6 @@ def _strip_nonempty_name(value: str | None) -> str | None:
     if not stripped:
         raise ValueError("凭据名称不能为空")
     return stripped
-
-
-class SettingFieldOptionSchema(BaseModel):
-    """Select option entry rendered in source settings UI."""
-
-    value: str
-    label: str
-
-
-class SettingFieldSpecSchema(BaseModel):
-    """Schema describing one configurable setting for a source."""
-
-    key: str
-    label: str
-    field_type: SettingFieldType
-    default: Any = None
-    description: str = ""
-    options: list[SettingFieldOptionSchema] = Field(default_factory=list)
-    min_value: float | None = None
-    max_value: float | None = None
-    visible_when: dict[str, Any] | None = None
 
 
 class CredentialFieldSpecSchema(BaseModel):
@@ -71,7 +52,7 @@ class SourceShelfDefSchema(BaseModel):
 
     section_id: str
     label: str
-    keyword: str
+    source: str
     min_like: int = 0
     min_text: int = 0
     order_by: str = "id"
@@ -83,7 +64,7 @@ class SourceShelfDefSchema(BaseModel):
 
 
 class SourceManifestSchema(BaseModel):
-    """Static capability and UI manifest for a registered source plugin."""
+    """Static capability and credential manifest for a registered source plugin."""
 
     source: str
     display_name: str
@@ -91,11 +72,13 @@ class SourceManifestSchema(BaseModel):
     badge_class: str = ""
     capabilities: list[str] = Field(default_factory=list)
     editable_fields: list[str] = Field(default_factory=list)
-    settings_schema: list[SettingFieldSpecSchema] = Field(default_factory=list)
     credential_kinds: list[CredentialKindSpecSchema] = Field(default_factory=list)
     shelf: SourceShelfDefSchema | None = None
     allow_proxy_config: bool = True
     enabled_by_default: bool = True
+
+
+SourceConfigPayload = PixivConfig | EsjConfig | LocalConfig | dict[str, Any]
 
 
 class SourceItemResponse(BaseModel):
@@ -103,7 +86,7 @@ class SourceItemResponse(BaseModel):
 
     source: str
     enabled: bool
-    config: dict[str, Any]
+    config: SourceConfigPayload
     manifest: SourceManifestSchema
     credential_count: int = 0
     valid_credential_count: int = 0
@@ -190,8 +173,10 @@ class SourceFetchResponse(BaseModel):
 __all__ = [
     "CredentialFieldSpecSchema",
     "CredentialKindSpecSchema",
-    "SettingFieldOptionSchema",
-    "SettingFieldSpecSchema",
+    "EsjConfig",
+    "LocalConfig",
+    "PixivConfig",
+    "SourceConfigPayload",
     "SourceConfigUpdateRequest",
     "SourceCredentialCreateRequest",
     "SourceCredentialResponse",

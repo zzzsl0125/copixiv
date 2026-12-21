@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { focusManager, onlineManager, QueryClient } from '@tanstack/vue-query'
 import type { Novel, NovelListResult } from '../../types'
 import type { SourceShelfDef } from '../../types/sources'
-import { excludeBlockedOverride, SECTIONS } from '../../config'
+import { SECTIONS, shouldBypassBlockedTags } from '../../config'
 import { flushPromises, mountWithQuery } from '../../test-utils/queryWrapper'
 
 const mocks = vi.hoisted(() => ({
@@ -25,7 +25,13 @@ vi.mock('../../api', async (importOriginal) => {
   }
 })
 
-import { buildNovelQuery, computeSearchFilters, parseNovelQuery, useNovels } from '../index'
+import {
+  buildNovelQuery,
+  computeSearchFilters,
+  computeStructuredFilters,
+  parseNovelQuery,
+  useNovels,
+} from '../index'
 import { queryKeys } from '../../api'
 
 function makeNovel(id: number, overrides: Partial<Novel> = {}): Novel {
@@ -56,18 +62,20 @@ function makeNovel(id: number, overrides: Partial<Novel> = {}): Novel {
   }
 }
 
-describe('useNovelQueryState & useNovels', () => {
+describe('useNovelQueryState & useNovels (v3 structured params)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.listSources.mockResolvedValue([])
   })
 
-  it('canonicalizes route query parameters and ignores invalid enums', () => {
-    expect(buildNovelQuery(SECTIONS.novels)).toEqual({})
-    expect(buildNovelQuery(SECTIONS.favourites)).toEqual({ keyword: 'is_favourite:true;' })
+  it('canonicalizes structured route query parameters and ignores invalid enums', () => {
+    expect(buildNovelQuery(computeStructuredFilters({}))).toEqual({})
+    expect(buildNovelQuery(computeStructuredFilters({ view: 'favourites' }))).toEqual({
+      view: 'favourites',
+    })
     expect(
       buildNovelQuery({
-        ...SECTIONS.novels,
+        ...computeStructuredFilters({}),
         min_like: 0,
         order_by: 'like',
       }),
@@ -77,35 +85,29 @@ describe('useNovelQueryState & useNovels', () => {
     })
 
     const parsedInvalid = parseNovelQuery({
+      view: 'not_a_view',
       order_by: 'bogus_col',
       order_direction: 'SIDEWAYS',
       min_like: '-5',
     })
     expect(parsedInvalid).toEqual({
-      keyword: '',
+      tags: [],
+      q: '',
       order_by: 'random',
       order_direction: 'DESC',
       min_like: 500,
       min_text: 3000,
     })
 
-    const parsedOverride = parseNovelQuery({
-      keyword: 'fantasy',
-      order_by: 'like',
-      min_like: '0',
-      min_text: '0',
-    })
-    expect(parsedOverride).toEqual({
-      keyword: 'fantasy',
-      order_by: 'like',
-      order_direction: 'DESC',
-      min_like: 0,
-      min_text: 0,
-    })
+    // Free text with semicolons stays verbatim in `q` (never split into DSL)
+    const semicolonQuery = parseNovelQuery({ q: 'Re:Zero; Starting Life' })
+    expect(semicolonQuery.q).toBe('Re:Zero; Starting Life')
+    expect(buildNovelQuery(semicolonQuery)).toEqual({ q: 'Re:Zero; Starting Life' })
 
-    // Non-empty keyword defaults align between parseNovelQuery and computeSearchFilters
-    expect(buildNovelQuery(computeSearchFilters('百合'))).toEqual({ keyword: '百合' })
-    expect(parseNovelQuery({ keyword: '百合' })).toEqual(computeSearchFilters('百合'))
+    // Repeated tags preserve deduplicated order
+    const multiTags = parseNovelQuery({ tags: ['百合', '短篇', '百合'] })
+    expect(multiTags.tags).toEqual(['百合', '短篇'])
+    expect(buildNovelQuery(multiTags)).toEqual({ tags: ['百合', '短篇'] })
 
     // Custom BrowseDefaults override discovery defaults without altering shelf/search 0/0 semantics
     const customBrowse = {
@@ -114,85 +116,65 @@ describe('useNovelQueryState & useNovels', () => {
       order_by: 'like' as const,
       page_size: 50,
     }
-    expect(computeSearchFilters('', [], customBrowse)).toEqual({
-      keyword: '',
+    expect(computeStructuredFilters({}, [], customBrowse)).toEqual({
+      tags: [],
+      q: '',
       order_by: 'like',
       order_direction: 'DESC',
       min_like: 1000,
       min_text: 8000,
     })
-    expect(parseNovelQuery({}, [], customBrowse)).toEqual({
-      keyword: '',
-      order_by: 'like',
-      order_direction: 'DESC',
-      min_like: 1000,
-      min_text: 8000,
-    })
-    expect(
-      buildNovelQuery(
-        {
-          keyword: '',
-          order_by: 'like',
-          order_direction: 'DESC',
-          min_like: 1000,
-          min_text: 8000,
-        },
-        [],
-        customBrowse,
-      ),
-    ).toEqual({})
-    expect(computeSearchFilters('is_favourite:true;', [], customBrowse)).toEqual({
-      keyword: 'is_favourite:true;',
-      order_by: 'id',
-      order_direction: 'DESC',
+    expect(buildNovelQuery(computeStructuredFilters({}, [], customBrowse), [], customBrowse)).toEqual(
+      {},
+    )
+    expect(computeStructuredFilters({ view: 'favourites' }, [], customBrowse)).toEqual({
+      view: 'favourites',
+      tags: [],
+      q: '',
+      order_by: SECTIONS.favourites.order_by,
+      order_direction: SECTIONS.favourites.order_direction,
       min_like: 0,
       min_text: 0,
     })
   })
 
-  it('computes search ordering across shelf, id, series, author, source, and free search', () => {
-    expect(computeSearchFilters('source:local;')).toEqual({
-      keyword: 'source:local;',
+  it('computes ordering and blocked-tag bypass across shelves, drilldowns, and free search', () => {
+    expect(computeStructuredFilters({ source: 'local' })).toMatchObject({
+      source: 'local',
       order_by: 'id',
       order_direction: 'DESC',
       min_like: 0,
       min_text: 0,
     })
-    expect(computeSearchFilters('source:pixiv;')).toEqual({
-      keyword: 'source:pixiv;',
-      order_by: 'id',
-      order_direction: 'DESC',
-      min_like: 0,
-      min_text: 0,
-    })
-    expect(computeSearchFilters('source:esj;')).toEqual({
-      keyword: 'source:esj;',
-      order_by: 'id',
-      order_direction: 'DESC',
-      min_like: 0,
-      min_text: 0,
-    })
-    expect(computeSearchFilters('source:esj; fantasy')).toMatchObject({
+    expect(computeStructuredFilters({ source: 'esj', q: 'fantasy' })).toMatchObject({
+      source: 'esj',
+      q: 'fantasy',
       order_by: 'like',
       order_direction: 'DESC',
       min_like: 0,
       min_text: 0,
     })
-    expect(computeSearchFilters('series_id:42;')).toMatchObject({
+    expect(computeStructuredFilters({ series_id: 42 })).toMatchObject({
+      series_id: 42,
       order_by: 'id',
       order_direction: 'ASC',
       min_like: 0,
       min_text: 0,
     })
-    expect(computeSearchFilters('1234567')).toMatchObject({
+    expect(computeStructuredFilters({ author_id: 99 })).toMatchObject({
+      author_id: 99,
       order_by: 'id',
       order_direction: 'DESC',
+      min_like: 0,
+      min_text: 0,
     })
-    expect(computeSearchFilters('-1234567')).toMatchObject({
+    expect(computeSearchFilters('1234567')).toMatchObject({
+      q: '1234567',
       order_by: 'id',
       order_direction: 'DESC',
     })
     expect(computeSearchFilters('sci-fi')).toMatchObject({
+      q: 'sci-fi',
       order_by: 'like',
       order_direction: 'DESC',
       min_like: 0,
@@ -202,7 +184,7 @@ describe('useNovelQueryState & useNovels', () => {
     const customShelf: SourceShelfDef = {
       section_id: 'custom',
       label: 'Custom',
-      keyword: 'custom_tag:vip;',
+      source: 'custom',
       min_like: 100,
       min_text: 500,
       order_by: 'create_time',
@@ -212,24 +194,23 @@ describe('useNovelQueryState & useNovels', () => {
       intake_placeholder: '',
       intake_button_text: '',
     }
-    expect(computeSearchFilters('custom_tag:vip;', [customShelf])).toEqual({
-      keyword: 'custom_tag:vip;',
+    expect(computeStructuredFilters({ source: 'custom' }, [customShelf])).toEqual({
+      source: 'custom',
+      tags: [],
+      q: '',
       order_by: 'create_time',
       order_direction: 'ASC',
       min_like: 100,
       min_text: 500,
     })
 
-    expect(excludeBlockedOverride('')).toBeUndefined()
-    expect(excludeBlockedOverride('novels')).toBeUndefined()
-    expect(excludeBlockedOverride('source:pixiv;')).toBe(false)
-    expect(excludeBlockedOverride('source:esj;')).toBe(false)
-    expect(excludeBlockedOverride('source:local;')).toBe(false)
-    expect(excludeBlockedOverride('source:esj; fantasy')).toBeUndefined()
-    expect(excludeBlockedOverride('custom_tag:vip;', [customShelf])).toBe(false)
+    expect(shouldBypassBlockedTags(computeStructuredFilters({}))).toBeUndefined()
+    expect(shouldBypassBlockedTags(computeStructuredFilters({ view: 'favourites' }))).toBe(false)
+    expect(shouldBypassBlockedTags(computeStructuredFilters({ source: 'esj' }))).toBe(false)
+    expect(shouldBypassBlockedTags(computeStructuredFilters({ source: 'esj', q: 'fantasy' }))).toBeUndefined()
   })
 
-  it('keeps order_by=random staleTime=Infinity and never refetches on focus or reconnect (§7.5)', async () => {
+  it('keeps order_by=random staleTime=Infinity and never refetches on focus or reconnect', async () => {
     mocks.getNovels
       .mockResolvedValueOnce({
         novels: [makeNovel(1)],
@@ -249,7 +230,7 @@ describe('useNovelQueryState & useNovels', () => {
     expect(mocks.getNovels).toHaveBeenCalledTimes(1)
     expect(mocks.getNovels).toHaveBeenCalledWith(
       expect.objectContaining({
-        keyword: '',
+        q: undefined,
         exclude_blocked: undefined,
       }),
       expect.any(AbortSignal),
@@ -259,7 +240,6 @@ describe('useNovelQueryState & useNovels', () => {
     expect(result.novels.value.map((n) => n.id)).toEqual([1])
     expect(result.noMoreData.value).toBe(false)
 
-    // Verify observer options on random browse query
     const queries = queryClient.getQueryCache().findAll({ queryKey: ['novels', 'list'] })
     expect(queries).toHaveLength(1)
     const obsOpts = queries[0]!.observers[0]!.options
@@ -267,7 +247,6 @@ describe('useNovelQueryState & useNovels', () => {
     expect(obsOpts.refetchOnWindowFocus).toBe(false)
     expect(obsOpts.refetchOnReconnect).toBe(false)
 
-    // Window focus & online reconnect events must NOT re-trigger random fetch
     focusManager.setFocused(false)
     focusManager.setFocused(true)
     onlineManager.setOnline(false)
@@ -275,14 +254,12 @@ describe('useNovelQueryState & useNovels', () => {
     await flushPromises()
     expect(mocks.getNovels).toHaveBeenCalledTimes(1)
 
-    // Cursor load-more appends next page and reaches noMoreData
     await result.handleLoadMore()
     await flushPromises()
     expect(mocks.getNovels).toHaveBeenCalledTimes(2)
     expect(result.novels.value.map((n) => n.id)).toEqual([1, 2])
     expect(result.noMoreData.value).toBe(true)
 
-    // In-place cache patch/state/remove update active view without refetching
     result.patchNovelInCache(makeNovel(1, { title: 'Updated One' }))
     result.patchNovelStateInCache({ id: 2, field: 'is_favourite', value: true })
     expect(result.novels.value[0]?.title).toBe('Updated One')
@@ -295,7 +272,7 @@ describe('useNovelQueryState & useNovels', () => {
     wrapper.unmount()
   })
 
-  it('sends free search keyword across all sources and shelf keyword with exclude_blocked=false', async () => {
+  it('sends structured q and source shelf params cleanly', async () => {
     const invalidateSpy = vi.spyOn(QueryClient.prototype, 'invalidateQueries')
     mocks.getNovels.mockResolvedValue({
       novels: [makeNovel(5)],
@@ -304,13 +281,13 @@ describe('useNovelQueryState & useNovels', () => {
     })
 
     const searchMount = await mountWithQuery(() => useNovels(), {
-      initialRoute: '/?keyword=fantasy',
+      initialRoute: '/?q=fantasy',
     })
     await flushPromises()
 
     expect(mocks.getNovels).toHaveBeenCalledWith(
       expect.objectContaining({
-        keyword: 'fantasy',
+        q: 'fantasy',
         order_by: 'like',
         order_direction: 'DESC',
         min_like: 0,
@@ -326,19 +303,19 @@ describe('useNovelQueryState & useNovels', () => {
     vi.clearAllMocks()
     mocks.listSources.mockResolvedValue([])
     mocks.getNovels.mockResolvedValue({
-      novels: [makeNovel(-1, { source: 'esj' })],
+      novels: [makeNovel(1, { source: 'esj' })],
       cursor: null,
       has_excluded: false,
     })
 
     const shelfMount = await mountWithQuery(() => useNovels(), {
-      initialRoute: '/?keyword=source%3Aesj%3B',
+      initialRoute: '/?source=esj',
     })
     await flushPromises()
 
     expect(mocks.getNovels).toHaveBeenCalledWith(
       expect.objectContaining({
-        keyword: 'source:esj;',
+        source: 'esj',
         order_by: 'id',
         order_direction: 'DESC',
         min_like: 0,

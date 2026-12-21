@@ -162,6 +162,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/novels/author": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Local Author
+         * @description Explicitly create (or reuse) a local author by display name.
+         */
+        post: operations["create_local_author_api_novels_author_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/novels/author/import-pixiv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import Pixiv Author
+         * @description Explicitly import a Pixiv author by Pixiv UID into the local ``author`` table.
+         */
+        post: operations["import_pixiv_author_api_novels_author_import_pixiv_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/novels/author/search": {
         parameters: {
             query?: never;
@@ -171,7 +211,7 @@ export interface paths {
         };
         /**
          * Search Authors
-         * @description Search known authors by exact ID or name substring, optionally filtered by source.
+         * @description Search known authors by exact ID, ``source_key``, or name substring.
          */
         get: operations["search_authors_api_novels_author_search_get"];
         put?: never;
@@ -191,17 +231,7 @@ export interface paths {
         };
         /**
          * Lookup Author
-         * @description 作者 ID → 显示名预览（编辑器「作者」一栏的即时反馈）。
-         *
-         *     只读、不写库：本地 ``author`` 表命中就返回（零延迟、离线可用），否则问一次
-         *     Pixiv。``source`` 告诉前端这个名字是哪来的；``unknown`` **不是错误**——
-         *     id 才是身份，名字只是缓存，编辑器照样允许保存。保存后名字若为 NULL，那是
-         *     **仓库认可的中间态**，会把名字补回来的是**再抓一次该作品 / 作者**或编辑器里
-         *     的「同步」（见 ``update_metadata.py``）。
-         *
-         *     放在 ``/author/{author_id}`` 而不是新开 ``/api/authors`` 路由：既有的
-         *     ``POST /author/{author_id}/follow`` 已经在这里，作者相关的两个动作挨着更好找，
-         *     也不用动路由前缀的接线测试。
+         * @description Author ID preview (read-only).
          */
         get: operations["lookup_author_api_novels_author__author_id__get"];
         put?: never;
@@ -258,10 +288,6 @@ export interface paths {
         /**
          * Batch Export Task
          * @description Enqueue a batch export into the background task system.
-         *
-         *     The ZIP is built offline (progress in 「任务管理」) and downloaded via
-         *     ``GET /api/novels/export/{task_id}/download`` — the page can be closed
-         *     while it runs.
          */
         post: operations["batch_export_task_api_novels_batch_export_post"];
         delete?: never;
@@ -281,7 +307,7 @@ export interface paths {
         put?: never;
         /**
          * Batch Export Preview
-         * @description Preview the ZIP entry path for the highest-ID selected novel.
+         * @description Preview the ZIP entry path for the highest-ID selected novel or series.
          */
         post: operations["batch_export_preview_api_novels_batch_export_preview_post"];
         delete?: never;
@@ -301,21 +327,7 @@ export interface paths {
         put?: never;
         /**
          * Batch Metadata Operation
-         * @description 批量编辑本地书的「作者」/「系列」—— 预演（``apply=false``，默认）或落库。
-         *
-         *     与单本 ``PATCH /{novel_id}`` 同一套三态与收尾语义（名字由 id 解析、解析失败
-         *     落 NULL 待补、解除关联时作者留名 / 系列连名字与章节号一起清），唯一刻意的
-         *     差异是**来源**：pixiv 书不报 400，而是被跳过并计数
-         *     （``applicable`` / ``skipped``）——批量的选择集天然混合，整体 400 会让这个
-         *     功能不可用。论证与写路径纪律见 ``batch_edit_metadata.py``。
-         *
-         *     ``apply=false`` 是**预演**：只算数、一个字都不写（不建占位 author / series 行、
-         *     不解析名字、不打网络），用户先看到「N 篇本地书将被修改、M 篇 pixiv 书跳过」
-         *     再确认；``apply=true`` 先算数再落库，``affected`` 是真正被改动的行数。
-         *
-         *     路由是**精确路径** ``/batch-metadata``，与 ``/batch`` / ``/batch-export``
-         *     同形：``POST /{novel_id}/...`` 那几条都要第二段路径，所以不会把
-         *     ``batch-metadata`` 当成 ``novel_id``（``batch-export`` 早已是同样的形状）。
+         * @description Batch-edit ``author_id`` / ``series_id`` on editable novels (dry-run or apply).
          */
         post: operations["batch_metadata_operation_api_novels_batch_metadata_post"];
         delete?: never;
@@ -335,9 +347,7 @@ export interface paths {
         put?: never;
         /**
          * Get Novels By Ids
-         * @description Novel details for an explicit ID list — powers the 「查看已选」view.
-         *
-         *     Preserves the caller's ID order; missing IDs are dropped.
+         * @description Hydrated cards for an explicit typed selection — powers the 「查看已选」view.
          */
         post: operations["get_novels_by_ids_api_novels_by_ids_post"];
         delete?: never;
@@ -355,11 +365,7 @@ export interface paths {
         };
         /**
          * Count Novels
-         * @description 匹配数（**有界**）+ 截断标志。
-         *
-         *     计数由 ``repo.COUNT_CAP`` 封顶（见 :class:`NovelCount`）：``total`` 保持
-         *     老客户端的读法不变，但被截断时它只是下界 —— ``truncated: true`` 表示真实
-         *     匹配数 > ``total``（调用方应显示 ``total+`` / ``≥ total``）。
+         * @description Bounded count of visible cards matching structured filters.
          */
         get: operations["count_novels_api_novels_count_get"];
         put?: never;
@@ -399,13 +405,7 @@ export interface paths {
         };
         /**
          * Get Matching Novel Ids
-         * @description All VISIBLE IDs matching the filters — powers the 「全选匹配」bulk-add action.
-         *
-         *     No size cap: the selection itself may be any size (operations beyond
-         *     the sync cap run as background tasks).
-         *
-         *     ``total`` 直接取 ID 列表长度（精确、免费），**不**再打一次有界计数：
-         *     有界计数的值会与这里完整返回的 ID 数不一致。
+         * @description All visible typed ``{novel_ids, series_ids}`` matching the current filters.
          */
         get: operations["get_matching_novel_ids_api_novels_ids_get"];
         put?: never;
@@ -427,13 +427,49 @@ export interface paths {
         put?: never;
         /**
          * Match Novel Ids
-         * @description Subset of *novel_ids* that match the filters — scoped 「清除选择」.
-         *
-         *     Intersects the accumulated selection with the CURRENT search scope so
-         *     the clear action only removes what belongs to the visible scope (the
-         *     rest of the selection survives across searches).
+         * @description Intersect a typed selection with the current structured filter scope.
          */
         post: operations["match_novel_ids_api_novels_match_ids_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/novels/series": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Local Series
+         * @description Explicitly create (or reuse) a local series by title.
+         */
+        post: operations["create_local_series_api_novels_series_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/novels/series/import-pixiv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import Pixiv Series
+         * @description Explicitly import a Pixiv series by Pixiv series ID into the local ``series`` table.
+         */
+        post: operations["import_pixiv_series_api_novels_series_import_pixiv_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -449,7 +485,7 @@ export interface paths {
         };
         /**
          * Search Series
-         * @description Search known series by exact ID or name substring, optionally filtered by source.
+         * @description Search known series by exact ID, ``source_key``, or name substring.
          */
         get: operations["search_series_api_novels_series_search_get"];
         put?: never;
@@ -469,11 +505,7 @@ export interface paths {
         };
         /**
          * Lookup Series
-         * @description 系列 ID → 系列名预览（编辑器「系列」一栏的即时反馈）。
-         *
-         *     与作者预览同构（见 ``lookup_author``）：只读、不写库，``unknown`` **不是
-         *     错误**——id 才是身份，编辑器照样允许保存。名字的来源链更长一点：``series``
-         *     行 → 同系列的 novel 行 → pixiv ``novel_series``（前两步都是本地查询）。
+         * @description Series ID preview (read-only).
          */
         get: operations["lookup_series_api_novels_series__series_id__get"];
         put?: never;
@@ -551,9 +583,7 @@ export interface paths {
         put?: never;
         /**
          * Sort Novel Ids
-         * @description Order an explicit id list by a novel column — 「查看已选」排序.
-         *
-         *     Returns the same ids ordered by id/like/view/text/create_time (missing ids dropped).
+         * @description Order an explicit typed selection by a novel column — 「查看已选」排序.
          */
         post: operations["sort_novel_ids_api_novels_sort_ids_post"];
         delete?: never;
@@ -578,26 +608,7 @@ export interface paths {
         head?: never;
         /**
          * Update Novel Metadata
-         * @description 编辑单本小说的元数据（卡片「编辑」按钮）—— docs/NOVEL_EDIT_DESIGN.md §5。
-         *
-         *     PATCH 三态：未提交的键不动，显式 ``null`` 清空（``series_index`` /
-         *     ``create_time`` / ``tags`` / ``author_id`` / ``series_id``）。
-         *     只提交**发生变化的字段**是前端的约定，服务端不做 diff（写同样的值也是幂等的）。
-         *
-         *     ``title`` / ``author_id`` / ``series_id`` 仅本地书可改
-         *     （2026-09-22 起收掉；清单与
-         *     400 文案的唯一所有者在 ``features/novels/field_policy.py``），pixiv 书提交
-         *     → 400；结构性字段（``source`` / ``path`` / ``id`` / ``has_epub`` …）在 schema
-         *     层就被 ``extra="forbid"`` 拒掉 → 422（``author_name`` / ``series_name``
-         *     自 2026-09-19 起也在其中：它们是 id 的解析结果，不是可编辑值）。响应是更新后的
-         *     **完整**对象，前端据此原地替换卡片（不整页重取）；同一份对象里带
-         *     ``editable_fields``，前端据此置灰输入框。
-         *
-         *     pixiv 书那三列错配之后的出口是**同步**（``POST /{novel_id}/sync``）：按 id
-         *     从来源重抓一遍、恢复来源值，而不是靠手改。
-         *
-         *     ``author_id`` / ``series_id`` 是仅有的可能触发网络请求的字段（本地表没有
-         *     这个名字时问一次 Pixiv）。失败**不致命**：id 照写，名字留 NULL 待补。
+         * @description Update a single novel's editable metadata (pure local DB; zero network side effects).
          */
         patch: operations["update_novel_metadata_api_novels__novel_id__patch"];
         trace?: never;
@@ -862,7 +873,7 @@ export interface paths {
         };
         /**
          * Get System Config
-         * @description Return merged runtime settings (DB overrides > config.yaml > defaults).
+         * @description Return runtime settings from DB plus read-only deployment info.
          */
         get: operations["get_system_config_api_system_config_get"];
         /**
@@ -1177,15 +1188,24 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * AuthorCreateRequest
+         * @description Create a local author explicitly (``POST /api/novels/author``).
+         */
+        AuthorCreateRequest: {
+            /** Author Name */
+            author_name: string;
+        };
+        /**
+         * AuthorImportPixivRequest
+         * @description Explicitly import a Pixiv author by Pixiv UID (``POST /api/novels/author/import-pixiv``).
+         */
+        AuthorImportPixivRequest: {
+            /** Pixiv Uid */
+            pixiv_uid: number;
+        };
+        /**
          * AuthorLookupResponse
-         * @description 作者 ID 预览（``GET /api/novels/author/{author_id}``）。
-         *
-         *     编辑器里填完 ID 就调它，好在保存*之前*告诉用户这个名字对不对；保存路径
-         *     （PATCH）用同一个解析函数，所以预览与实际落库结果一致。
-         *
-         *     ``source`` 是诚实性字段：``local`` = 库里已知（离线可用）、``pixiv`` =
-         *     本次现查（说明网络通、作者存在）、``unknown`` = 拿不到名字。它**不影响
-         *     可保存性**——id 才是身份，名字只是缓存，拿不到名字照样允许挂上去。
+         * @description Author ID preview (``GET /api/novels/author/{author_id}``).
          */
         AuthorLookupResponse: {
             /** Author Id */
@@ -1220,23 +1240,29 @@ export interface components {
             novel_count: number;
             /** Source */
             source: string;
+            /**
+             * Source Key
+             * @default
+             */
+            source_key: string;
         };
         /**
          * BatchExportPreviewRequest
-         * @description Live preview of the ZIP entry path for selected novels.
+         * @description Live preview of the ZIP entry path for selected novels/series.
          */
         BatchExportPreviewRequest: {
-            /** @default txt */
-            format_mode: components["schemas"]["FormatMode"];
+            format_mode?: components["schemas"]["FormatMode"] | null;
             /**
              * Merge Series
-             * @default false
+             * @default true
              */
             merge_series: boolean;
             /** Naming Template */
             naming_template?: string | null;
             /** Novel Ids */
-            novel_ids: number[];
+            novel_ids?: number[];
+            /** Series Ids */
+            series_ids?: number[];
         };
         /** BatchExportPreviewResponse */
         BatchExportPreviewResponse: {
@@ -1248,21 +1274,25 @@ export interface components {
          * @description Background-task export (the ZIP is built offline).
          */
         BatchExportRequest: {
-            /** @default txt */
-            format_mode: components["schemas"]["FormatMode"];
+            format_mode?: components["schemas"]["FormatMode"] | null;
             /**
              * Merge Series
-             * @default false
+             * @default true
              */
             merge_series: boolean;
             /** Naming Template */
             naming_template?: string | null;
             /** Novel Ids */
-            novel_ids: number[];
+            novel_ids?: number[];
+            /** Series Ids */
+            series_ids?: number[];
             /** Zip Name */
             zip_name?: string | null;
         };
-        /** BatchExportResponse */
+        /**
+         * BatchExportResponse
+         * @description Returned immediately by ``POST /api/novels/batch-export``.
+         */
         BatchExportResponse: {
             /** Matched */
             matched: number;
@@ -1271,22 +1301,7 @@ export interface components {
         };
         /**
          * BatchMetadataRequest
-         * @description 批量编辑「作者」/「系列」（``POST /api/novels/batch-metadata``）。
-         *
-         *     与单本 ``NovelUpdateRequest`` 同一套三态：``author_id`` / ``series_id``
-         *     **键不出现 = 不改这个字段**（调用方用 ``model_dump(exclude_unset=True)``
-         *     取值，再映射到用例的 ``_UNSET``），**显式 ``null`` = 解除关联**
-         *     （作者保留显示名并给空名行补「未知作者」；系列连名字与章节号一起清）。
-         *
-         *     收尾语义与单本**完全一致**，唯一刻意的差异在**来源**上：pixiv 书不报 400，
-         *     而是被跳过并计数（``applicable`` / ``skipped``）——批量的选择集天然是混合的，
-         *     「全选匹配 + 挂作者」整体 400 会让功能完全不可用；"先报数再确认"里跳过的
-         *     数量是显式字段，所以不存在"以为成功其实没写"的静默。论证见
-         *     ``features/novels/batch_edit_metadata.py`` 模块 docstring。
-         *
-         *     ``extra="forbid"``：结构性字段（``source`` / ``path`` / ``id`` …）与未知字段
-         *     一律 422（与 PATCH 同一约定）；业务规则拒绝（空 patch / 非法 id）走用例的
-         *     ``ValidationError`` → 400。``true`` 不是 id（``_reject_bool_id``）→ 422。
+         * @description Batch-edit ``author_id`` / ``series_id`` on editable novels.
          */
         BatchMetadataRequest: {
             /**
@@ -1296,24 +1311,11 @@ export interface components {
             apply: boolean;
             /** Author Id */
             author_id?: number | null;
-            /**
-             * Expand Series
-             * @default false
-             */
-            expand_series: boolean;
             scope: components["schemas"]["BatchScope"];
             /** Series Id */
             series_id?: number | null;
         };
-        /**
-         * BatchMetadataResponse
-         * @description 批量编辑的计数（预演与落库同一形状）。
-         *
-         *     ``matched`` = 调用方给的整个选择集；``applicable`` = 其中本地书（**会**被改
-         *     的那些）；``skipped = matched - applicable``（pixiv 书——跳过不是错误）；
-         *     ``affected`` = 实际被 UPDATE 改动的行数（预演恒 0，重复提交同一请求第二次
-         *     也是 0：WHERE 里有逐列的 ``IS DISTINCT FROM``）。
-         */
+        /** BatchMetadataResponse */
         BatchMetadataResponse: {
             /** Affected */
             affected: number;
@@ -1327,21 +1329,13 @@ export interface components {
         /** BatchOperationRequest */
         BatchOperationRequest: {
             /**
-             * Expand Series
-             * @default false
-             */
-            expand_series: boolean;
-            /**
              * Operation
              * @enum {string}
              */
             operation: "delete" | "add_tags" | "remove_tags";
             scope: components["schemas"]["BatchScope"];
-            /**
-             * Tags
-             * @default []
-             */
-            tags: string[];
+            /** Tags */
+            tags?: string[];
         };
         /** BatchOperationResponse */
         BatchOperationResponse: {
@@ -1352,14 +1346,13 @@ export interface components {
         };
         /**
          * BatchScope
-         * @description Which novels a batch operation applies to (explicit IDs only).
+         * @description Explicit typed selection applied to a batch operation.
          */
         BatchScope: {
-            /**
-             * Novel Ids
-             * @default []
-             */
-            novel_ids: number[];
+            /** Novel Ids */
+            novel_ids?: number[];
+            /** Series Ids */
+            series_ids?: number[];
         };
         /**
          * BatchTaskResponse
@@ -1430,6 +1423,52 @@ export interface components {
             supports_reorder: boolean;
             /** Unique Meta Flags */
             unique_meta_flags?: string[];
+        };
+        /**
+         * EsjConfig
+         * @description Typed runtime configuration for the ESJZone source.
+         */
+        EsjConfig: {
+            /**
+             * Base Url
+             * @default https://www.esjzone.cc
+             */
+            base_url: string;
+            /** Chapter Passwords */
+            chapter_passwords?: {
+                [key: string]: string;
+            };
+            /**
+             * Download Images
+             * @default true
+             */
+            download_images: boolean;
+            /**
+             * Fold Series
+             * @default true
+             */
+            fold_series: boolean;
+            /**
+             * Proxy Mode
+             * @default direct
+             * @enum {string}
+             */
+            proxy_mode: "inherit" | "direct" | "custom";
+            /**
+             * Proxy Url
+             * @default
+             */
+            proxy_url: string;
+            /**
+             * Request Interval Sec
+             * @default 1
+             */
+            request_interval_sec: number;
+            /**
+             * Task Timeout Sec
+             * @default 7200
+             */
+            task_timeout_sec: number;
         };
         /**
          * FailedNovelItem
@@ -1516,33 +1555,68 @@ export interface components {
             value: number;
         };
         /**
+         * LocalConfig
+         * @description Typed runtime configuration for the Local upload source.
+         */
+        LocalConfig: {
+            /**
+             * Default Unknown Author
+             * @default 未知作者
+             */
+            default_unknown_author: string;
+            /**
+             * Fold Series
+             * @default false
+             */
+            fold_series: boolean;
+            /**
+             * Parse Filename Metadata
+             * @default true
+             */
+            parse_filename_metadata: boolean;
+        };
+        /**
          * MatchIdsRequest
-         * @description Intersect a selection with the current search scope (scoped clear).
+         * @description Intersect a typed selection with the current structured search scope.
          */
         MatchIdsRequest: {
-            /** Keyword */
-            keyword?: string | null;
+            /** Author Id */
+            author_id?: number | null;
+            /** Exclude Blocked */
+            exclude_blocked?: boolean | null;
+            /** Has Epub */
+            has_epub?: boolean | null;
             /** Min Like */
             min_like?: number | null;
             /** Min Text */
             min_text?: number | null;
             /** Novel Ids */
-            novel_ids: number[];
+            novel_ids?: number[];
+            /** Q */
+            q?: string | null;
+            /** Series Id */
+            series_id?: number | null;
+            /** Series Ids */
+            series_ids?: number[];
+            /** Source */
+            source?: string | null;
+            /** Source Key */
+            source_key?: string | null;
+            /** Tags */
+            tags?: string[];
+            /** View */
+            view?: ("all" | "favourites" | "special_follow") | null;
         };
         /** MatchIdsResponse */
         MatchIdsResponse: {
-            /** Matching Ids */
-            matching_ids: number[];
+            /** Matching Novel Ids */
+            matching_novel_ids?: number[];
+            /** Matching Series Ids */
+            matching_series_ids?: number[];
         };
         /**
          * NovelBase
-         * @description 小说列表 / 详情的响应模型。
-         *
-         *     字段对应前端卡片与详情视图所需的公开投影
-         *     （不含 `path` / `caption` / `source_key` 等内部字段），是前端 codegen 的契约源。
-         *
-         *     ``create_time`` 是 ``timestamptz`` → ``datetime``，JSON 里是 ISO 字符串；
-         *     写侧的 ``NovelUpdateRequest`` 仍收字符串（PATCH 接受日期字面量）。
+         * @description Public novel / folded-series card projection returned by list & detail endpoints.
          */
         NovelBase: {
             /** Author Id */
@@ -1563,15 +1637,7 @@ export interface components {
             create_time?: string | null;
             /**
              * Editable Fields
-             * @description 该行可编辑的字段清单 —— 由 ``source`` 派生（前端据此置灰输入框）。
-             *
-             *     策略的唯一所有者在 ``features/novels/field_policy.py``：前端**不再**
-             *     自己判断来源，两端共用这一份清单，避免各写一套后悄悄漂移。列表响应与
-             *     PATCH 响应都带它（同一个 ``NovelBase``），前端拿到即可渲染。
-             *
-             *     为什么是 ``computed_field`` 而不是普通字段：它是 ``source`` 的纯函数、
-             *     不是数据库列，也不接受客户端提交；放在响应模型上等于把"能改什么"从
-             *     服务端下发，而不是让客户端猜。
+             * @description Editable field allow-list derived from ``source``.
              */
             readonly editable_fields: string[];
             /** External Url */
@@ -1639,10 +1705,7 @@ export interface components {
         };
         /**
          * NovelCountResponse
-         * @description ``GET /api/novels/count`` —— 匹配数（有界计数）。
-         *
-         *     计数由仓库的 ``COUNT_CAP`` 封顶：``truncated`` 为 true 时对应数字只是下界，
-         *     前端必须显示成 ``5000+`` 之类的形态。
+         * @description ``GET /api/novels/count`` — bounded match count.
          */
         NovelCountResponse: {
             /** Total */
@@ -1655,11 +1718,13 @@ export interface components {
         };
         /**
          * NovelIdsResponse
-         * @description Matching novel IDs for the 「全选匹配」 bulk-add action.
+         * @description Matching typed IDs for the 「全选匹配」 bulk-add action.
          */
         NovelIdsResponse: {
-            /** Ids */
-            ids: number[];
+            /** Novel Ids */
+            novel_ids?: number[];
+            /** Series Ids */
+            series_ids?: number[];
             /** Total */
             total: number;
         };
@@ -1679,39 +1744,7 @@ export interface components {
         };
         /**
          * NovelUpdateRequest
-         * @description 单本元数据编辑的部分更新体。
-         *
-         *     只列**可编辑**字段。结构性事实（``source`` / ``source_key`` / ``path`` /
-         *     ``id`` / ``has_epub``）与任何未知字段一样，提交即被 ``extra="forbid"`` 拒掉
-         *     （FastAPI 的请求体校验错误 → 422，与仓库既有约定一致；业务规则拒绝走
-         *     ``ValidationError`` → 400）。
-         *
-         *     ``title`` / ``author_id`` / ``series_id`` 能否改由 **``source``
-         *     决定**（仅本地书），这条业务规则在用例里执法并返回 400——schema 层表达不了
-         *     "取决于行"的约束。三者的**理由与清单的唯一所有者**是
-         *     ``features/novels/field_policy.py``，同一份策略由
-         *     ``NovelBase.editable_fields`` 下发给前端；pixiv 书提交它们 → 400，错配的
-         *     修正入口是 ``POST /api/novels/{id}/sync``（按 id 从来源重抓、恢复来源值）。
-         *
-         *     **作者与系列都是 id 而不是名字**（2026-09-19 拍板）：``author_name`` /
-         *     ``series_name`` 已从可编辑集合移除，提交即 422；身份由 ``author_id`` /
-         *     ``series_id`` 表达，显示名是它们的解析结果
-         *     （``features/authors/service.py::lookup_author_profile``、
-         *     ``features/series/service.py::lookup_series_profile``）。这样上传的
-         *     本地书才能真正挂到 pixiv 作者/系列名下——作者页、系列页、``author_id:`` /
-         *     ``series_id:`` 搜索全部按 id 工作，而名字只是一份可刷新的缓存。
-         *
-         *     "未提交"与"显式 null"必须可区分（PATCH 三态）：调用方用
-         *     ``model_dump(exclude_unset=True)`` 取值——键不出现 = 不动，显式 ``null``
-         *     = 清空（``series_index`` / ``create_time`` 允许清空；
-         *     ``author_id`` / ``series_id`` 显式 null = 解除关联，收尾见
-         *     ``update_metadata.py::_series_columns``：作者保留显示名，系列连名字与章节号
-         *     一起清，2026-09-22）。
-         *
-         *     注意 ``create_time`` 在这里仍是**字符串**（写侧载体）：HTTP 边界接受
-         *     ``YYYY-MM-DD`` 之类的日期字面量，由 ``update_metadata._create_time``
-         *     解析成 ``datetime`` 后写库。响应模型 ``NovelBase.create_time`` 才是
-         *     ``datetime``（DB 列是 ``timestamptz``）。
+         * @description Partial update body for ``PATCH /api/novels/{novel_id}`` (pure local DB).
          */
         NovelUpdateRequest: {
             /** Author Id */
@@ -1729,8 +1762,12 @@ export interface components {
         };
         /** NovelsByIdsRequest */
         NovelsByIdsRequest: {
+            /** Items */
+            items?: components["schemas"]["SelectionKey"][] | null;
             /** Novel Ids */
-            novel_ids: number[];
+            novel_ids?: number[];
+            /** Series Ids */
+            series_ids?: number[];
         };
         /** NovelsByIdsResponse */
         NovelsByIdsResponse: {
@@ -1749,6 +1786,48 @@ export interface components {
          * @enum {string}
          */
         OrderDirection: "ASC" | "DESC";
+        /**
+         * PixivConfig
+         * @description Typed runtime configuration for the Pixiv source.
+         */
+        PixivConfig: {
+            /**
+             * Cooling Duration
+             * @default 120
+             */
+            cooling_duration: number;
+            /**
+             * Fold Series
+             * @default false
+             */
+            fold_series: boolean;
+            /**
+             * Max Concurrency
+             * @default 5
+             */
+            max_concurrency: number;
+            /**
+             * Min Interval
+             * @default 2
+             */
+            min_interval: number;
+            /**
+             * Proxy Mode
+             * @default inherit
+             * @enum {string}
+             */
+            proxy_mode: "inherit" | "direct" | "custom";
+            /**
+             * Proxy Url
+             * @default
+             */
+            proxy_url: string;
+            /**
+             * Task Timeout Sec
+             * @default 1800
+             */
+            task_timeout_sec: number;
+        };
         /** ScheduledTaskCreate */
         ScheduledTaskCreate: {
             /** Cron */
@@ -1843,11 +1922,39 @@ export interface components {
             value: string;
         };
         /**
+         * SelectionKey
+         * @description One typed card identity in a mixed novel + folded-series selection.
+         */
+        SelectionKey: {
+            /** Id */
+            id: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "novel" | "series";
+        };
+        /**
+         * SeriesCreateRequest
+         * @description Create a local series explicitly (``POST /api/novels/series``).
+         */
+        SeriesCreateRequest: {
+            /** Author Id */
+            author_id?: number | null;
+            /** Series Name */
+            series_name: string;
+        };
+        /**
+         * SeriesImportPixivRequest
+         * @description Explicitly import a Pixiv series by Pixiv series ID (``POST /api/novels/series/import-pixiv``).
+         */
+        SeriesImportPixivRequest: {
+            /** Pixiv Series Id */
+            pixiv_series_id: number;
+        };
+        /**
          * SeriesLookupResponse
-         * @description 系列 ID 预览（``GET /api/novels/series/{series_id}``）—— 与作者那份同构。
-         *
-         *     差别只在名字的来源链：``series`` 行 → 同系列的 novel 行 → pixiv
-         *     ``novel_series``（前两步都是本地查询，见 ``features/series/service.py``）。
+         * @description Series ID preview (``GET /api/novels/series/{series_id}``).
          */
         SeriesLookupResponse: {
             /**
@@ -1884,10 +1991,15 @@ export interface components {
             series_name?: string | null;
             /** Source */
             source: string;
+            /**
+             * Source Key
+             * @default
+             */
+            source_key: string;
         };
         /**
          * SeriesUpdateRequest
-         * @description 系列卡片元数据编辑的部分更新体（``PATCH /api/novels/series/{series_id}``）。
+         * @description Partial update body for ``PATCH /api/novels/series/{series_id}``.
          */
         SeriesUpdateRequest: {
             /** Author Id */
@@ -1898,57 +2010,27 @@ export interface components {
             title?: string | null;
         };
         /**
-         * SettingFieldOptionSchema
-         * @description Select option entry rendered in source settings UI.
-         */
-        SettingFieldOptionSchema: {
-            /** Label */
-            label: string;
-            /** Value */
-            value: string;
-        };
-        /**
-         * SettingFieldSpecSchema
-         * @description Schema describing one configurable setting for a source.
-         */
-        SettingFieldSpecSchema: {
-            /** Default */
-            default?: unknown;
-            /**
-             * Description
-             * @default
-             */
-            description: string;
-            /**
-             * Field Type
-             * @enum {string}
-             */
-            field_type: "string" | "number" | "boolean" | "select" | "key_value";
-            /** Key */
-            key: string;
-            /** Label */
-            label: string;
-            /** Max Value */
-            max_value?: number | null;
-            /** Min Value */
-            min_value?: number | null;
-            /** Options */
-            options?: components["schemas"]["SettingFieldOptionSchema"][];
-            /** Visible When */
-            visible_when?: {
-                [key: string]: unknown;
-            } | null;
-        };
-        /**
          * SortIdsRequest
-         * @description Order an explicit id list by a novel column — 「查看已选」排序.
+         * @description Order an explicit typed selection by a novel column — 「查看已选」排序.
          */
         SortIdsRequest: {
             /** Novel Ids */
-            novel_ids: number[];
+            novel_ids?: number[];
             order_by: components["schemas"]["SortableOrderBy"];
             /** @default DESC */
             order_direction: components["schemas"]["OrderDirection"];
+            /** Series Ids */
+            series_ids?: number[];
+        };
+        /**
+         * SortIdsResponse
+         * @description Sorted typed selection items preserving novel vs. series identity.
+         */
+        SortIdsResponse: {
+            /** Items */
+            items?: components["schemas"]["SelectionKey"][];
+            /** Total */
+            total: number;
         };
         /**
          * SortableOrderBy
@@ -2065,7 +2147,7 @@ export interface components {
          */
         SourceItemResponse: {
             /** Config */
-            config: {
+            config: components["schemas"]["PixivConfig"] | components["schemas"]["EsjConfig"] | components["schemas"]["LocalConfig"] | {
                 [key: string]: unknown;
             };
             /**
@@ -2086,7 +2168,7 @@ export interface components {
         };
         /**
          * SourceManifestSchema
-         * @description Static capability and UI manifest for a registered source plugin.
+         * @description Static capability and credential manifest for a registered source plugin.
          */
         SourceManifestSchema: {
             /**
@@ -2117,8 +2199,6 @@ export interface components {
              * @default true
              */
             enabled_by_default: boolean;
-            /** Settings Schema */
-            settings_schema?: components["schemas"]["SettingFieldSpecSchema"][];
             shelf?: components["schemas"]["SourceShelfDefSchema"] | null;
             /** Source */
             source: string;
@@ -2149,8 +2229,6 @@ export interface components {
              * @default
              */
             intake_placeholder: string;
-            /** Keyword */
-            keyword: string;
             /** Label */
             label: string;
             /**
@@ -2175,6 +2253,8 @@ export interface components {
             order_direction: string;
             /** Section Id */
             section_id: string;
+            /** Source */
+            source: string;
         };
         /**
          * SourceTestResponse
@@ -2337,12 +2417,14 @@ export interface components {
          * @description Read-only process and deployment environment facts shown in UI.
          */
         SystemRuntimeInfo: {
+            /** Allowed Cidrs */
+            allowed_cidrs?: string[];
             /** Allowed Hosts */
             allowed_hosts?: string[];
-            /** Api Key Enabled */
-            api_key_enabled: boolean;
             /** Backup Dir */
             backup_dir: string;
+            /** Bind Host */
+            bind_host: string;
             /** Cron Timezone */
             cron_timezone: string;
             /** Data Dir */
@@ -2355,6 +2437,8 @@ export interface components {
             exports_dir: string;
             /** Inheriting Proxy Sources */
             inheriting_proxy_sources?: string[];
+            /** Port */
+            port: number;
         };
         /** TagAliasBatchCreate */
         TagAliasBatchCreate: {
@@ -2818,9 +2902,16 @@ export interface operations {
     get_novels_api_novels_get: {
         parameters: {
             query?: {
-                keyword?: string | null;
+                view?: ("all" | "favourites" | "special_follow") | null;
+                source?: string | null;
+                series_id?: number | null;
+                author_id?: number | null;
+                tags?: string[];
+                source_key?: string | null;
+                q?: string | null;
                 min_like?: number | null;
                 min_text?: number | null;
+                has_epub?: boolean | null;
                 exclude_blocked?: boolean | null;
                 order_by?: components["schemas"]["OrderBy"];
                 order_direction?: components["schemas"]["OrderDirection"];
@@ -2841,6 +2932,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NovelListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_local_author_api_novels_author_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuthorCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthorSearchItem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    import_pixiv_author_api_novels_author_import_pixiv_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuthorImportPixivRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthorSearchItem"];
                 };
             };
             /** @description Validation Error */
@@ -3115,9 +3272,16 @@ export interface operations {
     count_novels_api_novels_count_get: {
         parameters: {
             query?: {
-                keyword?: string | null;
+                view?: ("all" | "favourites" | "special_follow") | null;
+                source?: string | null;
+                series_id?: number | null;
+                author_id?: number | null;
+                tags?: string[];
+                source_key?: string | null;
+                q?: string | null;
                 min_like?: number | null;
                 min_text?: number | null;
+                has_epub?: boolean | null;
                 exclude_blocked?: boolean | null;
             };
             header?: never;
@@ -3180,9 +3344,16 @@ export interface operations {
     get_matching_novel_ids_api_novels_ids_get: {
         parameters: {
             query?: {
-                keyword?: string | null;
+                view?: ("all" | "favourites" | "special_follow") | null;
+                source?: string | null;
+                series_id?: number | null;
+                author_id?: number | null;
+                tags?: string[];
+                source_key?: string | null;
+                q?: string | null;
                 min_like?: number | null;
                 min_text?: number | null;
+                has_epub?: boolean | null;
                 exclude_blocked?: boolean | null;
             };
             header?: never;
@@ -3213,9 +3384,7 @@ export interface operations {
     };
     match_novel_ids_api_novels_match_ids_post: {
         parameters: {
-            query?: {
-                exclude_blocked?: boolean | null;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;
@@ -3233,6 +3402,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MatchIdsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_local_series_api_novels_series_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SeriesCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeriesSearchItem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    import_pixiv_series_api_novels_series_import_pixiv_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SeriesImportPixivRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeriesSearchItem"];
                 };
             };
             /** @description Validation Error */
@@ -3377,7 +3612,7 @@ export interface operations {
     download_series_api_novels_series__series_id__download_get: {
         parameters: {
             query?: {
-                format?: "txt" | "epub" | "prefer_epub";
+                format?: ("txt" | "epub" | "prefer_epub") | null;
             };
             header?: never;
             path: {
@@ -3486,7 +3721,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["NovelIdsResponse"];
+                    "application/json": components["schemas"]["SortIdsResponse"];
                 };
             };
             /** @description Validation Error */
@@ -3567,7 +3802,7 @@ export interface operations {
     download_novel_api_novels__novel_id__download_get: {
         parameters: {
             query?: {
-                format?: "txt" | "epub" | "prefer_epub";
+                format?: ("txt" | "epub" | "prefer_epub") | null;
             };
             header?: never;
             path: {

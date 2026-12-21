@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import copy
-import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
+
+from pydantic import BaseModel
+from pydantic import ValidationError as PydanticValidationError
 
 from copixiv.core.exceptions import ValidationError
 from copixiv.core.sources import (
     ExternalBookOutline,
     ExternalChapter,
     ParsedSourceRef,
-    SettingFieldSpec,
     SourceCredentialRecord,
     SourceManifest,
     SourceRuntimeConfig,
@@ -20,101 +20,34 @@ from copixiv.core.sources import (
     normalize_proxy_url,
 )
 
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
-_FALSY = frozenset({"0", "false", "no", "off"})
 _VALID_PROXY_MODES = frozenset({"inherit", "direct", "custom"})
 
 
-def _coerce_number(spec: SettingFieldSpec, value: Any) -> int | float:
-    if isinstance(value, bool):
-        raise ValidationError(f"{spec.label} 必须是数字")
-    num: int | float
-    if isinstance(value, (int, float)):
-        num = value
-    elif isinstance(value, str):
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValidationError(f"{spec.label} 必须是数字")
-        try:
-            num = int(cleaned)
-        except ValueError:
-            try:
-                num = float(cleaned)
-            except ValueError as exc:
-                raise ValidationError(f"{spec.label} 必须是有效数字") from exc
-    else:
-        raise ValidationError(f"{spec.label} 必须是数字")
-
-    if not math.isfinite(num):
-        raise ValidationError(f"{spec.label} 必须是有限数字")
-    if spec.min_value is not None and num < spec.min_value:
-        raise ValidationError(f"{spec.label} 不能小于 {spec.min_value}")
-    if spec.max_value is not None and num > spec.max_value:
-        raise ValidationError(f"{spec.label} 不能大于 {spec.max_value}")
-    if (
-        isinstance(num, float)
-        and isinstance(spec.default, int)
-        and not isinstance(spec.default, bool)
-        and num.is_integer()
-    ):
-        return int(num)
-    return num
-
-
-def _coerce_boolean(spec: SettingFieldSpec, value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in _TRUTHY:
-            return True
-        if lowered in _FALSY:
-            return False
-    raise ValidationError(f"{spec.label} 必须是布尔值")
-
-
-def _coerce_setting(spec: SettingFieldSpec, value: Any) -> Any:
-    if value is None:
-        return copy.deepcopy(spec.default)
-
-    ftype = spec.field_type
-    if ftype == "string":
-        if not isinstance(value, str):
-            raise ValidationError(f"{spec.label} 必须是字符串")
-        return value.strip()
-    if ftype == "number":
-        return _coerce_number(spec, value)
-    if ftype == "boolean":
-        return _coerce_boolean(spec, value)
-    if ftype == "select":
-        if not isinstance(value, str):
-            raise ValidationError(f"{spec.label} 必须是选项字符串")
-        allowed = {opt.value for opt in spec.options}
-        if allowed and value not in allowed:
-            raise ValidationError(f"{spec.label} 的选项无效：{value!r}")
-        return value
-    if ftype == "key_value":
-        if not isinstance(value, Mapping):
-            raise ValidationError(f"{spec.label} 必须是键值映射")
-        cleaned: dict[str, str] = {}
-        for raw_key, raw_val in value.items():
-            if not isinstance(raw_key, str) or not isinstance(raw_val, str):
-                raise ValidationError(f"{spec.label} 的键和值必须均为字符串")
-            key = raw_key.strip()
-            if not key:
-                raise ValidationError(f"{spec.label} 中存在空键名")
-            cleaned[key] = raw_val
-        return cleaned
-    raise ValidationError(f"不支持的配置字段类型：{ftype}")
+def _format_pydantic_error(exc: PydanticValidationError) -> str:
+    first = exc.errors()[0] if exc.errors() else None
+    if not first:
+        return "配置校验失败"
+    msg = str(first.get("msg") or "配置校验失败")
+    if msg.startswith("Value error, "):
+        return msg.removeprefix("Value error, ")
+    loc = ".".join(str(part) for part in first.get("loc", ()))
+    return f"{loc}: {msg}" if loc else msg
 
 
 class BaseSourcePlugin:
     """Shared base class implementing default :class:`SourcePlugin` behaviour."""
 
     manifest: SourceManifest
+    config_model: type[BaseModel] | None = None
+
+    def default_config(self) -> dict[str, Any]:
+        """Return a fresh dict of default runtime settings from ``config_model``."""
+        if self.config_model is not None:
+            return self.config_model().model_dump()
+        return {}
 
     def validate_config(self, raw: dict[str, Any]) -> dict[str, Any]:
-        """Validate, coerce, and fill defaults for *raw* against ``manifest.settings_schema``."""
+        """Validate, coerce, and fill defaults for *raw* against ``config_model``."""
         if raw is None:
             data: dict[str, Any] = {}
         elif isinstance(raw, Mapping):
@@ -122,34 +55,29 @@ class BaseSourcePlugin:
         else:
             raise ValidationError("配置必须是字典对象")
 
-        validated: dict[str, Any] = {}
-        for spec in self.manifest.settings_schema:
-            raw_val = data.get(spec.key) if spec.key in data else copy.deepcopy(spec.default)
-            validated[spec.key] = _coerce_setting(spec, raw_val)
+        if self.config_model is not None:
+            try:
+                model = self.config_model.model_validate(data)
+            except PydanticValidationError as exc:
+                raise ValidationError(_format_pydantic_error(exc)) from exc
+            return model.model_dump()
 
+        validated: dict[str, Any] = {}
         if self.manifest.allow_proxy_config:
-            if "proxy_mode" not in validated and "proxy_mode" in data:
+            if "proxy_mode" in data:
                 mode = data["proxy_mode"]
                 if not isinstance(mode, str) or mode not in _VALID_PROXY_MODES:
                     raise ValidationError("代理模式无效，仅支持 inherit / direct / custom")
                 validated["proxy_mode"] = mode
-            if "proxy_url" not in validated and "proxy_url" in data:
+            if "proxy_url" in data:
                 raw_url = data["proxy_url"]
                 if raw_url is not None and not isinstance(raw_url, str):
                     raise ValidationError("代理地址必须是字符串")
-                validated["proxy_url"] = raw_url.strip() if isinstance(raw_url, str) else ""
-
-        if "proxy_mode" in validated:
-            mode = validated["proxy_mode"]
-            if mode not in _VALID_PROXY_MODES:
-                raise ValidationError("代理模式无效，仅支持 inherit / direct / custom")
-            raw_proxy = validated.get("proxy_url")
-            normalized = normalize_proxy_url(raw_proxy if isinstance(raw_proxy, str) else None)
-            if mode == "custom" and not normalized:
+                validated["proxy_url"] = (
+                    normalize_proxy_url(raw_url) or "" if isinstance(raw_url, str) else ""
+                )
+            if validated.get("proxy_mode") == "custom" and not validated.get("proxy_url"):
                 raise ValidationError("自定义代理模式下必须填写代理地址")
-            if "proxy_url" in validated:
-                validated["proxy_url"] = normalized or ""
-
         return validated
 
     def parse_ref(self, raw: str, *, allow_bare_id: bool = False) -> ParsedSourceRef | None:

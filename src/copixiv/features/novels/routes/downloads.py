@@ -1,11 +1,13 @@
-"""Browser-navigable file download endpoints (header OR query API key auth)."""
+"""Browser-navigable file download endpoints."""
+
+from __future__ import annotations
 
 import re
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi import APIRouter, BackgroundTasks
 from fastapi.responses import FileResponse
 
 from copixiv.core.exceptions import NotFoundError
@@ -15,13 +17,13 @@ from copixiv.deps import (
     FileStorageDep,
     TaskManagerDep,
     UowDep,
-    require_download_api_key,
 )
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.novels.use_cases.get_novel_file import get_novel_file
 from copixiv.features.novels.use_cases.get_series_file import build_series_download
+from copixiv.features.system.service import resolve_effective_export_format
 
-router = APIRouter(dependencies=[Depends(require_download_api_key)])
+router = APIRouter()
 
 _ZIP_SUFFIX_RE = re.compile(r"(?i)(?:\.zip)+$")
 
@@ -63,13 +65,14 @@ def download_series(
     background_tasks: BackgroundTasks,
     file_storage: FileStorageDep,
     uow: UowDep,
-    format: Literal["txt", "epub", "prefer_epub"] = "txt",
+    format: Literal["txt", "epub", "prefer_epub"] | None = None,
 ):
     """Synthesize and stream a merged TXT/EPUB3 archive for a folded series."""
     with uow.begin(read_only=True):
+        eff_format = format if format is not None else resolve_effective_export_format(uow.session)
         tmp_path, filename, media_type = build_series_download(
             series_id,
-            format,
+            eff_format,
             novel_repo=SQLAlchemyNovelRepository(uow.session),
             download_root=file_storage.download_dir,
         )
@@ -83,12 +86,13 @@ def download_novel(
     novel_id: int,
     file_storage: FileStorageDep,
     uow: UowDep,
-    format: Literal["txt", "epub", "prefer_epub"] = "txt",
+    format: Literal["txt", "epub", "prefer_epub"] | None = None,
 ):
     with uow.begin(read_only=True):
+        eff_format = format if format is not None else resolve_effective_export_format(uow.session)
         file_path, media_type = get_novel_file(
             novel_id,
-            format,
+            eff_format,
             novel_repo=SQLAlchemyNovelRepository(uow.session),
             download_root=file_storage.download_dir,
         )

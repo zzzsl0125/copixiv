@@ -141,12 +141,7 @@ class SourceService:
         return plugin
 
     def _default_values_for(self, plugin: SourcePlugin) -> dict[str, Any]:
-        defaults = plugin.manifest.default_config()
-        if plugin.manifest.source == SOURCE_PIXIV and self._app_config is not None:
-            defaults["min_interval"] = self._app_config.pixiv_client.min_interval
-            defaults["cooling_duration"] = self._app_config.pixiv_client.cooling_duration
-            defaults["max_concurrency"] = self._app_config.pixiv_client.max_concurrency
-        return defaults
+        return plugin.default_config()
 
     def _build_runtime(
         self,
@@ -276,11 +271,11 @@ class SourceService:
         return self.registry.get(source) is not None
 
     def default_fold_sources(self) -> frozenset[str]:
-        """Return registered sources whose manifest defaults ``fold_series`` to ``True``."""
+        """Return registered sources whose default config sets ``fold_series`` to ``True``."""
         return frozenset(
             plugin.manifest.source
             for plugin in self.registry.all_plugins()
-            if bool(plugin.manifest.default_config().get(FOLD_SERIES_SETTING_KEY, False))
+            if bool(plugin.default_config().get(FOLD_SERIES_SETTING_KEY, False))
         )
 
     def is_series_folded(self, source: str, session: Session | None = None) -> bool:

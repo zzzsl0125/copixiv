@@ -3,7 +3,11 @@ export {
   useNovelQueryState,
   parseNovelQuery,
   buildNovelQuery,
+  computeStructuredFilters,
   computeSearchFilters,
+  canonicalFilterKey,
+  type StructuredFilterScope,
+  type FilterChipField,
 } from './useNovelQueryState'
 export {
   useProvideNovelShellState,

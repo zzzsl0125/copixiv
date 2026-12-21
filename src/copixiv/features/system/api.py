@@ -48,7 +48,9 @@ class SystemRuntimeInfo(BaseModel):
     backup_dir: str
     exports_dir: str
     cron_timezone: str
-    api_key_enabled: bool
+    bind_host: str
+    port: int
+    allowed_cidrs: list[str] = Field(default_factory=list)
     inheriting_proxy_sources: list[str] = Field(default_factory=list)
     allowed_hosts: list[str] = Field(default_factory=list)
     enabled_sources: list[str] = Field(default_factory=list)
@@ -142,7 +144,7 @@ def get_system_config(
     uow: UowDep,
     source_service: SourceServiceDep,
 ):
-    """Return merged runtime settings (DB overrides > config.yaml > defaults)."""
+    """Return runtime settings from DB plus read-only deployment info."""
     with uow.begin(read_only=True):
         return build_system_config_response(uow.session, app_config, source_service)
 
@@ -195,7 +197,6 @@ async def update_system_config_endpoint(
 
 @router.post("/notifications/telegram/test", response_model=TelegramTestResponse)
 async def send_telegram_test_endpoint(
-    app_config: AppConfigDep,
     uow: UowDep,
     notifier: NotifierDep,
     data: TelegramTestRequest | None = None,
@@ -204,7 +205,6 @@ async def send_telegram_test_endpoint(
     payload = data or TelegramTestRequest()
     return await send_telegram_test_notification(
         uow,
-        app_config,
         notifier,
         bot_token=payload.bot_token,
         chat_id=payload.chat_id,

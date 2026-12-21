@@ -11,7 +11,7 @@ import type { SourceItem, SourceShelfDef } from '../../types/sources'
 const pixivShelf: SourceShelfDef = {
   section_id: 'source_pixiv',
   label: 'Pixiv',
-  keyword: 'source:pixiv;',
+  source: 'pixiv',
   min_like: 0,
   min_text: 0,
   order_by: 'id',
@@ -25,7 +25,7 @@ const pixivShelf: SourceShelfDef = {
 const esjShelf: SourceShelfDef = {
   section_id: 'esj',
   label: 'ESJ',
-  keyword: 'source:esj;',
+  source: 'esj',
   min_like: 0,
   min_text: 0,
   order_by: 'id',
@@ -39,7 +39,7 @@ const esjShelf: SourceShelfDef = {
 const localShelf: SourceShelfDef = {
   section_id: 'source_local',
   label: 'Local',
-  keyword: 'source:local;',
+  source: 'local',
   min_like: 0,
   min_text: 0,
   order_by: 'id',
@@ -64,7 +64,6 @@ const defaultSourceItems: SourceItem[] = [
       badge_class: '',
       capabilities: ['FETCH_BY_REF', 'SYNC_NOVEL'],
       editable_fields: ['series_index', 'tags', 'create_time'],
-      settings_schema: [],
       credential_kinds: [],
       shelf: pixivShelf,
       allow_proxy_config: true,
@@ -84,7 +83,6 @@ const defaultSourceItems: SourceItem[] = [
       badge_class: 'bg-indigo-100 text-indigo-800',
       capabilities: ['FETCH_BY_REF', 'SYNC_NOVEL'],
       editable_fields: ['series_index', 'tags', 'create_time'],
-      settings_schema: [],
       credential_kinds: [],
       shelf: esjShelf,
       allow_proxy_config: true,
@@ -104,7 +102,6 @@ const defaultSourceItems: SourceItem[] = [
       badge_class: 'bg-amber-100 text-amber-800',
       capabilities: ['FILE_UPLOAD'],
       editable_fields: ['title', 'author_id', 'series_id', 'series_index', 'tags', 'create_time'],
-      settings_schema: [],
       credential_kinds: [],
       shelf: localShelf,
       allow_proxy_config: false,
@@ -425,19 +422,19 @@ describe('Multi-source UI components', () => {
     await flushPromises()
     expect(router.currentRoute.value.query.min_text).toBe('10000')
 
-    // Clicking Pixiv shelf navigates to /?keyword=source:pixiv; and highlights Pixiv shelf only
+    // Clicking Pixiv shelf navigates to /?source=pixiv and highlights Pixiv shelf only
     await wrapper.get('[data-testid="nav-shelf-pixiv"]').trigger('click')
     await flushPromises()
     await nextTick()
-    expect(router.currentRoute.value.query).toEqual({ keyword: 'source:pixiv;' })
+    expect(router.currentRoute.value.query).toEqual({ source: 'pixiv' })
     expect(wrapper.get('[data-testid="nav-shelf-pixiv"]').classes()).toContain('bg-gray-100')
     expect(wrapper.get('[data-testid="nav-novels"]').classes()).not.toContain('bg-gray-100')
 
-    // Clicking ESJ shelf navigates to /?keyword=source:esj;
+    // Clicking ESJ shelf navigates to /?source=esj
     await wrapper.get('[data-testid="nav-shelf-esj"]').trigger('click')
     await flushPromises()
     await nextTick()
-    expect(router.currentRoute.value.query).toEqual({ keyword: 'source:esj;' })
+    expect(router.currentRoute.value.query).toEqual({ source: 'esj' })
     expect(wrapper.get('[data-testid="nav-shelf-esj"]').classes()).toContain('bg-gray-100')
 
     // Non-preset min_like / min_text values render silent unselected state and recover on preset click

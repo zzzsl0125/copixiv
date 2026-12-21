@@ -162,8 +162,8 @@ class TelegramNotifier:
         config: Any,
         http_client: httpx.AsyncClient,
     ) -> TelegramNotifier | None:
-        """Build a :class:`TelegramNotifier` from *config*, or ``None`` when unconfigured."""
-        entries = config.notifications
+        """Build a :class:`TelegramNotifier` from a notifications sequence if present."""
+        entries = getattr(config, "notifications", None) or []
         if not entries:
             return None
 

@@ -61,13 +61,9 @@ from copixiv.core.models import series_id as _series_id
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
-from copixiv.features.authors.service import lookup_author_profile
 from copixiv.features.novels import field_policy
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.series.repo import SQLAlchemySeriesRepository
-from copixiv.features.series.service import lookup_series_profile
-from copixiv.features.sources.entity_resolver import EntityResolver
-from copixiv.pixiv.client import PixivClient
 
 
 class _Unset:
@@ -100,18 +96,14 @@ async def batch_edit_metadata(
     eligible_ids: list[int],
     *,
     uow: SqlUnitOfWork,
-    client: PixivClient | None = None,
+    client: Any = None,
     author_id: int | None | _Unset = _UNSET,
     series_id: int | None | _Unset = _UNSET,
     apply: bool = False,
     source_registry: Any | None = None,
 ) -> BatchMetadataCounts:
-    """把"一个作者 id / 一个系列 id"写到一批**可编辑该字段的书**上（计数 ``apply=False`` 或落库 ``apply=True``）。
-
-    与 :func:`~copixiv.features.novels.use_cases.update_metadata.update_novel_metadata`
-    同构（同样的仓库装配、同样的三态、同样的解析链），差别全在"批量"这两个字上：
-    选择集先按来源与可编辑字段收窄、不可编辑来源跳过而不是 400、解析只做一次、落库是一条 UPDATE。
-    """
+    """Batch-edit ``author_id`` / ``series_id`` on editable novels (pure local DB; zero network side effects)."""
+    del client
     if apply and author_id is _UNSET and series_id is _UNSET:
         raise ValidationError("没有要修改的字段")
     if not eligible_ids:
@@ -153,57 +145,28 @@ async def batch_edit_metadata(
         return counts
 
     values: dict[str, Any] = {}
-    resolved_author: tuple[int, str] | None = None
-    resolved_series: tuple[int, str] | None = None
 
-    if isinstance(author_id, int):
-        author_profile = await lookup_author_profile(
-            author_id,
-            uow=uow,
-            client=client,
-        )
-        if author_profile.source == "unknown":
-            raise ValidationError("作者不存在，请先从搜索结果中选择")
-        values["author_id"] = author_id
-        if author_profile.author_name:
-            resolved_author = (author_id, author_profile.author_name)
-    elif author_id is None:
-        values["author_id"] = None
+    def _validate_targets(tx: SqlUnitOfWork) -> None:
+        if isinstance(author_id, int):
+            if SQLAlchemyAuthorRepository(tx.session).get_by_id(author_id) is None:
+                raise ValidationError("作者不存在，请先从搜索结果中选择或新建/导入")
+            values["author_id"] = author_id
+        elif author_id is None:
+            values["author_id"] = None
 
-    if isinstance(series_id, int):
-        series_profile = await lookup_series_profile(
-            series_id,
-            uow=uow,
-            client=client,
-        )
-        if series_profile.source == "unknown":
-            raise ValidationError("系列不存在，请先从搜索结果中选择")
-        values["series_id"] = series_id
-        if series_profile.series_name:
-            resolved_series = (series_id, series_profile.series_name)
-    elif series_id is None:
-        values["series_id"] = None
-        values["series_index"] = None
+        if isinstance(series_id, int):
+            if SQLAlchemySeriesRepository(tx.session).get_by_id(series_id) is None:
+                raise ValidationError("系列不存在，请先从搜索结果中选择或新建/导入")
+            values["series_id"] = series_id
+        elif series_id is None:
+            values["series_id"] = None
+            values["series_index"] = None
+
+    await read_transaction(uow, _validate_targets)
 
     def _commit(tx: SqlUnitOfWork) -> int:
         write_repo = SQLAlchemyNovelRepository(tx.session)
-        author_repo = SQLAlchemyAuthorRepository(tx.session)
-        series_repo = SQLAlchemySeriesRepository(tx.session)
-        resolver = EntityResolver(tx.session)
-
-        if isinstance(author_id, int):
-            resolver.ensure_author_id(author_id)
-        if isinstance(series_id, int):
-            resolver.ensure_series_id(series_id)
-
-        affected = write_repo.update_metadata_many(applicable, values)
-
-        if resolved_author is not None:
-            author_repo.update_author_name(*resolved_author)
-        if resolved_series is not None:
-            series_repo.update_series_name(*resolved_series)
-
-        return affected
+        return write_repo.update_metadata_many(applicable, values)
 
     counts["affected"] = await run_write_transaction(uow, _commit)
     return counts

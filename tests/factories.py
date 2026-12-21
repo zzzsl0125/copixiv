@@ -6,6 +6,7 @@ import io
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 
 def make_minimal_epub(
@@ -130,17 +131,25 @@ def make_test_app(
     session_factory,
     tmp_path: Path,
     *,
-    api_key: str = "",
+    allowed_cidrs: list[str] | None = None,
+    allowed_hosts: list[str] | None = None,
+    allowed_origins: list[str] | None = None,
 ):
-    """Build an isolated FastAPI app with temp download/backup/log directories."""
+    """Build an isolated FastAPI app with temp download/backup/exports/log directories."""
     from copixiv.app import create_app
-    from copixiv.config import AppConfig, BackupConfig, PathConfig, SecurityConfig
+    from copixiv.config import AppConfig, ServerConfig
+
+    server_kwargs: dict[str, Any] = {
+        "allowed_hosts": list(allowed_hosts) if allowed_hosts is not None else ["localhost"],
+    }
+    if allowed_cidrs is not None:
+        server_kwargs["allowed_cidrs"] = list(allowed_cidrs)
+    if allowed_origins is not None:
+        server_kwargs["allowed_origins"] = list(allowed_origins)
 
     cfg = AppConfig(
         data_dir=str(tmp_path),
-        path=PathConfig(download=str(tmp_path / "download")),
-        backup=BackupConfig(dir=str(tmp_path / "backups")),
-        security=SecurityConfig(api_key=api_key, allowed_hosts=["localhost"]),
+        server=ServerConfig(**server_kwargs),
     )
     return create_app(
         config=cfg,

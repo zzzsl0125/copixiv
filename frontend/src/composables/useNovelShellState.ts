@@ -3,7 +3,8 @@ import { createInjectionState } from '@vueuse/core'
 
 function createNovelShellState() {
   const isBatchMode = ref(false)
-  const selectedIds = ref<Set<number>>(new Set())
+  const selectedNovelIds = ref<Set<number>>(new Set())
+  const selectedSeriesIds = ref<Set<number>>(new Set())
   const isInCollectionView = ref(false)
   const refreshNonce = ref(0)
 
@@ -12,7 +13,8 @@ function createNovelShellState() {
   }
 
   function clearSelection() {
-    selectedIds.value = new Set()
+    selectedNovelIds.value = new Set()
+    selectedSeriesIds.value = new Set()
   }
 
   function exitBatchMode() {
@@ -31,7 +33,8 @@ function createNovelShellState() {
 
   return {
     isBatchMode,
-    selectedIds,
+    selectedNovelIds,
+    selectedSeriesIds,
     isInCollectionView,
     refreshNonce,
     enterBatchMode,

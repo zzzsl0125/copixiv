@@ -1,17 +1,20 @@
-"""Author API endpoints."""
+"""Author API endpoints: Combobox search, explicit local create, explicit Pixiv import, follow."""
 
 from __future__ import annotations
 
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
-from copixiv.core.models import SOURCE_PIXIV
-from copixiv.db.tx import read_transaction, run_write_transaction_sync
+from copixiv.core.draft import safe_get
+from copixiv.core.exceptions import NotFoundError, ValidationError
+from copixiv.core.models import SOURCE_LOCAL, SOURCE_PIXIV
+from copixiv.db.tx import read_transaction, run_write_transaction, run_write_transaction_sync
 from copixiv.deps import PixivClientDep, SourceServiceDep, UowDep
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.authors.service import lookup_author_profile
+from copixiv.features.sources.entity_resolver import EntityResolver
 
 
 class AuthorSearchItem(BaseModel):
@@ -20,19 +23,28 @@ class AuthorSearchItem(BaseModel):
     author_id: int
     author_name: str | None = None
     source: str
+    source_key: str = ""
     novel_count: int = 0
 
 
+class AuthorCreateRequest(BaseModel):
+    """Create a local author explicitly (``POST /api/novels/author``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    author_name: str = Field(min_length=1, max_length=200)
+
+
+class AuthorImportPixivRequest(BaseModel):
+    """Explicitly import a Pixiv author by Pixiv UID (``POST /api/novels/author/import-pixiv``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pixiv_uid: int = Field(gt=0)
+
+
 class AuthorLookupResponse(BaseModel):
-    """作者 ID 预览（``GET /api/novels/author/{author_id}``）。
-
-    编辑器里填完 ID 就调它，好在保存*之前*告诉用户这个名字对不对；保存路径
-    （PATCH）用同一个解析函数，所以预览与实际落库结果一致。
-
-    ``source`` 是诚实性字段：``local`` = 库里已知（离线可用）、``pixiv`` =
-    本次现查（说明网络通、作者存在）、``unknown`` = 拿不到名字。它**不影响
-    可保存性**——id 才是身份，名字只是缓存，拿不到名字照样允许挂上去。
-    """
+    """Author ID preview (``GET /api/novels/author/{author_id}``)."""
 
     author_id: int
     author_name: str | None = None
@@ -50,7 +62,7 @@ def search_authors(
     source: str | None = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ):
-    """Search known authors by exact ID or name substring, optionally filtered by source."""
+    """Search known authors by exact ID, ``source_key``, or name substring."""
     with uow.begin(read_only=True):
         rows = SQLAlchemyAuthorRepository(uow.session).search_authors(
             q,
@@ -58,6 +70,58 @@ def search_authors(
             limit=limit,
         )
     return [AuthorSearchItem(**row) for row in rows]
+
+
+@router.post("", response_model=AuthorSearchItem, status_code=201)
+def create_local_author(body: AuthorCreateRequest, uow: UowDep):
+    """Explicitly create (or reuse) a local author by display name."""
+    name = body.author_name.strip()
+    if not name:
+        raise ValidationError("作者名称不能为空")
+
+    def _create(tx):
+        resolver = EntityResolver(tx.session)
+        author_id = resolver.resolve_author(SOURCE_LOCAL, f"name:{name}", name=name)
+        item = SQLAlchemyAuthorRepository(tx.session).get_search_item(author_id)
+        assert item is not None
+        return item
+
+    return AuthorSearchItem(**run_write_transaction_sync(uow, _create))
+
+
+@router.post("/import-pixiv", response_model=AuthorSearchItem)
+async def import_pixiv_author(
+    body: AuthorImportPixivRequest,
+    uow: UowDep,
+    client: PixivClientDep,
+    source_service: SourceServiceDep,
+):
+    """Explicitly import a Pixiv author by Pixiv UID into the local ``author`` table."""
+    uid = int(body.pixiv_uid)
+    source_key = str(uid)
+
+    if not source_service.is_enabled(SOURCE_PIXIV):
+        raise ValidationError("Pixiv 书源未启用，无法导入 Pixiv 作者")
+
+    try:
+        detail = await client.user_detail(uid)
+    except Exception as exc:
+        raise ValidationError(f"无法从 Pixiv 拉取作者 {uid}: {exc}") from exc
+
+    user = safe_get(detail, "user") if detail else None
+    raw_name = safe_get(user, "name") if user else None
+    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+    if not name:
+        raise NotFoundError(f"Pixiv 作者 {uid} 不存在或已失效")
+
+    def _persist(tx):
+        resolver = EntityResolver(tx.session)
+        author_id = resolver.resolve_author(SOURCE_PIXIV, source_key, name=name)
+        item = SQLAlchemyAuthorRepository(tx.session).get_search_item(author_id)
+        assert item is not None
+        return item
+
+    return AuthorSearchItem(**await run_write_transaction(uow, _persist))
 
 
 @router.post("/{author_id}/follow", status_code=204)
@@ -75,19 +139,7 @@ async def lookup_author(
     client: PixivClientDep,
     source_service: SourceServiceDep,
 ):
-    """作者 ID → 显示名预览（编辑器「作者」一栏的即时反馈）。
-
-    只读、不写库：本地 ``author`` 表命中就返回（零延迟、离线可用），否则问一次
-    Pixiv。``source`` 告诉前端这个名字是哪来的；``unknown`` **不是错误**——
-    id 才是身份，名字只是缓存，编辑器照样允许保存。保存后名字若为 NULL，那是
-    **仓库认可的中间态**，会把名字补回来的是**再抓一次该作品 / 作者**或编辑器里
-    的「同步」（见 ``update_metadata.py``）。
-
-    放在 ``/author/{author_id}`` 而不是新开 ``/api/authors`` 路由：既有的
-    ``POST /author/{author_id}/follow`` 已经在这里，作者相关的两个动作挨着更好找，
-    也不用动路由前缀的接线测试。
-    """
-
+    """Author ID preview (read-only)."""
     active_client = client if source_service.is_enabled(SOURCE_PIXIV) else None
     profile = await lookup_author_profile(author_id, uow=uow, client=active_client)
     novel_count = await read_transaction(

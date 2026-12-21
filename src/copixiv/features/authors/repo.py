@@ -396,7 +396,7 @@ class SQLAlchemyAuthorRepository:
         source: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        """Search authors by exact ID or name substring, ordered by relevance and novel count."""
+        """Search authors by exact ID, ``source_key``, or name substring."""
         capped_limit = max(1, min(int(limit), 50))
         cleaned = (q or "").strip()
         parsed_id = _parse_signed_int64(cleaned)
@@ -407,6 +407,7 @@ class SQLAlchemyAuthorRepository:
                 models.Author.author_id,
                 models.Author.author_name,
                 models.Author.source,
+                models.Author.source_key,
                 novel_count_expr,
             )
             .outerjoin(models.Novel, models.Novel.author_id == models.Author.author_id)
@@ -414,6 +415,7 @@ class SQLAlchemyAuthorRepository:
                 models.Author.author_id,
                 models.Author.author_name,
                 models.Author.source,
+                models.Author.source_key,
             )
         )
 
@@ -425,14 +427,18 @@ class SQLAlchemyAuthorRepository:
         if cleaned:
             pattern = f"%{_escape_like(cleaned)}%"
             name_match = models.Author.author_name.ilike(pattern, escape="\\")
+            key_match = models.Author.source_key.ilike(pattern, escape="\\")
+            predicates: list[Any] = [name_match, key_match]
             if parsed_id is not None:
-                stmt = stmt.where(or_(models.Author.author_id == parsed_id, name_match))
-            else:
-                stmt = stmt.where(name_match)
+                predicates.append(models.Author.author_id == parsed_id)
+            stmt = stmt.where(or_(*predicates))
 
         order_by: list[Any] = []
-        if parsed_id is not None:
-            order_by.append(case((models.Author.author_id == parsed_id, 0), else_=1))
+        if cleaned:
+            exact_clauses: list[Any] = [func.lower(models.Author.source_key) == cleaned.lower()]
+            if parsed_id is not None:
+                exact_clauses.append(models.Author.author_id == parsed_id)
+            order_by.append(case((or_(*exact_clauses), 0), else_=1))
         order_by.extend([novel_count_expr.desc(), models.Author.author_id.asc()])
 
         rows = self.session.execute(stmt.order_by(*order_by).limit(capped_limit)).all()
@@ -441,7 +447,21 @@ class SQLAlchemyAuthorRepository:
                 "author_id": int(row.author_id),
                 "author_name": row.author_name,
                 "source": str(row.source),
+                "source_key": str(row.source_key or ""),
                 "novel_count": int(row.novel_count or 0),
             }
             for row in rows
         ]
+
+    def get_search_item(self, author_id: int) -> dict[str, Any] | None:
+        """Return a single :class:`AuthorSearchItem` dict for *author_id*."""
+        author = self.session.get(models.Author, author_id)
+        if author is None:
+            return None
+        return {
+            "author_id": int(author.author_id),
+            "author_name": author.author_name,
+            "source": str(author.source),
+            "source_key": str(author.source_key or ""),
+            "novel_count": self.count_novels_by_author(author_id),
+        }

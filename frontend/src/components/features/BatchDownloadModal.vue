@@ -7,11 +7,19 @@ import { getApiErrorMessage, isAbortError, novelApi } from '../../api'
 import type { FormatMode } from '../../types'
 import { useSystem, useToast } from '../../composables'
 
-const props = defineProps<{
-  isOpen: boolean
-  novelIds: number[]
-  mergeSeries?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    isOpen: boolean
+    novelIds?: number[]
+    seriesIds?: number[]
+    mergeSeries?: boolean
+  }>(),
+  {
+    novelIds: () => [],
+    seriesIds: () => [],
+    mergeSeries: true,
+  },
+)
 
 const emit = defineEmits<{
   close: []
@@ -65,10 +73,10 @@ let suppressPreviewWatch = false
 let formatTouched = false
 let namingTouched = false
 
-const totalCount = computed(() => props.novelIds.length)
+const totalCount = computed(() => props.novelIds.length + props.seriesIds.length)
 
 async function fetchPreview() {
-  if (props.novelIds.length === 0) {
+  if (totalCount.value === 0) {
     previewPath.value = null
     previewError.value = ''
     return
@@ -83,6 +91,7 @@ async function fetchPreview() {
     const result = await novelApi.batchExportPreview(
       {
         novel_ids: props.novelIds,
+        series_ids: props.seriesIds,
         format_mode: formatMode.value,
         naming_template: namingTemplate.value || undefined,
         ...(props.mergeSeries !== undefined ? { merge_series: props.mergeSeries } : {}),
@@ -132,7 +141,7 @@ watch(systemConfig, async (cfg) => {
   }
 })
 
-watch([namingTemplate, formatMode, () => props.novelIds], () => {
+watch([namingTemplate, formatMode, () => props.novelIds, () => props.seriesIds], () => {
   if (suppressPreviewWatch || !props.isOpen) return
   if (totalCount.value === 0) {
     previewPath.value = null
@@ -174,6 +183,7 @@ async function handleConfirm() {
   try {
     const res = await novelApi.submitBatchExport({
       novel_ids: props.novelIds,
+      series_ids: props.seriesIds,
       format_mode: formatMode.value,
       zip_name: zipName.value.trim() || undefined,
       naming_template: namingTemplate.value || undefined,

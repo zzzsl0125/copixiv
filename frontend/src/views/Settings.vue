@@ -1047,18 +1047,18 @@ const runtimeInfo = computed(() => systemConfig.value?.runtime_info ?? null)
               </dd>
             </div>
             <div class="rounded-md bg-gray-50 border border-gray-100 px-3 py-2 flex items-center justify-between gap-2">
-              <dt class="text-gray-500 shrink-0">API Key</dt>
-              <dd>
-                <span
-                  class="inline-flex items-center px-1.5 py-0.5 rounded font-medium"
-                  :class="
-                    runtimeInfo.api_key_enabled
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : 'bg-gray-200 text-gray-700'
-                  "
-                >
-                  {{ runtimeInfo.api_key_enabled ? '已开启' : '未开启' }}
-                </span>
+              <dt class="text-gray-500 shrink-0">监听地址</dt>
+              <dd class="font-mono text-gray-800 truncate">
+                {{ runtimeInfo.bind_host }}:{{ runtimeInfo.port }}
+              </dd>
+            </div>
+            <div class="rounded-md bg-gray-50 border border-gray-100 px-3 py-2 flex items-center justify-between gap-2">
+              <dt class="text-gray-500 shrink-0">允许访问网段</dt>
+              <dd
+                class="font-mono text-gray-800 truncate"
+                :title="(runtimeInfo.allowed_cidrs ?? []).join(', ') || '无'"
+              >
+                {{ (runtimeInfo.allowed_cidrs ?? []).join(', ') || '无' }}
               </dd>
             </div>
             <div class="rounded-md bg-gray-50 border border-gray-100 px-3 py-2 flex items-center justify-between gap-2">

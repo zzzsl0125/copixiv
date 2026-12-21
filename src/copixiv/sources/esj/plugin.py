@@ -10,19 +10,17 @@ from copixiv.core.models import SOURCE_ESJ
 from copixiv.core.sources import (
     CredentialFieldSpec,
     CredentialKindSpec,
+    EsjConfig,
     ExternalAuthor,
     ExternalBookOutline,
     ExternalChapter,
     ParsedSourceRef,
-    SettingFieldOption,
-    SettingFieldSpec,
     SourceCapability,
     SourceCredentialRecord,
     SourceManifest,
     SourceRuntimeConfig,
     SourceShelfDef,
     SourceTestResult,
-    make_fold_series_setting_spec,
 )
 from copixiv.log import logger
 from copixiv.sources.base import BaseSourcePlugin
@@ -50,6 +48,8 @@ from copixiv.sources.http import SourceHttpManager
 
 class EsjSourcePlugin(BaseSourcePlugin):
     """Source plugin for ESJZone books and forum chapters."""
+
+    config_model = EsjConfig
 
     def __init__(
         self,
@@ -89,7 +89,7 @@ class EsjSourcePlugin(BaseSourcePlugin):
             shelf=SourceShelfDef(
                 section_id="esj",
                 label="ESJ",
-                keyword="source:esj;",
+                source=SOURCE_ESJ,
                 min_like=0,
                 min_text=0,
                 order_by="id",
@@ -98,65 +98,6 @@ class EsjSourcePlugin(BaseSourcePlugin):
                 intake_action="ref_fetch",
                 intake_placeholder="输入 ESJ 书本或章节 URL...",
                 intake_button_text="抓取 ESJ",
-            ),
-            settings_schema=(
-                SettingFieldSpec(
-                    key="base_url",
-                    label="站点域名地址",
-                    field_type="string",
-                    default=DEFAULT_ESJ_BASE_URL,
-                    description="支持站点域名轮换（如 .cc / .one / .me），切换后即时生效",
-                ),
-                SettingFieldSpec(
-                    key="proxy_mode",
-                    label="代理模式",
-                    field_type="select",
-                    default="direct",
-                    options=(
-                        SettingFieldOption(value="inherit", label="跟随全局代理"),
-                        SettingFieldOption(value="direct", label="直连（不使用代理）"),
-                        SettingFieldOption(value="custom", label="自定义代理"),
-                    ),
-                ),
-                SettingFieldSpec(
-                    key="proxy_url",
-                    label="自定义代理地址",
-                    field_type="string",
-                    default="",
-                    description="例如 http://127.0.0.1:7890",
-                    visible_when={"proxy_mode": "custom"},
-                ),
-                SettingFieldSpec(
-                    key="request_interval_sec",
-                    label="单次请求最小间隔（秒）",
-                    field_type="number",
-                    default=self._default_request_interval,
-                    min_value=0.0,
-                    max_value=60.0,
-                ),
-                SettingFieldSpec(
-                    key="chapter_passwords",
-                    label="章节密码表",
-                    field_type="key_value",
-                    default={},
-                    description="按 book_id/chapter_id → book_id → * 顺序匹配锁定章节密码",
-                ),
-                SettingFieldSpec(
-                    key="download_images",
-                    label="下载正文插图与封面",
-                    field_type="boolean",
-                    default=True,
-                ),
-                SettingFieldSpec(
-                    key="task_timeout_sec",
-                    label="单次抓取任务超时（秒）",
-                    field_type="number",
-                    default=self._default_task_timeout,
-                    min_value=0,
-                    max_value=86400,
-                    description="限制单次抓取任务的最长运行时间（0 表示不限制，长篇连载建议设为 7200 或 0）",
-                ),
-                make_fold_series_setting_spec(default=True),
             ),
             credential_kinds=(
                 CredentialKindSpec(
@@ -195,6 +136,12 @@ class EsjSourcePlugin(BaseSourcePlugin):
                 ),
             ),
         )
+
+    def default_config(self) -> dict[str, Any]:
+        return EsjConfig(
+            request_interval_sec=self._default_request_interval,
+            task_timeout_sec=self._default_task_timeout,
+        ).model_dump()
 
     def validate_config(self, raw: dict[str, Any]) -> dict[str, Any]:
         """Validate ESJ settings, normalizing ``base_url`` and checking ``chapter_passwords``."""

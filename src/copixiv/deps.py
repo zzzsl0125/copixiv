@@ -1,5 +1,5 @@
-"""FastAPI dependencies — session factory, unit of work, API key auth, and
-typed access to application services stored on ``app.state``.
+"""FastAPI dependencies — session factory, unit of work, and typed access to
+application services stored on ``app.state``.
 
 ``app.state`` is populated by the container's lifespan; it is read ONLY here,
 so endpoints depend on typed ``Annotated`` aliases instead of string-keyed
@@ -8,11 +8,9 @@ state lookups.
 
 from __future__ import annotations
 
-import secrets
 from typing import Annotated, Any, Protocol
 
-from fastapi import Depends, HTTPException, Request
-from fastapi.security import APIKeyHeader, APIKeyQuery
+from fastapi import Depends, Request
 from sqlalchemy.orm import Session, sessionmaker
 
 from copixiv.config import AppConfig
@@ -41,10 +39,6 @@ class TaskManagerProtocol(Protocol):
     def run_task_now(self, task_id: int) -> None: ...
     def cancel_task(self, task_id: int) -> str: ...
     def get_export_info(self, task_id: int) -> ExportTaskInfoProtocol | None: ...
-
-
-api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
-api_key_query = APIKeyQuery(name="api_key", auto_error=False)
 
 
 def get_session_factory(request: Request) -> sessionmaker[Session]:
@@ -121,29 +115,3 @@ def get_uow(session_factory: SessionFactoryDep) -> SqlUnitOfWork:
 
 
 UowDep = Annotated[SqlUnitOfWork, Depends(get_uow)]
-
-
-def require_api_key(
-    request: Request,
-    header_key: Annotated[str | None, Depends(api_key_header)] = None,
-) -> None:
-    """Verify ``X-API-Key`` header when ``security.api_key`` is configured."""
-    expected: str = request.app.state.config.security.api_key
-    if not expected:
-        return
-    if header_key is None or not secrets.compare_digest(header_key, expected):
-        raise HTTPException(status_code=401, detail="Invalid or missing API key")
-
-
-def require_download_api_key(
-    request: Request,
-    header_key: Annotated[str | None, Depends(api_key_header)] = None,
-    query_key: Annotated[str | None, Depends(api_key_query)] = None,
-) -> None:
-    """Verify ``X-API-Key`` header or ``?api_key=`` query param for downloads."""
-    expected: str = request.app.state.config.security.api_key
-    if not expected:
-        return
-    provided = header_key if header_key is not None else query_key
-    if provided is None or not secrets.compare_digest(provided, expected):
-        raise HTTPException(status_code=401, detail="Invalid or missing API key")

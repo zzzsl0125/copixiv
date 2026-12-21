@@ -14,11 +14,12 @@ from copixiv.core.models import SOURCE_ESJ, SOURCE_LOCAL, SOURCE_PIXIV, UNKNOWN_
 from copixiv.core.sources import (
     FALLBACK_EDITABLE_FIELDS,
     FOLD_SERIES_SETTING_KEY,
+    EsjConfig,
     FallbackSourcePolicy,
+    LocalConfig,
     ParsedSourceRef,
+    PixivConfig,
     ProxyMode,
-    SettingFieldOption,
-    SettingFieldSpec,
     SourceCapability,
     SourceCredentialRecord,
     SourceManifest,
@@ -121,27 +122,6 @@ def test_source_manifest_capabilities_default_config_and_immutability():
         source="demo",
         display_name="Demo Source",
         capabilities=frozenset({SourceCapability.FETCH_BY_REF, SourceCapability.TEST_CONNECTION}),
-        settings_schema=(
-            SettingFieldSpec(
-                key="mode",
-                label="Mode",
-                field_type="select",
-                default="fast",
-                options=(SettingFieldOption(value="fast", label="Fast"),),
-            ),
-            SettingFieldSpec(
-                key="timeout",
-                label="Timeout",
-                field_type="number",
-                default=15,
-            ),
-            SettingFieldSpec(
-                key="headers",
-                label="Headers",
-                field_type="key_value",
-                default={"X-Demo": "1"},
-            ),
-        ),
     )
 
     assert manifest.has_capability(SourceCapability.FETCH_BY_REF) is True
@@ -149,20 +129,15 @@ def test_source_manifest_capabilities_default_config_and_immutability():
     assert manifest.has_capability(SourceCapability.FILE_UPLOAD) is False
     assert manifest.has_capability(SourceCapability.AUTH_POOL) is False
 
-    defaults = manifest.default_config()
-    assert defaults == {"mode": "fast", "timeout": 15, "headers": {"X-Demo": "1"}}
-
-    # default_config() deep-copies defaults so mutating returned dicts does not leak.
-    defaults["headers"]["X-Demo"] = "changed"
-    assert manifest.default_config()["headers"] == {"X-Demo": "1"}
-
-    empty_manifest = SourceManifest(source="empty", display_name="Empty")
-    assert empty_manifest.default_config() == {}
+    # Typed Pydantic config models supply fresh deep-copied defaults
+    esj_defaults = EsjConfig().model_dump()
+    esj_defaults["chapter_passwords"]["123"] = "pw"
+    assert EsjConfig().chapter_passwords == {}
+    assert PixivConfig().fold_series is False
+    assert LocalConfig().parse_filename_metadata is True
 
     with pytest.raises(PydanticValidationError):
         manifest.display_name = "Mutated"
-    with pytest.raises(PydanticValidationError):
-        manifest.settings_schema[0].label = "Mutated"
 
 
 # ---------------------------------------------------------------------------

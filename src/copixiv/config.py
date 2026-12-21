@@ -1,4 +1,12 @@
-"""Application configuration — Pydantic Settings with YAML + env support.
+"""Deployment-layer application configuration — Pydantic Settings with YAML + env support.
+
+Only process-boot deployment parameters live here (read-only after startup):
+  - ``database_url``: PostgreSQL 16 connection URL
+  - ``data_dir``: root directory for downloads, backups, exports, and logs (default ``./runtime``)
+  - ``server``: bind host/port, CIDR allow-list, Host allow-list, and CORS origins
+
+All mutable runtime settings (proxy, export format/naming, browse defaults, Telegram,
+per-source configs) live strictly in PostgreSQL (``setting`` / ``source_config``).
 
 Load order (highest precedence first):
   1. Explicit init kwargs (``AppConfig(...)``)
@@ -10,9 +18,9 @@ Load order (highest precedence first):
 
 from __future__ import annotations
 
+import ipaddress
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Literal
 
 import yaml
 from pydantic import (
@@ -20,6 +28,7 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    field_validator,
     model_validator,
 )
 from pydantic_settings import (
@@ -29,85 +38,69 @@ from pydantic_settings import (
     YamlConfigSettingsSource,
 )
 
-from copixiv.core.naming import DEFAULT_NAMING_TEMPLATE
-from copixiv.core.sources import normalize_proxy_url
-
-# ---------------------------------------------------------------------------
-# Config models
-# ---------------------------------------------------------------------------
+DEFAULT_ALLOWED_CIDRS: tuple[str, ...] = ("127.0.0.0/8", "::1/128")
 
 
-class PathConfig(BaseModel):
-    """Optional filesystem path overrides for stored novel data."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    download: str | None = None
+def _default_allowed_cidrs() -> list[str]:
+    return list(DEFAULT_ALLOWED_CIDRS)
 
 
-class PixivClientConfig(BaseModel):
-    """Rate-limiting and concurrency settings for the Pixiv client."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    min_interval: int = 2  # seconds between requests
-    cooling_duration: int = 120  # seconds after rate-limit hit
-    max_concurrency: int = 5
+def _format_host_for_url(host: str) -> str:
+    """Bracket bare IPv6 literals for HTTP origin URLs."""
+    cleaned = host.strip()
+    if ":" in cleaned and not cleaned.startswith("["):
+        return f"[{cleaned}]"
+    return cleaned
 
 
-class ProxyConfig(BaseModel):
-    """Proxy URL applied to both HTTP and HTTPS traffic."""
+class ServerConfig(BaseModel):
+    """HTTP server binding and network/origin guardrails (Localhost + EasyTier)."""
 
     model_config = ConfigDict(extra="forbid")
 
-    url: str = ""
+    bind_host: str = "127.0.0.1"
+    port: int = Field(default=9000, ge=1, le=65535)
+    allowed_cidrs: list[str] = Field(default_factory=_default_allowed_cidrs)
+    allowed_hosts: list[str] = Field(default_factory=list)
+    allowed_origins: list[str] | None = None  # None=由 localhost + allowed_hosts 推导；[]=禁用跨域
 
-    def normalized_url(self) -> str | None:
-        """Return the normalised proxy URL, or ``None`` when unconfigured."""
-        return normalize_proxy_url(self.url)
-
-
-class BatchDownloadConfig(BaseModel):
-    """Naming template for batch-download ZIP internal paths."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    naming: str = DEFAULT_NAMING_TEMPLATE
-
-
-class BackupConfig(BaseModel):
-    """Optional weekly database backup location override."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    dir: str | None = None
-
-
-class SecurityConfig(BaseModel):
-    """Security hardening settings for the web API."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    api_key: str = ""  # 空=关闭 API key 校验
-    allowed_hosts: list[str] = Field(default_factory=list)  # 额外放行的域名/IP
-    allowed_origins: list[str] | None = None  # None=由 allowed_hosts 推导；[]=禁用跨域
+    @field_validator("allowed_cidrs")
+    @classmethod
+    def _validate_cidrs(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for raw in values:
+            cleaned = str(raw).strip()
+            if not cleaned:
+                continue
+            try:
+                net = ipaddress.ip_network(cleaned, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"Invalid CIDR entry in server.allowed_cidrs: {raw!r}") from exc
+            normalized.append(str(net))
+        return normalized
 
     @model_validator(mode="after")
-    def _derive_allowed_origins(self) -> SecurityConfig:
+    def _derive_allowed_origins(self) -> ServerConfig:
         if self.allowed_origins is None:
-            hosts = self.allowed_hosts or ["localhost", "127.0.0.1"]
-            self.allowed_origins = [f"http://{host}:{port}" for host in hosts for port in (9000, 5173, 4173)]
+            # Always keep localhost & 127.0.0.1 alongside explicit allowed_hosts,
+            # and preserve default HTTP/HTTPS ports (80/443) as well as server/dev ports.
+            hosts = list(
+                dict.fromkeys(
+                    ["localhost", "127.0.0.1", *(h.strip() for h in self.allowed_hosts if h.strip())]
+                )
+            )
+            ports = list(dict.fromkeys([self.port, 9000, 5173, 4173]))
+            origins: list[str] = []
+            for host in hosts:
+                url_host = _format_host_for_url(host)
+                origins.append(f"http://{url_host}")
+                origins.append(f"https://{url_host}")
+                for port in ports:
+                    if port not in (80, 443):
+                        origins.append(f"http://{url_host}:{port}")
+                        origins.append(f"https://{url_host}:{port}")
+            self.allowed_origins = list(dict.fromkeys(origins))
         return self
-
-
-class NotificationBackendConfig(BaseModel):
-    """A single notification backend (currently Telegram only)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    type: Literal["telegram"]
-    token: str = ""
-    chat_id: str | int = ""
 
 
 _DEFAULT_CONFIG_PATH = Path("config.yaml")
@@ -140,7 +133,7 @@ class _CheckedYamlSettingsSource(YamlConfigSettingsSource):
 
 
 class AppConfig(BaseSettings):
-    """Root configuration object backed by ``pydantic-settings``."""
+    """Root deployment configuration backed by ``pydantic-settings``."""
 
     model_config = SettingsConfigDict(
         extra="forbid",
@@ -150,24 +143,17 @@ class AppConfig(BaseSettings):
 
     database_url: str = "postgresql+psycopg2://postgres@127.0.0.1:5433/copixiv"
     data_dir: str = "./runtime"
-
-    path: PathConfig = Field(default_factory=PathConfig)
-    pixiv_client: PixivClientConfig = Field(default_factory=PixivClientConfig)
-    proxy: ProxyConfig = Field(default_factory=ProxyConfig)
-    batch_download: BatchDownloadConfig = Field(default_factory=BatchDownloadConfig)
-    backup: BackupConfig = Field(default_factory=BackupConfig)
-    security: SecurityConfig = Field(default_factory=SecurityConfig)
-    notifications: list[NotificationBackendConfig] = Field(default_factory=list)
+    server: ServerConfig = Field(default_factory=ServerConfig)
 
     @property
     def download_dir(self) -> str:
-        """Resolved novel download directory (defaults to ``<data_dir>/download``)."""
-        return self.path.download or str(Path(self.data_dir) / "download")
+        """Resolved novel download directory (``<data_dir>/download``)."""
+        return str(Path(self.data_dir) / "download")
 
     @property
     def backup_dir(self) -> str:
-        """Resolved database backup directory (defaults to ``<data_dir>/backups``)."""
-        return self.backup.dir or str(Path(self.data_dir) / "backups")
+        """Resolved database backup directory (``<data_dir>/backups``)."""
+        return str(Path(self.data_dir) / "backups")
 
     @property
     def exports_dir(self) -> str:
@@ -204,7 +190,7 @@ class AppConfig(BaseSettings):
 
 
 def load_config(config_path: str | Path | None = None) -> AppConfig:
-    """Load configuration from YAML file (if present) merged with ``COPIXIV_`` env vars."""
+    """Load deployment configuration from YAML file (if present) merged with ``COPIXIV_`` env vars."""
     path = Path(config_path or _DEFAULT_CONFIG_PATH)
     token = _yaml_path_ctx.set(path)
     try:

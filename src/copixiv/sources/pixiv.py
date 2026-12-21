@@ -17,15 +17,13 @@ from copixiv.core.sources import (
     CredentialFieldSpec,
     CredentialKindSpec,
     ParsedSourceRef,
-    SettingFieldOption,
-    SettingFieldSpec,
+    PixivConfig,
     SourceCapability,
     SourceCredentialRecord,
     SourceManifest,
     SourceRuntimeConfig,
     SourceShelfDef,
     SourceTestResult,
-    make_fold_series_setting_spec,
     normalize_proxy_url,
 )
 from copixiv.core.text import filter_chinese
@@ -75,6 +73,8 @@ def _pixiv_series_ref(series_id: int) -> ParsedSourceRef:
 class PixivSourcePlugin(BaseSourcePlugin):
     """Source plugin for Pixiv novels, wrapping ``AccountPool`` and ``PixivClient``."""
 
+    config_model = PixivConfig
+
     def __init__(
         self,
         http_manager: SourceHttpManager | None = None,
@@ -114,7 +114,7 @@ class PixivSourcePlugin(BaseSourcePlugin):
             shelf=SourceShelfDef(
                 section_id="source_pixiv",
                 label="Pixiv",
-                keyword="source:pixiv;",
+                source=SOURCE_PIXIV,
                 min_like=0,
                 min_text=0,
                 order_by="id",
@@ -123,61 +123,6 @@ class PixivSourcePlugin(BaseSourcePlugin):
                 intake_action="ref_fetch",
                 intake_placeholder="粘贴 Pixiv 小说/系列链接或作品 ID（如 12345678）",
                 intake_button_text="抓取",
-            ),
-            settings_schema=(
-                SettingFieldSpec(
-                    key="proxy_mode",
-                    label="代理模式",
-                    field_type="select",
-                    default="inherit",
-                    options=(
-                        SettingFieldOption(value="inherit", label="跟随全局代理"),
-                        SettingFieldOption(value="direct", label="直连（不使用代理）"),
-                        SettingFieldOption(value="custom", label="自定义代理"),
-                    ),
-                ),
-                SettingFieldSpec(
-                    key="proxy_url",
-                    label="自定义代理地址",
-                    field_type="string",
-                    default="",
-                    description="例如 http://127.0.0.1:7890",
-                    visible_when={"proxy_mode": "custom"},
-                ),
-                SettingFieldSpec(
-                    key="min_interval",
-                    label="单账号请求最小间隔（秒）",
-                    field_type="number",
-                    default=self._default_min_interval,
-                    min_value=0.5,
-                    max_value=60.0,
-                ),
-                SettingFieldSpec(
-                    key="cooling_duration",
-                    label="限流冷却时长（秒）",
-                    field_type="number",
-                    default=self._default_cooling_duration,
-                    min_value=10.0,
-                    max_value=3600.0,
-                ),
-                SettingFieldSpec(
-                    key="max_concurrency",
-                    label="最大并发请求数",
-                    field_type="number",
-                    default=self._default_max_concurrency,
-                    min_value=1.0,
-                    max_value=20.0,
-                ),
-                SettingFieldSpec(
-                    key="task_timeout_sec",
-                    label="单次抓取任务超时（秒）",
-                    field_type="number",
-                    default=self._default_task_timeout,
-                    min_value=0,
-                    max_value=86400,
-                    description="限制单次抓取任务的最长运行时间（0 表示不限制，默认 1800 秒以控制风控风险）",
-                ),
-                make_fold_series_setting_spec(default=False),
             ),
             credential_kinds=(
                 CredentialKindSpec(
@@ -215,6 +160,14 @@ class PixivSourcePlugin(BaseSourcePlugin):
     def has_client(self) -> bool:
         """Return whether this plugin instance is bound to a live ``PixivClient``."""
         return self._client is not None
+
+    def default_config(self) -> dict[str, Any]:
+        return PixivConfig(
+            min_interval=self._default_min_interval,
+            cooling_duration=self._default_cooling_duration,
+            max_concurrency=self._default_max_concurrency,
+            task_timeout_sec=self._default_task_timeout,
+        ).model_dump()
 
     def parse_ref(self, raw: str, *, allow_bare_id: bool = False) -> ParsedSourceRef | None:
         """Parse a Pixiv novel/series URL, ``pixiv:<id>`` / ``pixiv:series:<id>`` ref, or bare ID."""

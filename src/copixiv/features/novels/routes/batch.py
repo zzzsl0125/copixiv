@@ -1,18 +1,16 @@
-"""Novel batch operation and export endpoints."""
+"""Novel batch operation and export endpoints using explicit ``{novel_ids, series_ids}``."""
 
-from fastapi import APIRouter, BackgroundTasks, Depends
+from __future__ import annotations
+
+from fastapi import APIRouter, BackgroundTasks
 
 from copixiv.core.exceptions import ValidationError
-from copixiv.core.naming import NovelNamingTemplate
+from copixiv.core.naming import FormatMode, NovelNamingTemplate
 from copixiv.db.tx import read_transaction
 from copixiv.deps import (
-    AppConfigDep,
     FileStorageDep,
-    PixivClientDep,
-    SourceServiceDep,
     TaskManagerDep,
     UowDep,
-    require_api_key,
 )
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.novels.schemas import (
@@ -32,12 +30,15 @@ from copixiv.features.novels.use_cases.batch_operations import (
     batch_delete,
     batch_tag,
     delete_novel_paths,
-    resolve_batch_scope,
+    resolve_batch_scope_keys,
 )
-from copixiv.features.system.service import resolve_effective_batch_naming
+from copixiv.features.system.service import (
+    resolve_effective_batch_naming,
+    resolve_effective_export_format,
+)
 from copixiv.storage.zip import zip_entry_path
 
-router = APIRouter(dependencies=[Depends(require_api_key)])
+router = APIRouter()
 
 
 @router.post("/batch", response_model=BatchOperationResponse)
@@ -46,16 +47,24 @@ def batch_operation(
     background_tasks: BackgroundTasks,
     file_storage: FileStorageDep,
     uow: UowDep,
-    source_service: SourceServiceDep,
 ):
-    ids = resolve_batch_scope(body.scope.novel_ids)
-    if body.expand_series:
-        with uow.begin(read_only=True):
-            folded = source_service.folded_sources(uow.session)
-            ids = SQLAlchemyNovelRepository(uow.session).expand_series_ids(ids, folded_sources=folded)
+    novel_ids, series_ids = resolve_batch_scope_keys(
+        body.scope.novel_ids,
+        body.scope.series_ids,
+    )
     if body.operation == "delete":
+        with uow.begin(read_only=True):
+            series_chapter_ids = (
+                SQLAlchemyNovelRepository(uow.session).list_novel_ids_by_series(series_ids)
+                if series_ids
+                else []
+            )
+        series_chapter_set = set(series_chapter_ids)
+        standalone_novel_ids = [nid for nid in novel_ids if nid not in series_chapter_set]
+        total_matched = len(series_chapter_set | set(novel_ids))
         affected = batch_delete(
-            ids,
+            standalone_novel_ids,
+            series_ids=series_ids,
             uow=uow,
             file_storage=file_storage,
             defer_file_cleanup=lambda paths: background_tasks.add_task(
@@ -64,51 +73,43 @@ def batch_operation(
                 paths,
             ),
         )
-    else:
-        affected = batch_tag(body.operation, ids, body.tags, uow=uow)
-    return BatchOperationResponse(matched=len(ids), affected=affected)
+        return BatchOperationResponse(matched=total_matched, affected=affected)
+
+    with uow.begin(read_only=True):
+        series_chapter_ids = (
+            SQLAlchemyNovelRepository(uow.session).list_novel_ids_by_series(series_ids) if series_ids else []
+        )
+    all_ids = sorted(set(novel_ids) | set(series_chapter_ids))
+    affected = batch_tag(body.operation, all_ids, body.tags, uow=uow)
+    return BatchOperationResponse(matched=len(all_ids), affected=affected)
 
 
 @router.post("/batch-metadata", response_model=BatchMetadataResponse)
 async def batch_metadata_operation(
     body: BatchMetadataRequest,
     uow: UowDep,
-    client: PixivClientDep,
-    source_service: SourceServiceDep,
 ):
-    """批量编辑本地书的「作者」/「系列」—— 预演（``apply=false``，默认）或落库。
-
-    与单本 ``PATCH /{novel_id}`` 同一套三态与收尾语义（名字由 id 解析、解析失败
-    落 NULL 待补、解除关联时作者留名 / 系列连名字与章节号一起清），唯一刻意的
-    差异是**来源**：pixiv 书不报 400，而是被跳过并计数
-    （``applicable`` / ``skipped``）——批量的选择集天然混合，整体 400 会让这个
-    功能不可用。论证与写路径纪律见 ``batch_edit_metadata.py``。
-
-    ``apply=false`` 是**预演**：只算数、一个字都不写（不建占位 author / series 行、
-    不解析名字、不打网络），用户先看到「N 篇本地书将被修改、M 篇 pixiv 书跳过」
-    再确认；``apply=true`` 先算数再落库，``affected`` 是真正被改动的行数。
-
-    路由是**精确路径** ``/batch-metadata``，与 ``/batch`` / ``/batch-export``
-    同形：``POST /{novel_id}/...`` 那几条都要第二段路径，所以不会把
-    ``batch-metadata`` 当成 ``novel_id``（``batch-export`` 早已是同样的形状）。
-    """
-    ids = resolve_batch_scope(body.scope.novel_ids)
-    if body.expand_series:
-        ids = await read_transaction(
+    """Batch-edit ``author_id`` / ``series_id`` on editable novels (dry-run or apply)."""
+    novel_ids, series_ids = resolve_batch_scope_keys(
+        body.scope.novel_ids,
+        body.scope.series_ids,
+        empty_message="请先勾选要修改的小说",
+    )
+    if series_ids:
+        series_chapter_ids = await read_transaction(
             uow,
-            lambda tx: SQLAlchemyNovelRepository(tx.session).expand_series_ids(
-                ids,
-                folded_sources=source_service.folded_sources(tx.session),
-            ),
+            lambda tx: SQLAlchemyNovelRepository(tx.session).list_novel_ids_by_series(series_ids),
         )
+        all_ids = sorted(set(novel_ids) | set(series_chapter_ids))
+    else:
+        all_ids = novel_ids
 
     changes = body.model_dump(exclude_unset=True)
     field_changes = {name: changes[name] for name in ("author_id", "series_id") if name in changes}
 
     counts = await batch_edit_metadata(
-        ids,
+        all_ids,
         uow=uow,
-        client=client,
         apply=body.apply,
         **field_changes,
     )
@@ -118,68 +119,70 @@ async def batch_metadata_operation(
 @router.post("/batch-export/preview", response_model=BatchExportPreviewResponse)
 async def batch_export_preview(
     body: BatchExportPreviewRequest,
-    app_config: AppConfigDep,
     uow: UowDep,
-    source_service: SourceServiceDep,
 ):
-    """Preview the ZIP entry path for the highest-ID selected novel."""
-    if body.naming_template:
-        naming = body.naming_template
-    else:
-        naming = await read_transaction(
-            uow,
-            lambda tx: resolve_effective_batch_naming(tx.session, app_config),
+    """Preview the ZIP entry path for the highest-ID selected novel or series."""
+
+    def _read_defaults(tx):
+        eff_naming = body.naming_template or resolve_effective_batch_naming(tx.session)
+        eff_fmt = (
+            body.format_mode
+            if body.format_mode is not None
+            else FormatMode(resolve_effective_export_format(tx.session))
         )
+        return eff_naming, eff_fmt
+
+    naming, eff_format = await read_transaction(uow, _read_defaults)
     try:
         template = NovelNamingTemplate(naming)
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
 
-    ids = sorted({int(i) for i in body.novel_ids})
-    if not ids:
+    novel_ids = sorted({int(i) for i in body.novel_ids})
+    series_ids = sorted({int(i) for i in body.series_ids})
+    if not novel_ids and not series_ids:
         return BatchExportPreviewResponse(path=None)
 
     def _read_preview(tx):
         repo = SQLAlchemyNovelRepository(tx.session)
-        latest = repo.get_latest_novel_by_ids(ids)
-        if latest is None:
+        if body.merge_series and series_ids:
+            card = repo.get_folded_series_card(series_ids[-1])
+            if card is not None:
+                return card.model_copy(update={"series_name": None, "series_index": None})
+        candidate_nids = list(novel_ids)
+        if series_ids:
+            candidate_nids = sorted(set(candidate_nids) | set(repo.list_novel_ids_by_series(series_ids)))
+        if not candidate_nids:
             return None
-        if body.merge_series and latest.series_id is not None:
-            folded = source_service.folded_sources(tx.session)
-            series_src = repo.get_series_sources([latest.series_id]).get(latest.series_id) or latest.source
-            if series_src in folded:
-                card = repo.get_folded_series_card(latest.series_id)
-                if card is not None:
-                    return card.model_copy(update={"series_name": None, "series_index": None})
-        return latest
+        return repo.get_latest_novel_by_ids(candidate_nids)
 
-    novel = await read_transaction(uow, _read_preview)
-    if novel is None:
+    item = await read_transaction(uow, _read_preview)
+    if item is None:
         return BatchExportPreviewResponse(path=None)
     return BatchExportPreviewResponse(
-        path=zip_entry_path(novel, body.format_mode, template),
+        path=zip_entry_path(item, eff_format, template),
     )
 
 
 @router.post("/batch-export", response_model=BatchExportResponse)
 def batch_export_task(
     body: BatchExportRequest,
-    app_config: AppConfigDep,
     uow: UowDep,
     task_manager: TaskManagerDep,
 ):
-    """Enqueue a batch export into the background task system.
-
-    The ZIP is built offline (progress in 「任务管理」) and downloaded via
-    ``GET /api/novels/export/{task_id}/download`` — the page can be closed
-    while it runs.
-    """
-    ids = resolve_batch_scope(body.novel_ids, empty_message="请先勾选要导出的小说")
-    if body.naming_template:
-        naming = body.naming_template
-    else:
-        with uow.begin(read_only=True):
-            naming = resolve_effective_batch_naming(uow.session, app_config)
+    """Enqueue a batch export into the background task system."""
+    novel_ids, series_ids = resolve_batch_scope_keys(
+        body.novel_ids,
+        body.series_ids,
+        empty_message="请先勾选要导出的小说",
+    )
+    with uow.begin(read_only=True):
+        naming = body.naming_template or resolve_effective_batch_naming(uow.session)
+        eff_format = (
+            body.format_mode
+            if body.format_mode is not None
+            else FormatMode(resolve_effective_export_format(uow.session))
+        )
     try:
         NovelNamingTemplate(naming)
     except ValueError as exc:
@@ -188,11 +191,12 @@ def batch_export_task(
     task_id = task_manager.run_task(
         "batch_export",
         params={
-            "novel_ids": ids,
-            "format_mode": body.format_mode.value,
+            "novel_ids": novel_ids,
+            "series_ids": series_ids,
+            "format_mode": eff_format.value,
             "zip_name": body.zip_name,
             "naming_template": naming,
             "merge_series": body.merge_series,
         },
     )
-    return BatchExportResponse(task_id=task_id, matched=len(ids))
+    return BatchExportResponse(task_id=task_id, matched=len(novel_ids) + len(series_ids))

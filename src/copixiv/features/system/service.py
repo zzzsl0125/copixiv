@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from sqlalchemy.orm import Session
 
 from copixiv.core.exceptions import ValidationError
+from copixiv.core.naming import DEFAULT_NAMING_TEMPLATE
 from copixiv.core.search import EXCLUDE_BLOCKED_SETTING_KEY, parse_bool_setting
 from copixiv.core.settings import (
     ALLOWED_BROWSE_ORDER_BY,
@@ -93,46 +94,26 @@ def _resolve_export_format_from_map(values: Mapping[str, str]) -> Literal["txt",
     return DEFAULT_EXPORT_FORMAT
 
 
-def _seed_telegram_from_config(app_config: AppConfig) -> tuple[bool, str, str]:
-    entries = getattr(app_config, "notifications", None) or []
-    if not entries:
-        return False, "", ""
-    entry = entries[0]
-    token = str(getattr(entry, "token", "") or "").strip()
-    raw_chat = getattr(entry, "chat_id", "")
-    chat_id = str(raw_chat).strip() if raw_chat not in (None, "") else ""
-    return bool(token and chat_id), token, chat_id
-
-
-def _resolve_global_proxy_from_map(values: Mapping[str, str], app_config: AppConfig) -> str:
+def _resolve_global_proxy_from_map(values: Mapping[str, str]) -> str:
     if GLOBAL_PROXY_SETTING_KEY in values:
-        # Empty string in DB means explicitly cleared by the user; do not fall back to config.yaml.
         return normalize_proxy_url(values[GLOBAL_PROXY_SETTING_KEY]) or ""
-    return app_config.proxy.normalized_url() or ""
+    return ""
 
 
-def _resolve_batch_naming_from_map(values: Mapping[str, str], app_config: AppConfig) -> str:
+def _resolve_batch_naming_from_map(values: Mapping[str, str]) -> str:
     if BATCH_DOWNLOAD_NAMING_SETTING_KEY in values:
         raw = values[BATCH_DOWNLOAD_NAMING_SETTING_KEY]
         try:
             return validate_batch_naming_template(raw)
         except ValidationError:
             pass
-    return app_config.batch_download.naming
+    return DEFAULT_NAMING_TEMPLATE
 
 
-def _resolve_telegram_from_map(values: Mapping[str, str], app_config: AppConfig) -> tuple[bool, str, str]:
-    cfg_enabled, cfg_token, cfg_chat_id = _seed_telegram_from_config(app_config)
-    token = values[TELEGRAM_TOKEN_SETTING_KEY].strip() if TELEGRAM_TOKEN_SETTING_KEY in values else cfg_token
-    chat_id = (
-        values[TELEGRAM_CHAT_ID_SETTING_KEY].strip()
-        if TELEGRAM_CHAT_ID_SETTING_KEY in values
-        else cfg_chat_id
-    )
-    if TELEGRAM_ENABLED_SETTING_KEY in values:
-        enabled = parse_bool_setting(values[TELEGRAM_ENABLED_SETTING_KEY], default=False)
-    else:
-        enabled = cfg_enabled
+def _resolve_telegram_from_map(values: Mapping[str, str]) -> tuple[bool, str, str]:
+    token = values.get(TELEGRAM_TOKEN_SETTING_KEY, "").strip()
+    chat_id = values.get(TELEGRAM_CHAT_ID_SETTING_KEY, "").strip()
+    enabled = parse_bool_setting(values.get(TELEGRAM_ENABLED_SETTING_KEY), default=False)
     return enabled, token, chat_id
 
 
@@ -148,10 +129,10 @@ def resolve_browse_defaults(values: Mapping[str, str]) -> dict[str, Any]:
     }
 
 
-def resolve_effective_batch_naming(session: Session, app_config: AppConfig) -> str:
-    """Return effective default batch-download naming template (DB override > config.yaml)."""
+def resolve_effective_batch_naming(session: Session, _app_config: AppConfig | None = None) -> str:
+    """Return effective default batch-download naming template from DB or default."""
     values = SQLAlchemySettingRepository(session).get_values((BATCH_DOWNLOAD_NAMING_SETTING_KEY,))
-    return _resolve_batch_naming_from_map(values, app_config)
+    return _resolve_batch_naming_from_map(values)
 
 
 def resolve_effective_export_format(session: Session) -> Literal["txt", "prefer_epub"]:
@@ -185,14 +166,17 @@ def resolve_default_task_timeout_sec(session: Session) -> int:
     return _resolve_int_setting(session, "default_task_timeout_sec")
 
 
-def resolve_effective_global_proxy(session: Session, app_config: AppConfig) -> str:
-    """Return effective global proxy URL (DB override > config.yaml)."""
+def resolve_effective_global_proxy(session: Session, _app_config: AppConfig | None = None) -> str:
+    """Return effective global proxy URL from DB."""
     values = SQLAlchemySettingRepository(session).get_values((GLOBAL_PROXY_SETTING_KEY,))
-    return _resolve_global_proxy_from_map(values, app_config)
+    return _resolve_global_proxy_from_map(values)
 
 
-def resolve_effective_telegram(session: Session, app_config: AppConfig) -> tuple[bool, str, str]:
-    """Return effective Telegram notification tuple ``(enabled, token, chat_id)``."""
+def resolve_effective_telegram(
+    session: Session,
+    _app_config: AppConfig | None = None,
+) -> tuple[bool, str, str]:
+    """Return effective Telegram notification tuple ``(enabled, token, chat_id)`` from DB."""
     values = SQLAlchemySettingRepository(session).get_values(
         (
             TELEGRAM_ENABLED_SETTING_KEY,
@@ -200,7 +184,7 @@ def resolve_effective_telegram(session: Session, app_config: AppConfig) -> tuple
             TELEGRAM_CHAT_ID_SETTING_KEY,
         )
     )
-    return _resolve_telegram_from_map(values, app_config)
+    return _resolve_telegram_from_map(values)
 
 
 def build_system_config_response(
@@ -208,9 +192,9 @@ def build_system_config_response(
     app_config: AppConfig,
     source_service: SourceService | None = None,
 ) -> dict[str, Any]:
-    """Assemble the complete merged system config + read-only runtime metadata."""
+    """Assemble DB-backed runtime settings + read-only deployment metadata."""
     values = SQLAlchemySettingRepository(session).get_values(_SYSTEM_SETTING_KEYS)
-    tg_enabled, tg_token, tg_chat_id = _resolve_telegram_from_map(values, app_config)
+    tg_enabled, tg_token, tg_chat_id = _resolve_telegram_from_map(values)
     browse = resolve_browse_defaults(values)
     inheriting = source_service.list_inheriting_proxy_sources() if source_service is not None else []
     enabled_sources = (
@@ -225,8 +209,8 @@ def build_system_config_response(
     like_tiers = parse_like_filter_tiers_setting(values.get(LIKE_FILTER_TIERS_SETTING_KEY))
     text_tiers = parse_text_filter_tiers_setting(values.get(TEXT_FILTER_TIERS_SETTING_KEY))
     return {
-        "global_proxy_url": _resolve_global_proxy_from_map(values, app_config),
-        "batch_download_naming": _resolve_batch_naming_from_map(values, app_config),
+        "global_proxy_url": _resolve_global_proxy_from_map(values),
+        "batch_download_naming": _resolve_batch_naming_from_map(values),
         "default_export_format": _resolve_export_format_from_map(values),
         "exclude_blocked_tag_novels": parse_bool_setting(
             values.get(EXCLUDE_BLOCKED_SETTING_KEY),
@@ -246,9 +230,11 @@ def build_system_config_response(
             "backup_dir": app_config.backup_dir,
             "exports_dir": app_config.exports_dir,
             "cron_timezone": timezone_display_name(resolve_local_timezone()),
-            "api_key_enabled": bool(app_config.security.api_key),
+            "bind_host": app_config.server.bind_host,
+            "port": app_config.server.port,
+            "allowed_cidrs": list(app_config.server.allowed_cidrs),
             "inheriting_proxy_sources": inheriting,
-            "allowed_hosts": list(app_config.security.allowed_hosts),
+            "allowed_hosts": list(app_config.server.allowed_hosts),
             "enabled_sources": enabled_sources,
         },
     }
@@ -389,7 +375,7 @@ def update_system_config(
                     field="default_min_text",
                     valid_values=set(validated_text_tiers),
                 )
-        return resolve_effective_telegram(tx.session, app_config)
+        return resolve_effective_telegram(tx.session)
 
     eff_tg_enabled, eff_tg_token, eff_tg_chat_id = run_write_transaction_sync(uow, _write)
 
@@ -409,7 +395,6 @@ def update_system_config(
 
 async def send_telegram_test_notification(
     uow: SqlUnitOfWork,
-    app_config: AppConfig,
     notifier: RuntimeTelegramNotifier,
     *,
     bot_token: str | None = None,
@@ -421,7 +406,7 @@ async def send_telegram_test_notification(
 
     _, stored_token, stored_chat_id = await read_transaction(
         uow,
-        lambda tx: resolve_effective_telegram(tx.session, app_config),
+        lambda tx: resolve_effective_telegram(tx.session),
     )
 
     cleaned_token = bot_token.strip() if isinstance(bot_token, str) else ""

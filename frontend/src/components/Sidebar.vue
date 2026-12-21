@@ -51,7 +51,16 @@ const configExpanded = ref(false)
 const otherExpanded = ref(false)
 
 const isNovelsRoute = computed(() => route.path === '/')
-const currentKeyword = computed(() => filters.value.keyword.trim())
+const isPureShelf = computed(
+  () =>
+    !filters.value.view &&
+    !filters.value.q.trim() &&
+    filters.value.tags.length === 0 &&
+    filters.value.series_id == null &&
+    filters.value.author_id == null &&
+    !filters.value.source_key &&
+    filters.value.has_epub === undefined,
+)
 
 const isBrowseRouteActive = computed(
   () =>
@@ -63,7 +72,8 @@ const isBrowseRouteActive = computed(
 const isShelfRouteActive = computed(
   () =>
     isNovelsRoute.value &&
-    shelves.value.some((entry) => currentKeyword.value === entry.shelf.keyword.trim()),
+    isPureShelf.value &&
+    shelves.value.some((entry) => filters.value.source === entry.shelf.source),
 )
 const CONFIG_PATHS = new Set(['/sources', '/tasks', '/tag-management', '/settings'])
 const isConfigRouteActive = computed(() => CONFIG_PATHS.has(route.path))
@@ -203,7 +213,7 @@ const navIconClass = 'mr-3 h-4.5 w-4.5 text-gray-400 group-hover:text-gray-500 s
             :key="entry.source"
             type="button"
             :class="[
-              navItemClass(isNovelsRoute && currentKeyword === entry.shelf.keyword.trim()),
+              navItemClass(isNovelsRoute && isPureShelf && filters.source === entry.shelf.source),
               'w-full',
             ]"
             :data-testid="`nav-shelf-${entry.source}`"

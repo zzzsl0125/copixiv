@@ -1,14 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
-import { Plus, SlidersHorizontal, Trash2 } from '@lucide/vue'
-import {
-  blurOnEnter,
-  parseNumericDraft,
-  settingInputClass,
-  useAutoSaveFields,
-  useToast,
-} from '../../composables'
-import type { SettingFieldSpec, SourceItem } from '../../types'
+import { computed, ref, watch } from 'vue'
+import { Plus, RotateCcw, Save, SlidersHorizontal, Trash2 } from '@lucide/vue'
+import { getApiErrorMessage } from '../../api'
+import { useToast } from '../../composables'
+import type { EsjConfig, LocalConfig, PixivConfig, SourceItem } from '../../types'
 import AppSwitch from '../ui/AppSwitch.vue'
 import SettingCard from '../ui/SettingCard.vue'
 import SettingRow from '../ui/SettingRow.vue'
@@ -27,417 +22,176 @@ const props = defineProps<{
 
 const toast = useToast()
 
-const {
-  savingFields,
-  savedFields,
-  fieldErrors,
-  setError,
-  clearError,
-  onFocus,
-  onBlurFocus,
-  isFieldLocked,
-  resetAllState,
-  runSave,
-} = useAutoSaveFields<string>({ toast })
+const inputCls =
+  'block w-full px-3 py-1.5 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500'
 
-let nextKvRowId = 1
-const configDraft = ref<Record<string, unknown>>({})
-const kvRowsByField = ref<Record<string, KeyValueRow[]>>({})
+let nextRowId = 1
+const saving = ref(false)
+const formError = ref('')
 
-const settingsSchema = computed<SettingFieldSpec[]>(
-  () => props.source.manifest.settings_schema ?? [],
-)
+// Typed drafts per known source
+const pixivDraft = ref<PixivConfig>({
+  fold_series: false,
+  max_concurrency: 5,
+  min_interval: 2,
+  cooling_duration: 120,
+  task_timeout_sec: 1800,
+  proxy_mode: 'inherit',
+  proxy_url: '',
+})
 
-function fieldInputId(key: string): string {
-  return `source-setting-${props.source.source}-${key}`
-}
+const esjDraft = ref<Omit<EsjConfig, 'chapter_passwords'>>({
+  base_url: 'https://www.esjzone.cc',
+  fold_series: true,
+  download_images: true,
+  request_interval_sec: 1,
+  task_timeout_sec: 7200,
+  proxy_mode: 'direct',
+  proxy_url: '',
+})
+const esjPasswordRows = ref<KeyValueRow[]>([])
 
-function serverValueFor(field: SettingFieldSpec, item: SourceItem): unknown {
-  return field.key in item.config ? item.config[field.key] : field.default
-}
+const localDraft = ref<LocalConfig>({
+  fold_series: false,
+  parse_filename_metadata: true,
+  default_unknown_author: '未知作者',
+})
 
-function buildKvRows(rawVal: unknown): KeyValueRow[] {
-  const record =
-    rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)
-      ? (rawVal as Record<string, unknown>)
-      : {}
-  return Object.entries(record).map(([k, v]) => ({
-    rowId: nextKvRowId++,
-    key: k,
-    value: typeof v === 'string' ? v : String(v ?? ''),
+function buildRows(record: Record<string, string> | undefined): KeyValueRow[] {
+  return Object.entries(record ?? {}).map(([key, value]) => ({
+    rowId: nextRowId++,
+    key,
+    value: String(value ?? ''),
   }))
 }
 
-function syncSingleFieldDraft(field: SettingFieldSpec, item: SourceItem): void {
-  const rawVal = serverValueFor(field, item)
-  if (field.field_type === 'key_value') {
-    const rows = buildKvRows(rawVal)
-    kvRowsByField.value = { ...kvRowsByField.value, [field.key]: rows }
-    configDraft.value = {
-      ...configDraft.value,
-      [field.key]: Object.fromEntries(rows.map((r) => [r.key, r.value])),
+function syncFromSource(item: SourceItem): void {
+  formError.value = ''
+  const raw = item.config as Record<string, unknown>
+  if (item.source === 'pixiv') {
+    const cfg = raw as Partial<PixivConfig>
+    pixivDraft.value = {
+      fold_series: Boolean(cfg.fold_series ?? false),
+      max_concurrency: Number(cfg.max_concurrency ?? 5),
+      min_interval: Number(cfg.min_interval ?? 2),
+      cooling_duration: Number(cfg.cooling_duration ?? 120),
+      task_timeout_sec: Number(cfg.task_timeout_sec ?? 1800),
+      proxy_mode: cfg.proxy_mode ?? 'inherit',
+      proxy_url: String(cfg.proxy_url ?? ''),
     }
-  } else if (field.field_type === 'boolean') {
-    configDraft.value = { ...configDraft.value, [field.key]: Boolean(rawVal) }
-  } else if (field.field_type === 'number') {
-    configDraft.value = {
-      ...configDraft.value,
-      [field.key]: typeof rawVal === 'number' ? rawVal : (rawVal ?? ''),
+  } else if (item.source === 'esj') {
+    const cfg = raw as Partial<EsjConfig>
+    esjDraft.value = {
+      base_url: String(cfg.base_url ?? 'https://www.esjzone.cc'),
+      fold_series: Boolean(cfg.fold_series ?? true),
+      download_images: Boolean(cfg.download_images ?? true),
+      request_interval_sec: Number(cfg.request_interval_sec ?? 1),
+      task_timeout_sec: Number(cfg.task_timeout_sec ?? 7200),
+      proxy_mode: cfg.proxy_mode ?? 'direct',
+      proxy_url: String(cfg.proxy_url ?? ''),
     }
-  } else {
-    configDraft.value = {
-      ...configDraft.value,
-      [field.key]: typeof rawVal === 'string' ? rawVal : String(rawVal ?? ''),
+    esjPasswordRows.value = buildRows(cfg.chapter_passwords)
+  } else if (item.source === 'local') {
+    const cfg = raw as Partial<LocalConfig>
+    localDraft.value = {
+      fold_series: Boolean(cfg.fold_series ?? false),
+      parse_filename_metadata: Boolean(cfg.parse_filename_metadata ?? true),
+      default_unknown_author: String(cfg.default_unknown_author ?? '未知作者'),
     }
   }
 }
-
-function syncAllDraftsFromSource(item: SourceItem): void {
-  const nextDraft: Record<string, unknown> = {}
-  const nextKvRows: Record<string, KeyValueRow[]> = {}
-  const schema = item.manifest.settings_schema ?? []
-
-  for (const field of schema) {
-    const rawVal = serverValueFor(field, item)
-    if (field.field_type === 'key_value') {
-      const rows = buildKvRows(rawVal)
-      nextKvRows[field.key] = rows
-      nextDraft[field.key] = Object.fromEntries(rows.map((r) => [r.key, r.value]))
-    } else if (field.field_type === 'boolean') {
-      nextDraft[field.key] = Boolean(rawVal)
-    } else if (field.field_type === 'number') {
-      nextDraft[field.key] = typeof rawVal === 'number' ? rawVal : (rawVal ?? '')
-    } else {
-      nextDraft[field.key] = typeof rawVal === 'string' ? rawVal : String(rawVal ?? '')
-    }
-  }
-
-  configDraft.value = nextDraft
-  kvRowsByField.value = nextKvRows
-}
-
-const isPendingCustomProxy = computed(
-  () =>
-    String(configDraft.value.proxy_mode ?? '') === 'custom' &&
-    String(props.source.config.proxy_mode ?? '') !== 'custom',
-)
 
 watch(
   () => [props.source.source, props.source.config] as const,
-  ([nextSource], prev) => {
-    const prevSource = prev?.[0]
-    if (nextSource !== prevSource) {
-      resetAllState()
-      syncAllDraftsFromSource(props.source)
-      return
-    }
-    for (const field of settingsSchema.value) {
-      if (isFieldLocked(field.key)) continue
-      if (field.key === 'proxy_mode' && isPendingCustomProxy.value) continue
-      syncSingleFieldDraft(field, props.source)
-    }
-  },
+  () => syncFromSource(props.source),
   { immediate: true, deep: true },
 )
 
-function isFieldVisible(field: SettingFieldSpec, draft: Record<string, unknown>): boolean {
-  if (!field.visible_when) return true
-  return Object.entries(field.visible_when).every(([depKey, expected]) => {
-    const actual = draft[depKey]
-    return Array.isArray(expected) ? expected.includes(actual) : actual === expected
-  })
-}
+const currentProxyMode = computed(() => {
+  if (props.source.source === 'pixiv') return pixivDraft.value.proxy_mode
+  if (props.source.source === 'esj') return esjDraft.value.proxy_mode
+  return null
+})
 
-const visibleSettingsFields = computed<SettingFieldSpec[]>(() =>
-  settingsSchema.value.filter((field) => isFieldVisible(field, configDraft.value)),
-)
-
-const showInheritProxyHint = computed(
-  () =>
-    settingsSchema.value.some((field) => field.key === 'proxy_mode') &&
-    String(configDraft.value.proxy_mode ?? '') === 'inherit',
-)
-
-function setConfigValue(key: string, value: unknown): void {
-  configDraft.value = { ...configDraft.value, [key]: value }
-}
-
-function numberFieldHint(field: SettingFieldSpec): string | undefined {
-  const parts: string[] = []
-  if (field.description) parts.push(field.description)
-  if (field.min_value != null && field.max_value != null) {
-    parts.push(`取值范围：${field.min_value} ~ ${field.max_value}`)
-  } else if (field.min_value != null) {
-    parts.push(`最小值：${field.min_value}`)
-  } else if (field.max_value != null) {
-    parts.push(`最大值：${field.max_value}`)
-  }
-  return parts.length > 0 ? parts.join(' · ') : undefined
-}
-
-function stringFieldPlaceholder(field: SettingFieldSpec): string {
-  if (field.key === 'proxy_url') {
-    return isPendingCustomProxy.value
-      ? '例如 http://127.0.0.1:7890（填写并移开焦点后生效）'
-      : '例如 http://127.0.0.1:7890'
-  }
-  if (field.key === 'base_url') {
-    return String(field.default ?? '') || '例如 https://www.esjzone.cc'
-  }
-  return ''
-}
-
-function stringFieldExtraClass(field: SettingFieldSpec): string {
-  const parts = ['sm:max-w-lg sm:ml-auto']
-  if (field.key === 'proxy_url' || field.key === 'base_url') {
-    parts.push('font-mono')
-  }
-  if (field.key === 'proxy_url' && isPendingCustomProxy.value && !fieldErrors.proxy_url) {
-    parts.push('!border-amber-400')
-  }
-  return parts.join(' ')
-}
-
-async function commitFieldPatch(
-  fieldKey: string,
-  patch: Record<string, unknown>,
-  errorFallback: string,
-  syncKeys: string[] = [fieldKey],
-): Promise<{ ok: boolean; stale: boolean; data?: SourceItem }> {
-  const targetSource = props.source.source
-  const res = await runSave(fieldKey, () => props.saveConfig(targetSource, patch), errorFallback)
-  if (!res.ok) return { ok: false, stale: res.stale }
-  if (!res.stale) {
-    for (const key of syncKeys) {
-      const spec = settingsSchema.value.find((f) => f.key === key)
-      if (spec) syncSingleFieldDraft(spec, res.data)
+function buildPayload(): Record<string, unknown> | null {
+  formError.value = ''
+  if (props.source.source === 'pixiv') {
+    const d = pixivDraft.value
+    if (d.proxy_mode === 'custom' && !d.proxy_url.trim()) {
+      formError.value = '自定义代理模式下必须填写代理地址'
+      return null
+    }
+    return {
+      fold_series: d.fold_series,
+      max_concurrency: Number(d.max_concurrency),
+      min_interval: Number(d.min_interval),
+      cooling_duration: Number(d.cooling_duration),
+      task_timeout_sec: Number(d.task_timeout_sec),
+      proxy_mode: d.proxy_mode,
+      proxy_url: d.proxy_url.trim(),
     }
   }
-  return { ok: true, stale: res.stale, data: res.data }
-}
-
-function revertFieldAndBlur(field: SettingFieldSpec, event: KeyboardEvent): void {
-  clearError(field.key)
-  syncSingleFieldDraft(field, props.source)
-  if (field.key === 'proxy_url' && isPendingCustomProxy.value) {
-    const proxyModeSpec = settingsSchema.value.find((f) => f.key === 'proxy_mode')
-    if (proxyModeSpec) syncSingleFieldDraft(proxyModeSpec, props.source)
-  }
-  onBlurFocus(field.key)
-  blurOnEnter(event)
-}
-
-async function handleToggleBoolean(field: SettingFieldSpec, next: boolean): Promise<void> {
-  if (savingFields[field.key]) return
-  const prev = Boolean(configDraft.value[field.key])
-  setConfigValue(field.key, next)
-  const res = await commitFieldPatch(
-    field.key,
-    { [field.key]: next },
-    `保存${field.label}失败`,
-  )
-  if (!res.ok && !res.stale) {
-    setConfigValue(field.key, prev)
-  }
-}
-
-async function handleSelectChange(field: SettingFieldSpec, next: string): Promise<void> {
-  if (savingFields[field.key]) return
-  const prev = String(configDraft.value[field.key] ?? '')
-
-  if (field.key === 'proxy_mode') {
-    if (next === 'custom') {
-      const existingUrl = String(configDraft.value.proxy_url ?? '').trim()
-      if (!existingUrl) {
-        clearError('proxy_mode')
-        clearError('proxy_url')
-        setConfigValue('proxy_mode', 'custom')
-        await nextTick()
-        document.getElementById(fieldInputId('proxy_url'))?.focus()
-        return
+  if (props.source.source === 'esj') {
+    const d = esjDraft.value
+    if (d.proxy_mode === 'custom' && !d.proxy_url.trim()) {
+      formError.value = '自定义代理模式下必须填写代理地址'
+      return null
+    }
+    const chapter_passwords: Record<string, string> = {}
+    for (const row of esjPasswordRows.value) {
+      const k = row.key.trim()
+      if (!k && !row.value) continue
+      if (!k) {
+        formError.value = '章节密码表中存在空键名'
+        return null
       }
-      setConfigValue('proxy_mode', 'custom')
-      const res = await commitFieldPatch(
-        'proxy_mode',
-        { proxy_mode: 'custom', proxy_url: existingUrl },
-        '保存代理模式失败',
-        ['proxy_mode', 'proxy_url'],
-      )
-      if (!res.ok && !res.stale) {
-        setConfigValue('proxy_mode', prev)
-      }
-      return
+      chapter_passwords[k] = row.value
     }
-
-    clearError('proxy_url')
-    const serverMode = String(serverValueFor(field, props.source) ?? '')
-    if (next === serverMode) {
-      clearError('proxy_mode')
-      setConfigValue('proxy_mode', serverMode)
-      return
+    return {
+      base_url: d.base_url.trim(),
+      fold_series: d.fold_series,
+      download_images: d.download_images,
+      request_interval_sec: Number(d.request_interval_sec),
+      task_timeout_sec: Number(d.task_timeout_sec),
+      proxy_mode: d.proxy_mode,
+      proxy_url: d.proxy_url.trim(),
+      chapter_passwords,
     }
-    setConfigValue('proxy_mode', next)
-    const res = await commitFieldPatch('proxy_mode', { proxy_mode: next }, '保存代理模式失败')
-    if (!res.ok && !res.stale) {
-      setConfigValue('proxy_mode', prev)
+  }
+  if (props.source.source === 'local') {
+    const d = localDraft.value
+    return {
+      fold_series: d.fold_series,
+      parse_filename_metadata: d.parse_filename_metadata,
+      default_unknown_author: d.default_unknown_author.trim() || '未知作者',
     }
-    return
   }
+  return null
+}
 
-  const serverVal = String(serverValueFor(field, props.source) ?? '')
-  if (next === serverVal) {
-    clearError(field.key)
-    setConfigValue(field.key, serverVal)
-    return
-  }
-  setConfigValue(field.key, next)
-  const res = await commitFieldPatch(
-    field.key,
-    { [field.key]: next },
-    `保存${field.label}失败`,
-  )
-  if (!res.ok && !res.stale) {
-    setConfigValue(field.key, prev)
+async function handleSave(): Promise<void> {
+  if (saving.value) return
+  const payload = buildPayload()
+  if (!payload) return
+  saving.value = true
+  try {
+    const updated = await props.saveConfig(props.source.source, payload)
+    syncFromSource(updated)
+    toast.success('书源配置已保存')
+  } catch (err: unknown) {
+    formError.value = getApiErrorMessage(err, '保存书源配置失败')
+    toast.error(formError.value)
+  } finally {
+    saving.value = false
   }
 }
 
-async function saveNumberFieldOnBlur(field: SettingFieldSpec): Promise<void> {
-  onBlurFocus(field.key)
-  if (savingFields[field.key]) return
-  const raw = configDraft.value[field.key]
-  const num = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim())
-  if (raw === '' || raw == null || !Number.isFinite(num)) {
-    setError(field.key, `${field.label}必须是有效数字`)
-    return
-  }
-  if (field.min_value != null && num < field.min_value) {
-    setError(field.key, `${field.label}不能小于 ${field.min_value}`)
-    return
-  }
-  if (field.max_value != null && num > field.max_value) {
-    setError(field.key, `${field.label}不能大于 ${field.max_value}`)
-    return
-  }
-  const serverRaw = serverValueFor(field, props.source)
-  const serverNum = Number(serverRaw)
-  if (Number.isFinite(serverNum) && num === serverNum) {
-    clearError(field.key)
-    setConfigValue(field.key, serverRaw)
-    return
-  }
-  await commitFieldPatch(field.key, { [field.key]: num }, `保存${field.label}失败`)
+function addPasswordRow(): void {
+  esjPasswordRows.value = [...esjPasswordRows.value, { rowId: nextRowId++, key: '', value: '' }]
 }
 
-async function saveStringFieldOnBlur(field: SettingFieldSpec): Promise<void> {
-  onBlurFocus(field.key)
-  if (savingFields[field.key]) return
-  const trimmed = String(configDraft.value[field.key] ?? '').trim()
-
-  if (field.key === 'proxy_url' && String(configDraft.value.proxy_mode ?? '') === 'custom') {
-    const serverMode = String(props.source.config.proxy_mode ?? '')
-    const serverUrl = String(serverValueFor(field, props.source) ?? '').trim()
-    if (!trimmed) {
-      if (serverMode === 'custom') {
-        setError('proxy_url', '自定义代理模式下必须填写代理地址')
-      } else {
-        clearError('proxy_url')
-      }
-      return
-    }
-    if (trimmed === serverUrl && serverMode === 'custom') {
-      clearError('proxy_url')
-      setConfigValue('proxy_url', serverValueFor(field, props.source))
-      return
-    }
-    await commitFieldPatch(
-      'proxy_url',
-      { proxy_mode: 'custom', proxy_url: trimmed },
-      '保存自定义代理失败',
-      ['proxy_mode', 'proxy_url'],
-    )
-    return
-  }
-
-  const serverRaw = String(serverValueFor(field, props.source) ?? '')
-  if (trimmed === serverRaw.trim()) {
-    clearError(field.key)
-    setConfigValue(field.key, serverRaw)
-    return
-  }
-  await commitFieldPatch(field.key, { [field.key]: trimmed }, `保存${field.label}失败`)
-}
-
-function addKvRow(fieldKey: string): void {
-  const existing = kvRowsByField.value[fieldKey] ?? []
-  kvRowsByField.value = {
-    ...kvRowsByField.value,
-    [fieldKey]: [...existing, { rowId: nextKvRowId++, key: '', value: '' }],
-  }
-}
-
-function updateKvRow(fieldKey: string, rowId: number, part: 'key' | 'value', val: string): void {
-  const existing = kvRowsByField.value[fieldKey] ?? []
-  kvRowsByField.value = {
-    ...kvRowsByField.value,
-    [fieldKey]: existing.map((row) => (row.rowId === rowId ? { ...row, [part]: val } : row)),
-  }
-}
-
-function recordsEqual(a: Record<string, string>, b: Record<string, unknown>): boolean {
-  const aKeys = Object.keys(a)
-  const bKeys = Object.keys(b)
-  if (aKeys.length !== bKeys.length) return false
-  return aKeys.every((k) => k in b && a[k] === String(b[k] ?? ''))
-}
-
-async function saveKeyValueField(field: SettingFieldSpec): Promise<void> {
-  if (savingFields[field.key]) return
-  const rows = kvRowsByField.value[field.key] ?? []
-  const map: Record<string, string> = {}
-  for (const row of rows) {
-    const cleanedKey = row.key.trim()
-    if (!cleanedKey && !row.value) continue
-    if (!cleanedKey) {
-      setError(field.key, `${field.label}中存在空键名`)
-      return
-    }
-    map[cleanedKey] = row.value
-  }
-
-  const rawServer = serverValueFor(field, props.source)
-  const serverRecord =
-    rawServer && typeof rawServer === 'object' && !Array.isArray(rawServer)
-      ? (rawServer as Record<string, unknown>)
-      : {}
-
-  if (recordsEqual(map, serverRecord)) {
-    clearError(field.key)
-    syncSingleFieldDraft(field, props.source)
-    return
-  }
-
-  await commitFieldPatch(field.key, { [field.key]: map }, `保存${field.label}失败`)
-}
-
-async function handleKvInputBlur(field: SettingFieldSpec, event: FocusEvent): Promise<void> {
-  const currentTarget = event.currentTarget as HTMLElement | null
-  const container = currentTarget?.closest('[data-kv-container]')
-  const nextTarget = event.relatedTarget as Node | null
-  if (nextTarget && container?.contains(nextTarget)) {
-    return
-  }
-  onBlurFocus(field.key)
-  await saveKeyValueField(field)
-}
-
-async function handleRemoveKvRow(field: SettingFieldSpec, rowId: number): Promise<void> {
-  const existing = kvRowsByField.value[field.key] ?? []
-  kvRowsByField.value = {
-    ...kvRowsByField.value,
-    [field.key]: existing.filter((row) => row.rowId !== rowId),
-  }
-  onBlurFocus(field.key)
-  await saveKeyValueField(field)
+function removePasswordRow(rowId: number): void {
+  esjPasswordRows.value = esjPasswordRows.value.filter((row) => row.rowId !== rowId)
 }
 </script>
 
@@ -446,191 +200,127 @@ async function handleRemoveKvRow(field: SettingFieldSpec, rowId: number): Promis
     <template #icon>
       <SlidersHorizontal class="w-4 h-4 text-blue-600" />
     </template>
-    <template v-if="showInheritProxyHint" #actions>
-      <div
-        data-testid="inherit-global-proxy-hint"
-        class="flex flex-wrap items-center gap-2 text-xs text-gray-500"
-      >
-        <span>
-          当前全局代理：<code class="bg-gray-100 px-1 rounded font-mono">{{ globalProxySummary }}</code>
-        </span>
-        <router-link
-          to="/settings"
-          class="text-blue-600 hover:text-blue-700 hover:underline font-medium"
+    <template #actions>
+      <div class="flex flex-wrap items-center gap-2">
+        <div
+          v-if="currentProxyMode === 'inherit'"
+          data-testid="inherit-global-proxy-hint"
+          class="flex flex-wrap items-center gap-1.5 text-xs text-gray-500 mr-2"
         >
-          去其他设置修改 →
-        </router-link>
+          <span>
+            全局代理：<code class="bg-gray-100 px-1 rounded font-mono">{{ globalProxySummary }}</code>
+          </span>
+          <router-link to="/settings" class="text-blue-600 hover:underline font-medium">
+            修改 →
+          </router-link>
+        </div>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-gray-300 bg-white text-xs font-medium text-gray-600 hover:bg-gray-50 cursor-pointer"
+          :disabled="saving"
+          @click="syncFromSource(source)"
+        >
+          <RotateCcw class="w-3.5 h-3.5" /> 重置
+        </button>
+        <button
+          type="button"
+          data-testid="save-source-config-btn"
+          class="inline-flex items-center gap-1 px-3 py-1 rounded-md bg-blue-600 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+          :disabled="saving"
+          @click="void handleSave()"
+        >
+          <Save class="w-3.5 h-3.5" /> {{ saving ? '保存中…' : '保存' }}
+        </button>
       </div>
     </template>
 
-    <div class="divide-y divide-gray-100">
-      <template v-for="field in visibleSettingsFields" :key="field.key">
-        <!-- boolean -->
-        <SettingRow
-          v-if="field.field_type === 'boolean'"
-          :label="field.label"
-          layout="switch"
-          :help="field.description || undefined"
-          :saving="savingFields[field.key]"
-          :saved="savedFields[field.key]"
-          :saved-test-id="`saved-source-${field.key}`"
-        >
-          <AppSwitch
-            :model-value="Boolean(configDraft[field.key])"
-            :aria-label="field.label"
-            :data-testid="`source-switch-${field.key}`"
-            @update:model-value="void handleToggleBoolean(field, $event)"
-          />
-        </SettingRow>
+    <p v-if="formError" class="mb-3 text-xs text-red-600 bg-red-50 border border-red-200 rounded px-3 py-2">
+      {{ formError }}
+    </p>
 
-        <!-- select -->
-        <SettingRow
-          v-else-if="field.field_type === 'select'"
-          :label="field.label"
-          :for-id="fieldInputId(field.key)"
-          :help="field.description || undefined"
-          :saving="savingFields[field.key]"
-          :saved="savedFields[field.key]"
-          :saved-test-id="`saved-source-${field.key}`"
-        >
-          <select
-            :id="fieldInputId(field.key)"
-            :value="String(configDraft[field.key] ?? '')"
-            :data-testid="`source-select-${field.key}`"
-            :class="settingInputClass(Boolean(fieldErrors[field.key]), 'bg-white sm:max-w-xs sm:ml-auto')"
-            @change="void handleSelectChange(field, ($event.target as HTMLSelectElement).value)"
-          >
-            <option
-              v-for="opt in field.options ?? []"
-              :key="opt.value"
-              :value="opt.value"
-            >
-              {{ opt.label }}
-            </option>
-          </select>
-        </SettingRow>
+    <!-- Pixiv -->
+    <div v-if="source.source === 'pixiv'" class="divide-y divide-gray-100">
+      <SettingRow label="折叠系列作品" layout="switch" help="在列表中将同一系列的多章折叠为单张系列卡片">
+        <AppSwitch v-model="pixivDraft.fold_series" aria-label="折叠系列作品" data-testid="source-switch-fold_series" />
+      </SettingRow>
+      <SettingRow label="最大并发数" for-id="pixiv-max-concurrency" help="取值范围 1 ~ 20">
+        <input id="pixiv-max-concurrency" v-model.number="pixivDraft.max_concurrency" type="number" min="1" max="20" :class="`${inputCls} sm:max-w-xs sm:ml-auto`" data-testid="source-input-max_concurrency" />
+      </SettingRow>
+      <SettingRow label="最小请求间隔 (秒)" for-id="pixiv-min-interval" help="取值范围 0 ~ 60">
+        <input id="pixiv-min-interval" v-model.number="pixivDraft.min_interval" type="number" step="any" min="0" max="60" :class="`${inputCls} sm:max-w-xs sm:ml-auto`" data-testid="source-input-min_interval" />
+      </SettingRow>
+      <SettingRow label="限流冷却时间 (秒)" for-id="pixiv-cooling" help="取值范围 0 ~ 3600">
+        <input id="pixiv-cooling" v-model.number="pixivDraft.cooling_duration" type="number" min="0" max="3600" :class="`${inputCls} sm:max-w-xs sm:ml-auto`" data-testid="source-input-cooling_duration" />
+      </SettingRow>
+      <SettingRow label="任务超时 (秒)" for-id="pixiv-timeout" help="取值范围 0 ~ 86400（0 表示不限时）">
+        <input id="pixiv-timeout" v-model.number="pixivDraft.task_timeout_sec" type="number" step="any" min="0" max="86400" :class="`${inputCls} sm:max-w-xs sm:ml-auto`" data-testid="source-input-task_timeout_sec" />
+      </SettingRow>
+      <SettingRow label="代理模式" for-id="pixiv-proxy-mode">
+        <select id="pixiv-proxy-mode" v-model="pixivDraft.proxy_mode" :class="`${inputCls} bg-white sm:max-w-xs sm:ml-auto`" data-testid="source-select-proxy_mode">
+          <option value="inherit">继承全局代理</option>
+          <option value="direct">直连（不使用代理）</option>
+          <option value="custom">自定义代理</option>
+        </select>
+      </SettingRow>
+      <SettingRow v-if="pixivDraft.proxy_mode === 'custom'" label="自定义代理地址" for-id="pixiv-proxy-url">
+        <input id="pixiv-proxy-url" v-model="pixivDraft.proxy_url" type="text" placeholder="例如 http://127.0.0.1:7890" :class="`${inputCls} font-mono sm:max-w-lg sm:ml-auto`" data-testid="source-input-proxy_url" />
+      </SettingRow>
+    </div>
 
-        <!-- number -->
-        <SettingRow
-          v-else-if="field.field_type === 'number'"
-          :label="field.label"
-          :for-id="fieldInputId(field.key)"
-          :help="numberFieldHint(field)"
-          :saving="savingFields[field.key]"
-          :saved="savedFields[field.key]"
-          :saved-test-id="`saved-source-${field.key}`"
-        >
-          <input
-            :id="fieldInputId(field.key)"
-            type="number"
-            step="any"
-            :min="field.min_value ?? undefined"
-            :max="field.max_value ?? undefined"
-            :value="configDraft[field.key] ?? ''"
-            :data-testid="`source-input-${field.key}`"
-            :class="settingInputClass(Boolean(fieldErrors[field.key]), 'sm:max-w-xs sm:ml-auto')"
-            @focus="onFocus(field.key)"
-            @input="setConfigValue(field.key, parseNumericDraft(($event.target as HTMLInputElement).value))"
-            @blur="void saveNumberFieldOnBlur(field)"
-            @keydown.enter.prevent="blurOnEnter"
-            @keydown.esc.prevent="revertFieldAndBlur(field, $event)"
-          />
-        </SettingRow>
-
-        <!-- key_value -->
-        <SettingRow
-          v-else-if="field.field_type === 'key_value'"
-          :label="field.label"
-          layout="top"
-          :help="field.description || undefined"
-          :saving="savingFields[field.key]"
-          :saved="savedFields[field.key]"
-          :saved-test-id="`saved-source-${field.key}`"
-        >
-          <div
-            :data-kv-container="field.key"
-            :data-testid="`source-kv-${field.key}`"
-            class="w-full sm:max-w-xl sm:ml-auto space-y-1.5"
-          >
-            <div
-              v-for="(row, idx) in kvRowsByField[field.key] ?? []"
-              :key="row.rowId"
-              class="flex items-center gap-2"
-            >
-              <input
-                type="text"
-                :value="row.key"
-                placeholder="键（如 book_id/chapter_id 或 *）"
-                aria-label="键"
-                :data-testid="`source-kv-key-${field.key}-${idx}`"
-                :class="settingInputClass(Boolean(fieldErrors[field.key]), 'font-mono flex-1 min-w-0')"
-                @focus="onFocus(field.key)"
-                @input="updateKvRow(field.key, row.rowId, 'key', ($event.target as HTMLInputElement).value)"
-                @blur="void handleKvInputBlur(field, $event)"
-                @keydown.enter.prevent="blurOnEnter"
-                @keydown.esc.prevent="revertFieldAndBlur(field, $event)"
-              />
-              <input
-                type="text"
-                :value="row.value"
-                placeholder="值"
-                aria-label="值"
-                :data-testid="`source-kv-val-${field.key}-${idx}`"
-                :class="settingInputClass(Boolean(fieldErrors[field.key]), 'flex-1 min-w-0')"
-                @focus="onFocus(field.key)"
-                @input="updateKvRow(field.key, row.rowId, 'value', ($event.target as HTMLInputElement).value)"
-                @blur="void handleKvInputBlur(field, $event)"
-                @keydown.enter.prevent="blurOnEnter"
-                @keydown.esc.prevent="revertFieldAndBlur(field, $event)"
-              />
-              <button
-                type="button"
-                class="p-1.5 text-gray-400 hover:text-red-600 rounded hover:bg-red-50 transition-colors cursor-pointer shrink-0"
-                aria-label="删除条目"
-                title="删除条目"
-                :data-testid="`source-kv-remove-${field.key}-${idx}`"
-                @click="void handleRemoveKvRow(field, row.rowId)"
-              >
-                <Trash2 class="w-4 h-4" />
-              </button>
-            </div>
-            <button
-              type="button"
-              :data-testid="`source-kv-add-${field.key}`"
-              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-dashed border-gray-300 text-xs font-medium text-gray-600 hover:border-blue-400 hover:text-blue-600 transition-colors cursor-pointer"
-              @click="addKvRow(field.key)"
-            >
-              <Plus class="w-3.5 h-3.5" />
-              添加条目
+    <!-- ESJZone -->
+    <div v-else-if="source.source === 'esj'" class="divide-y divide-gray-100">
+      <SettingRow label="站点域名" for-id="esj-base-url" help="支持自定义镜像域名（禁止回环与内网 IP）">
+        <input id="esj-base-url" v-model="esjDraft.base_url" type="text" placeholder="https://www.esjzone.cc" :class="`${inputCls} font-mono sm:max-w-lg sm:ml-auto`" data-testid="source-input-base_url" />
+      </SettingRow>
+      <SettingRow label="折叠系列作品" layout="switch" help="将整本书的多章节折叠为单张系列卡片">
+        <AppSwitch v-model="esjDraft.fold_series" aria-label="折叠系列作品" data-testid="source-switch-fold_series" />
+      </SettingRow>
+      <SettingRow label="下载插图" layout="switch" help="下载正文插图并打包进 EPUB3">
+        <AppSwitch v-model="esjDraft.download_images" aria-label="下载插图" data-testid="source-switch-download_images" />
+      </SettingRow>
+      <SettingRow label="请求间隔 (秒)" for-id="esj-interval" help="取值范围 0 ~ 60">
+        <input id="esj-interval" v-model.number="esjDraft.request_interval_sec" type="number" step="any" min="0" max="60" :class="`${inputCls} sm:max-w-xs sm:ml-auto`" data-testid="source-input-request_interval_sec" />
+      </SettingRow>
+      <SettingRow label="任务超时 (秒)" for-id="esj-timeout" help="取值范围 0 ~ 86400（0 表示不限时）">
+        <input id="esj-timeout" v-model.number="esjDraft.task_timeout_sec" type="number" step="any" min="0" max="86400" :class="`${inputCls} sm:max-w-xs sm:ml-auto`" data-testid="source-input-task_timeout_sec" />
+      </SettingRow>
+      <SettingRow label="代理模式" for-id="esj-proxy-mode">
+        <select id="esj-proxy-mode" v-model="esjDraft.proxy_mode" :class="`${inputCls} bg-white sm:max-w-xs sm:ml-auto`" data-testid="source-select-proxy_mode">
+          <option value="inherit">继承全局代理</option>
+          <option value="direct">直连（不使用代理）</option>
+          <option value="custom">自定义代理</option>
+        </select>
+      </SettingRow>
+      <SettingRow v-if="esjDraft.proxy_mode === 'custom'" label="自定义代理地址" for-id="esj-proxy-url">
+        <input id="esj-proxy-url" v-model="esjDraft.proxy_url" type="text" placeholder="例如 http://127.0.0.1:7890" :class="`${inputCls} font-mono sm:max-w-lg sm:ml-auto`" data-testid="source-input-proxy_url" />
+      </SettingRow>
+      <SettingRow label="章节密码表" layout="top" help="键格式为 book_id/chapter_id、book_id/* 或 *">
+        <div class="w-full sm:max-w-xl sm:ml-auto space-y-1.5" data-testid="source-kv-chapter_passwords">
+          <div v-for="(row, idx) in esjPasswordRows" :key="row.rowId" class="flex items-center gap-2">
+            <input v-model="row.key" type="text" placeholder="键（如 1660702902/*）" aria-label="键" :data-testid="`source-kv-key-chapter_passwords-${idx}`" :class="`${inputCls} font-mono flex-1 min-w-0`" />
+            <input v-model="row.value" type="text" placeholder="密码" aria-label="值" :data-testid="`source-kv-val-chapter_passwords-${idx}`" :class="`${inputCls} flex-1 min-w-0`" />
+            <button type="button" class="p-1.5 text-gray-400 hover:text-red-600 rounded hover:bg-red-50 cursor-pointer shrink-0" aria-label="删除条目" @click="removePasswordRow(row.rowId)">
+              <Trash2 class="w-4 h-4" />
             </button>
           </div>
-        </SettingRow>
+          <button type="button" data-testid="source-kv-add-chapter_passwords" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-dashed border-gray-300 text-xs font-medium text-gray-600 hover:border-blue-400 hover:text-blue-600 cursor-pointer" @click="addPasswordRow">
+            <Plus class="w-3.5 h-3.5" /> 添加条目
+          </button>
+        </div>
+      </SettingRow>
+    </div>
 
-        <!-- string -->
-        <SettingRow
-          v-else
-          :label="field.label"
-          :for-id="fieldInputId(field.key)"
-          :help="field.description || undefined"
-          :saving="savingFields[field.key]"
-          :saved="savedFields[field.key]"
-          :saved-test-id="`saved-source-${field.key}`"
-        >
-          <input
-            :id="fieldInputId(field.key)"
-            type="text"
-            :value="String(configDraft[field.key] ?? '')"
-            :placeholder="stringFieldPlaceholder(field)"
-            :data-testid="`source-input-${field.key}`"
-            :class="settingInputClass(Boolean(fieldErrors[field.key]), stringFieldExtraClass(field))"
-            @focus="onFocus(field.key)"
-            @input="setConfigValue(field.key, ($event.target as HTMLInputElement).value)"
-            @blur="void saveStringFieldOnBlur(field)"
-            @keydown.enter.prevent="blurOnEnter"
-            @keydown.esc.prevent="revertFieldAndBlur(field, $event)"
-          />
-        </SettingRow>
-      </template>
+    <!-- Local -->
+    <div v-else-if="source.source === 'local'" class="divide-y divide-gray-100">
+      <SettingRow label="折叠系列作品" layout="switch" help="在列表中将同一本地系列折叠为单张系列卡片">
+        <AppSwitch v-model="localDraft.fold_series" aria-label="折叠系列作品" data-testid="source-switch-fold_series" />
+      </SettingRow>
+      <SettingRow label="解析文件名元数据" layout="switch" help="上传时自动从文件名提取标题与作者">
+        <AppSwitch v-model="localDraft.parse_filename_metadata" aria-label="解析文件名元数据" data-testid="source-switch-parse_filename_metadata" />
+      </SettingRow>
+      <SettingRow label="未知作者默认名" for-id="local-default-author">
+        <input id="local-default-author" v-model="localDraft.default_unknown_author" type="text" placeholder="未知作者" :class="`${inputCls} sm:max-w-xs sm:ml-auto`" data-testid="source-input-default_unknown_author" />
+      </SettingRow>
     </div>
   </SettingCard>
 </template>

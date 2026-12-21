@@ -12,6 +12,7 @@ import SourceShelfBar from '../components/features/SourceShelfBar.vue'
 import ExclusionBar from '../components/features/ExclusionBar.vue'
 import NovelModalsHost from '../components/features/NovelModalsHost.vue'
 import {
+  canonicalFilterKey,
   useBatchMode,
   useNovels,
   useSystem,
@@ -19,12 +20,14 @@ import {
   useVirtualMasonry,
 } from '../composables'
 import { useSources } from '../composables/useSources'
+import { hasActiveStructuredQuery } from '../config'
 import { getApiErrorMessage, novelApi, queryKeys, tagPreferenceApi } from '../api'
 import { downloadUrl } from '../lib/utils'
 import type {
   BatchMetadataResult,
   BatchOperationResult,
   Novel,
+  SearchHistory,
   TagPreference,
 } from '../types'
 
@@ -45,6 +48,7 @@ const {
   hasExcluded,
   isSeriesDrilldown,
   handleSearch,
+  handleHistorySelect,
   handleLoadMore: loadMoreNovels,
   handleCardSearch,
   resetFilters,
@@ -57,10 +61,11 @@ const {
 const { shelves } = useSources()
 const { likeTiers } = useSystem()
 const activeSourceShelf = computed(() => {
-  const keyword = filters.value.keyword.trim()
-  if (!keyword) return null
-  return shelves.value.find((entry) => entry.shelf.keyword.trim() === keyword) ?? null
+  const source = filters.value.source
+  if (!source) return null
+  return shelves.value.find((entry) => entry.shelf.source === source) ?? null
 })
+const hasActiveQuery = computed(() => hasActiveStructuredQuery(filters.value))
 
 const {
   isBatchMode: batchMode,
@@ -138,12 +143,9 @@ watch(batchMode, (on) => {
   if (on) viewingExcluded.value = false
 })
 
-watch(
-  () => filters.value.keyword,
-  (keyword) => {
-    if (!keyword.trim()) viewingExcluded.value = false
-  },
-)
+watch(hasActiveQuery, (active) => {
+  if (!active) viewingExcluded.value = false
+})
 
 function estimateNovelCardHeight(novel: Novel, _index: number, colWidth: number): number {
   const innerW = Math.max(200, colWidth - 40)
@@ -166,19 +168,18 @@ const {
   containerRef: masonryContainerRef,
   headerRef: stickyHeaderRef,
   estimateSize: estimateNovelCardHeight,
-  getItemKey: (novel) => novel.id,
+  getItemKey: (novel) =>
+    novel.is_series && novel.series_id != null ? `s:${novel.series_id}` : `n:${novel.id}`,
 })
 
 const handleLoadMore = () => {
   void loadMoreNovels()
 }
 
-watch(
-  () => filters.value,
-  () => {
-    window.scrollTo({ top: 0 })
-  },
-)
+const filterKey = computed(() => canonicalFilterKey(filters.value))
+watch(filterKey, () => {
+  window.scrollTo({ top: 0 })
+})
 
 const handleLogoClick = () => {
   void resetFilters()
@@ -326,7 +327,11 @@ const handleNovelUpdated = (updated: Novel) => {
 const handleNovelDeleted = (novelId: number) => {
   const deletedSeriesId = editingNovel.value?.is_series ? editingNovel.value.series_id : null
   removeNovelFromCache(novelId, deletedSeriesId)
-  removeBatchCard(novelId)
+  removeBatchCard(
+    deletedSeriesId != null
+      ? { kind: 'series', id: deletedSeriesId }
+      : { kind: 'novel', id: novelId },
+  )
   if (activeCardId.value === novelId) activeCardId.value = null
   if (editingNovel.value?.id === novelId) editingNovel.value = null
   void nextTick().then(measure)
@@ -339,12 +344,13 @@ const handleNovelDeleted = (novelId: number) => {
     <div ref="stickyHeaderRef" class="sticky top-0 z-20">
       <NovelHeader
         :filters="filters"
-        @search="(keyword?: string) => void handleSearch(keyword)"
+        @search="(q?: string) => void handleSearch(q)"
+        @select-history="(item: SearchHistory) => void handleHistorySelect(item)"
         @toggle-sidebar="emit('toggle-sidebar')"
         @logo-click="handleLogoClick"
       />
       <ExclusionBar
-        v-if="filters.keyword.trim() !== '' && (hasExcluded || viewingExcluded)"
+        v-if="hasActiveQuery && (hasExcluded || viewingExcluded)"
         :is-viewing-excluded="viewingExcluded"
         :interactive="!batchMode"
         @toggle-view-excluded="toggleViewExcluded"
@@ -422,7 +428,7 @@ const handleNovelDeleted = (novelId: number) => {
             :tag-preference-map="tagPreferenceMap"
             :like-tiers="likeTiers"
             :batch-mode="batchMode"
-            :batch-selected="isCardSelected(displayNovels[vItem.index]!.id)"
+            :batch-selected="isCardSelected(displayNovels[vItem.index]!)"
             @toggle-active="handleToggleActive"
             @toggle-batch-select="toggleBatchCard"
             @search="(type: string, value: string | number) => void handleCardSearch(type, value)"
@@ -471,7 +477,6 @@ const handleNovelDeleted = (novelId: number) => {
       :upload-open="isUploadModalOpen"
       :batch-scope="batchScope"
       :scope-label="scopeLabel"
-      :expand-series="!isSeriesDrilldown"
       :merge-series="!isSeriesDrilldown"
       @close-delete="deleteOpen = false"
       @close-tag="tagModalOpen = false"

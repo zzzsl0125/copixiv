@@ -10,7 +10,6 @@ const props = defineProps<{
   isOpen: boolean
   scope: BatchScope | null
   scopeLabel: string
-  expandSeries?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -122,7 +121,6 @@ async function runPreview() {
     const result = await novelApi.batchMetadata({
       scope,
       apply: false,
-      expand_series: props.expandSeries ?? false,
     })
     if (seq !== previewSeq) return
     preview.value = result
@@ -140,7 +138,6 @@ function buildPayload(apply: boolean): BatchMetadataRequest | null {
   const payload: BatchMetadataRequest = {
     scope,
     apply,
-    expand_series: props.expandSeries ?? false,
   }
   if (unlinkAuthor.value) payload.author_id = null
   else if (authorIdNumber.value != null) payload.author_id = authorIdNumber.value

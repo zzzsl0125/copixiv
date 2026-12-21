@@ -105,15 +105,26 @@ def test_http_endpoints_rust_engine_and_live_mutations(
 
         # Count, ids, sort-ids, match-ids
         assert client.get("/api/novels/count").json()["total"] == 4
-        assert client.get("/api/novels/ids").json()["ids"] == [1, 2, 4, 5]
+        assert client.get("/api/novels/ids").json() == {
+            "novel_ids": [1, 2, 4, 5],
+            "series_ids": [],
+            "total": 4,
+        }
         assert client.post(
             "/api/novels/sort-ids",
             json={"novel_ids": [4, 1, 5], "order_by": "id", "order_direction": "DESC"},
-        ).json()["ids"] == [5, 4, 1]
+        ).json() == {
+            "items": [
+                {"kind": "novel", "id": 5},
+                {"kind": "novel", "id": 4},
+                {"kind": "novel", "id": 1},
+            ],
+            "total": 3,
+        }
         assert client.post(
             "/api/novels/match-ids",
-            json={"novel_ids": [1, 2, 4], "keyword": "One"},
-        ).json()["matching_ids"] == [1]
+            json={"novel_ids": [1, 2, 4], "q": "One"},
+        ).json() == {"matching_novel_ids": [1], "matching_series_ids": []}
 
         # Random pagination across full corpus yields every ID once with string hex cursors
         rand_ids: list[int] = []
@@ -146,7 +157,7 @@ def test_http_endpoints_rust_engine_and_live_mutations(
         rc = client.get("/api/novels/count").json()
         assert rc["total"] == 3
         assert "excluded" not in rc
-        r_search = client.get("/api/novels", params={"keyword": "spoiler"}).json()
+        r_search = client.get("/api/novels", params={"tags": ["spoiler"]}).json()
         assert r_search["novels"] == []
         assert r_search["has_excluded"] is True
 
@@ -161,11 +172,11 @@ def test_http_endpoints_rust_engine_and_live_mutations(
         # Toggle favourite + special follow -> filtered search reflects immediately
         assert client.post("/api/novels/1/favourite").status_code == 204
         assert client.post("/api/novels/author/10/follow").status_code == 204
-        rfav = client.get("/api/novels/ids", params={"keyword": "is_favourite:1"}).json()
-        assert rfav["ids"] == [1]
+        rfav = client.get("/api/novels/ids", params={"view": "favourites"}).json()
+        assert rfav["novel_ids"] == [1]
         assert "truncated" not in rfav
-        rsf = client.get("/api/novels/ids", params={"keyword": "is_special_follow:1"}).json()
-        assert rsf["ids"] == [1, 2, 5]
+        rsf = client.get("/api/novels/ids", params={"view": "special_follow"}).json()
+        assert rsf["novel_ids"] == [1, 2, 5]
 
         # Direct Rust-hydrated /by-ids card projection preserves order, reflects bool flags,
         # and excludes removed `caption` field across both listing and PATCH contracts.

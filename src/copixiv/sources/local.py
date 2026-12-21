@@ -8,11 +8,10 @@ from typing import Any
 
 from copixiv.core.models import SOURCE_LOCAL, UNKNOWN_AUTHOR
 from copixiv.core.sources import (
-    SettingFieldSpec,
+    LocalConfig,
     SourceCapability,
     SourceManifest,
     SourceShelfDef,
-    make_fold_series_setting_spec,
 )
 from copixiv.core.text import sha256_text
 from copixiv.sources.base import BaseSourcePlugin
@@ -188,6 +187,8 @@ def resolve_metadata(
 class LocalSourcePlugin(BaseSourcePlugin):
     """Source plugin representing user-uploaded local TXT/EPUB novels."""
 
+    config_model = LocalConfig
+
     manifest = SourceManifest(
         source=SOURCE_LOCAL,
         display_name="本地上传",
@@ -206,7 +207,7 @@ class LocalSourcePlugin(BaseSourcePlugin):
         shelf=SourceShelfDef(
             section_id="source_local",
             label="Local",
-            keyword="source:local;",
+            source=SOURCE_LOCAL,
             min_like=0,
             min_text=0,
             order_by="id",
@@ -214,23 +215,6 @@ class LocalSourcePlugin(BaseSourcePlugin):
             icon="hard-drive",
             intake_action="file_upload",
             intake_button_text="上传书籍",
-        ),
-        settings_schema=(
-            SettingFieldSpec(
-                key="parse_filename_metadata",
-                label="解析文件名中的书名与作者",
-                field_type="boolean",
-                default=True,
-                description="关闭后上传的 TXT 将直接使用去后缀文件名作为标题、使用默认未知作者名",
-            ),
-            SettingFieldSpec(
-                key="default_unknown_author",
-                label="默认未知作者名",
-                field_type="string",
-                default=UNKNOWN_AUTHOR,
-                description="当无法从文件或文件名解析作者时使用的显示名",
-            ),
-            make_fold_series_setting_spec(default=False),
         ),
         credential_kinds=(),
     )

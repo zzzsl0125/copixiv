@@ -171,6 +171,25 @@ class RustNovelQueryEngine:
     def list_matching_ids(self, query: EngineQuery) -> list[int]:
         return self._rs.list_matching_ids(_to_rust_filter(self._ext, query))
 
+    def list_matching_keys(self, query: EngineQuery) -> tuple[list[int], list[int]]:
+        """Return ``(novel_ids, series_ids)`` matching *query* using typed DocKeys."""
+        nids, sids = self._rs.list_matching_keys(_to_rust_filter(self._ext, query))
+        return list(nids), list(sids)
+
+    def filter_matching_keys(
+        self,
+        novel_ids: Sequence[int],
+        series_ids: Sequence[int],
+        query: EngineQuery,
+    ) -> tuple[list[int], list[int]]:
+        """Intersect explicit ``(novel_ids, series_ids)`` with *query*."""
+        nids, sids = self._rs.filter_matching_keys(
+            list(novel_ids),
+            list(series_ids),
+            _to_rust_filter(self._ext, query),
+        )
+        return list(nids), list(sids)
+
     def sort_ids(
         self,
         novel_ids: list[int],
@@ -180,5 +199,26 @@ class RustNovelQueryEngine:
     ) -> list[int]:
         try:
             return self._rs.sort_ids(novel_ids, order_by=order_by, descending=descending)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+
+    def sort_keys(
+        self,
+        novel_ids: Sequence[int],
+        series_ids: Sequence[int],
+        *,
+        order_by: str,
+        descending: bool,
+    ) -> list[tuple[bool, int]]:
+        """Sort explicit ``(novel_ids, series_ids)`` together, returning ``[(is_series, id), ...]``."""
+        try:
+            return list(
+                self._rs.sort_keys(
+                    list(novel_ids),
+                    list(series_ids),
+                    order_by=order_by,
+                    descending=descending,
+                )
+            )
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
