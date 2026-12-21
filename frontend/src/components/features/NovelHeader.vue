@@ -1,27 +1,45 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
-import { Search, Menu } from '@lucide/vue'
+import { Search, Menu, X } from '@lucide/vue'
 import AppLogo from '../ui/AppLogo.vue'
 import SearchHistoryPopup from './SearchHistoryPopup.vue'
 import { getApiErrorMessage, queryKeys, searchHistoryApi } from '../../api'
-import { useToast } from '../../composables'
+import { useSources, useToast, type FilterChipField } from '../../composables'
 import type { NovelFilters, SearchHistory } from '../../types'
 
 const props = defineProps<{
-  filters: Pick<NovelFilters, 'q' | 'order_by' | 'order_direction'>
+  filters: NovelFilters
+  authorLabel?: string | null
+  seriesLabel?: string | null
 }>()
 
 const emit = defineEmits<{
   (e: 'search', q?: string): void
   (e: 'select-history', item: SearchHistory): void
+  (e: 'remove-chip', field: FilterChipField, value?: string): void
+  (e: 'clear-all'): void
   (e: 'toggle-sidebar'): void
   (e: 'logo-click'): void
 }>()
 
+interface ChipItem {
+  key: string
+  field: FilterChipField
+  value?: string
+  label: string
+}
+
+const VIEW_LABELS: Record<string, string> = {
+  favourites: '我的收藏',
+  special_follow: '特别关注',
+}
+
 const toast = useToast()
 const queryClient = useQueryClient()
+const { getSourceMeta } = useSources()
 const localQuery = ref(props.filters.q)
+const inputRef = ref<HTMLInputElement | null>(null)
 
 watch(
   () => props.filters.q,
@@ -30,10 +48,104 @@ watch(
   },
 )
 
+const sourceDisplayName = computed(() =>
+  props.filters.source ? getSourceMeta(props.filters.source).displayName : '',
+)
+
+const inlineChips = computed<ChipItem[]>(() => {
+  const f = props.filters
+  const hasNarrowing = Boolean(
+    f.series_id != null ||
+      f.author_id != null ||
+      f.tags.length > 0 ||
+      f.source_key ||
+      f.has_epub !== undefined ||
+      f.q.trim(),
+  )
+  const out: ChipItem[] = []
+  if (hasNarrowing && f.view && f.view !== 'all') {
+    out.push({
+      key: `view:${f.view}`,
+      field: 'view',
+      label: VIEW_LABELS[f.view] ?? f.view,
+    })
+  }
+  if (hasNarrowing && f.source) {
+    out.push({
+      key: `source:${f.source}`,
+      field: 'source',
+      label: `书源：${sourceDisplayName.value}`,
+    })
+  }
+  if (f.series_id != null) {
+    out.push({
+      key: `series:${f.series_id}`,
+      field: 'series_id',
+      label: `系列：${props.seriesLabel || `#${f.series_id}`}`,
+    })
+  }
+  if (f.author_id != null) {
+    out.push({
+      key: `author:${f.author_id}`,
+      field: 'author_id',
+      label: `作者：${props.authorLabel || `#${f.author_id}`}`,
+    })
+  }
+  for (const tag of f.tags) {
+    out.push({
+      key: `tag:${tag}`,
+      field: 'tag',
+      value: tag,
+      label: `标签：${tag}`,
+    })
+  }
+  if (f.source_key) {
+    out.push({
+      key: `source_key:${f.source_key}`,
+      field: 'source_key',
+      label: `外部键：${f.source_key}`,
+    })
+  }
+  if (f.has_epub !== undefined) {
+    out.push({
+      key: `has_epub:${f.has_epub}`,
+      field: 'has_epub',
+      label: f.has_epub ? '仅含 EPUB' : '不含 EPUB',
+    })
+  }
+  return out
+})
+
+const hasClearable = computed(() => inlineChips.value.length > 0 || localQuery.value.trim().length > 0)
+
+const placeholderText = computed(() => {
+  if (inlineChips.value.length > 0) return '继续输入关键词筛选…'
+  if (props.filters.view === 'favourites') return '在「我的收藏」中搜索标题 / 作者 / 标签…'
+  if (props.filters.view === 'special_follow') return '在「特别关注」中搜索标题 / 作者 / 标签…'
+  if (props.filters.source) return `在「${sourceDisplayName.value}」中搜索标题 / 作者 / 标签…`
+  return '搜索标题 / 作者 / 系列 / 标签 / 作品链接或 ID…'
+})
+
+const focusInput = () => {
+  inputRef.value?.focus()
+}
+
 const performSearch = () => {
   showHistory.value = false
   void queryClient.invalidateQueries({ queryKey: queryKeys.searchHistory() })
   emit('search', localQuery.value)
+}
+
+const handleBackspace = () => {
+  if (localQuery.value !== '' || inlineChips.value.length === 0) return
+  const last = inlineChips.value[inlineChips.value.length - 1]
+  if (last) emit('remove-chip', last.field, last.value)
+}
+
+const handleClearSearch = () => {
+  localQuery.value = ''
+  showHistory.value = false
+  emit('clear-all')
 }
 
 const showHistory = ref(false)
@@ -74,7 +186,7 @@ const handleDeleteItem = async (id: number) => {
   }
 }
 
-const handleClearAll = async () => {
+const handleClearAllHistory = async () => {
   try {
     await searchHistoryApi.clearSearchHistory()
     queryClient.setQueryData(queryKeys.searchHistory(), [])
@@ -116,29 +228,60 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="flex flex-row gap-4 items-center justify-end flex-grow min-w-0">
-          <div ref="searchContainer" class="relative w-full max-w-md min-w-0">
+          <div ref="searchContainer" class="relative w-full max-w-2xl min-w-0">
             <div
-              class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none"
-              aria-hidden="true"
+              class="flex items-center gap-1.5 px-2.5 py-1.5 min-h-[38px] border border-gray-300 rounded-md bg-white focus-within:ring-1 focus-within:ring-blue-500 focus-within:border-blue-500 cursor-text"
+              data-testid="unified-search-box"
+              @click="focusInput"
             >
-              <Search class="h-5 w-5 text-gray-400" />
+              <Search class="h-4.5 w-4.5 text-gray-400 shrink-0" aria-hidden="true" />
+              <div class="flex-1 flex flex-wrap items-center gap-1.5 min-w-0">
+                <span
+                  v-for="chip in inlineChips"
+                  :key="chip.key"
+                  :data-testid="`search-chip-${chip.field}`"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-blue-50 text-blue-700 border border-blue-200 max-w-full"
+                >
+                  <span class="max-w-[200px] truncate">{{ chip.label }}</span>
+                  <button
+                    type="button"
+                    class="p-0.5 rounded-full hover:bg-blue-200/70 text-blue-600 cursor-pointer shrink-0"
+                    :aria-label="`移除筛选：${chip.label}`"
+                    @click.stop="emit('remove-chip', chip.field, chip.value)"
+                  >
+                    <X class="w-3 h-3" />
+                  </button>
+                </span>
+                <input
+                  ref="inputRef"
+                  v-model="localQuery"
+                  type="text"
+                  autocomplete="off"
+                  aria-label="搜索小说"
+                  :placeholder="placeholderText"
+                  class="flex-1 min-w-[120px] bg-transparent border-0 p-0 text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-0"
+                  @keyup.enter="performSearch"
+                  @keydown.backspace="handleBackspace"
+                  @focus="handleFocus"
+                />
+              </div>
+              <button
+                v-if="hasClearable"
+                type="button"
+                data-testid="search-clear-all"
+                aria-label="清除搜索与筛选"
+                class="p-0.5 rounded-full text-gray-400 hover:text-gray-700 hover:bg-gray-100 cursor-pointer shrink-0"
+                @click.stop="handleClearSearch"
+              >
+                <X class="w-4 h-4" />
+              </button>
             </div>
-            <input
-              v-model="localQuery"
-              @keyup.enter="performSearch"
-              @focus="handleFocus"
-              type="text"
-              autocomplete="off"
-              aria-label="搜索小说"
-              placeholder="搜索标题 / 作者 / 系列 / 标签 / 作品链接或 ID…"
-              class="block w-full pl-10 pr-3 py-2 border border-gray-300 rounded-md leading-5 bg-white placeholder-gray-500 focus:outline-none focus:placeholder-gray-400 focus:ring-1 focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
-            />
             <SearchHistoryPopup
               :history="history"
               :show="showHistory"
               @select-item="handleSelectItem"
               @delete-item="handleDeleteItem"
-              @clear-all="handleClearAll"
+              @clear-all="handleClearAllHistory"
             />
           </div>
         </div>

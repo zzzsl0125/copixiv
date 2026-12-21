@@ -33,6 +33,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+import yaml  # noqa: E402
 from alembic import command  # noqa: E402
 from alembic.autogenerate import compare_metadata  # noqa: E402
 from alembic.config import Config  # noqa: E402
@@ -42,6 +43,15 @@ from sqlalchemy.engine import Connection, Engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from copixiv.core import naming as formats  # noqa: E402
+from copixiv.core.settings import (  # noqa: E402
+    BATCH_DOWNLOAD_NAMING_SETTING_KEY,
+    GLOBAL_PROXY_SETTING_KEY,
+    TELEGRAM_CHAT_ID_SETTING_KEY,
+    TELEGRAM_ENABLED_SETTING_KEY,
+    TELEGRAM_TOKEN_SETTING_KEY,
+    validate_batch_naming_template,
+    validate_global_proxy_url,
+)
 from copixiv.db import models  # noqa: E402
 from copixiv.db.novel_snapshot import PgSnapshotStore  # noqa: E402
 
@@ -615,6 +625,82 @@ def _verify_post_migration(
     return errors
 
 
+def _extract_legacy_settings(config_path: Path) -> dict[str, str]:
+    """Extract mutable runtime settings from a legacy v2 ``config.yaml``."""
+    raw_data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_data, dict):
+        return {}
+
+    extracted: dict[str, str] = {}
+
+    proxy_cfg = raw_data.get("proxy")
+    if isinstance(proxy_cfg, dict):
+        proxy_url = validate_global_proxy_url(proxy_cfg.get("url"))
+        if proxy_url:
+            extracted[GLOBAL_PROXY_SETTING_KEY] = proxy_url
+
+    batch_cfg = raw_data.get("batch_download")
+    if isinstance(batch_cfg, dict) and isinstance(batch_cfg.get("naming"), str):
+        naming = batch_cfg["naming"].strip()
+        if naming:
+            extracted[BATCH_DOWNLOAD_NAMING_SETTING_KEY] = validate_batch_naming_template(naming)
+
+    notifications = raw_data.get("notifications")
+    if isinstance(notifications, list):
+        for entry in notifications:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("type", "")).strip().lower() != "telegram":
+                continue
+            token = str(entry.get("token") or "").strip()
+            chat_id = str(entry.get("chat_id") or "").strip()
+            if token and chat_id:
+                extracted[TELEGRAM_ENABLED_SETTING_KEY] = "true"
+                extracted[TELEGRAM_TOKEN_SETTING_KEY] = token
+                extracted[TELEGRAM_CHAT_ID_SETTING_KEY] = chat_id
+                break
+
+    return extracted
+
+
+def _import_legacy_settings(
+    engine: Engine,
+    settings_map: dict[str, str],
+    *,
+    dry_run: bool,
+) -> list[str]:
+    """Insert missing runtime settings into PostgreSQL ``setting`` without overwriting existing rows."""
+    if not settings_map:
+        return []
+
+    keys = sorted(settings_map)
+    with engine.connect() as conn:
+        if not _table_exists(conn, "setting"):
+            return []
+        existing = {
+            str(row[0])
+            for row in conn.execute(
+                text("SELECT key FROM setting WHERE key = ANY(:keys)"),
+                {"keys": keys},
+            ).all()
+        }
+
+    to_insert = [k for k in keys if k not in existing]
+    if to_insert and not dry_run:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO setting (key, value)
+                    VALUES (:key, :value)
+                    ON CONFLICT (key) DO NOTHING
+                    """
+                ),
+                [{"key": k, "value": settings_map[k]} for k in to_insert],
+            )
+    return to_insert
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Migrate Copixiv database & files from v2 to v3.")
     parser.add_argument("--database-url", required=True, help="Target PostgreSQL SQLAlchemy URL")
@@ -643,6 +729,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--verify-rust",
         action="store_true",
         help="Build Rust query engine snapshot after migration and verify doc counts",
+    )
+    parser.add_argument(
+        "--import-legacy-config",
+        default=None,
+        help="Optional legacy v2 config.yaml path to seed missing runtime settings into DB",
     )
     return parser
 
@@ -695,6 +786,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.skip_files and not dry_run:
             _check_disk_space(old_download_dir, new_download_dir, args.file_mode)
 
+        legacy_settings: dict[str, str] = {}
+        if args.import_legacy_config:
+            legacy_cfg_path = Path(args.import_legacy_config)
+            if not legacy_cfg_path.is_file():
+                print(f"ERROR: Legacy config file not found: {legacy_cfg_path}", file=sys.stderr)
+                return 2
+            legacy_settings = _extract_legacy_settings(legacy_cfg_path)
+            planned_keys = _import_legacy_settings(engine, legacy_settings, dry_run=True)
+            print(f"Legacy config settings to seed (keys only): {planned_keys}")
+
         if dry_run:
             if not args.skip_files and old_download_dir.is_dir():
                 fstats = _migrate_files(
@@ -738,6 +839,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Applied {len(captured_mtimes)} file mtime create_time refinements.")
         else:
             print(f"Database already at {EXPECTED_V3_REV}; skipping schema upgrade.")
+
+        if legacy_settings:
+            imported_keys = _import_legacy_settings(engine, legacy_settings, dry_run=False)
+            print(f"Imported legacy config settings (keys only): {imported_keys}")
 
         if not args.skip_files:
             fstats = _migrate_files(

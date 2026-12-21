@@ -84,7 +84,7 @@ def build_query_conditions(
         recordable.append(("source_key", clean_source_key))
 
     if params.has_epub is not None:
-        conditions.append(("has_epub", "true" if params.has_epub else "false"))
+        conditions.append(("has_epub", "1" if params.has_epub else "0"))
 
     clean_q = params.q.strip() if params.q else ""
     if clean_q:

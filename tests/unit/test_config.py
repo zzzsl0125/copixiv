@@ -140,3 +140,41 @@ def test_no_singleton_and_offline_export_openapi_in_broken_cwd(tmp_path: Path):
     schema = json.loads(res_openapi.stdout)
     assert "paths" in schema
     assert "/api/novels" in schema["paths"]
+
+
+def test_extract_legacy_settings_from_v2_config(tmp_path: Path):
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "migrate_to_v3.py"
+    spec = importlib.util.spec_from_file_location("migrate_to_v3", script_path)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["migrate_to_v3"] = mod
+    spec.loader.exec_module(mod)
+
+    cfg = tmp_path / "legacy.yaml"
+    cfg.write_text(
+        "\n".join(
+            [
+                "database_url: postgresql+psycopg2://postgres@127.0.0.1:5433/copixiv",
+                "proxy:",
+                "  url: 127.0.0.1:20172",
+                "batch_download:",
+                "  naming: '{author_name}/{series_name}/#{series_index}_{title}_{id}'",
+                "notifications:",
+                "  - type: telegram",
+                "    token: '123456:TESTTOKEN'",
+                "    chat_id: 5947378292",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    extracted = mod._extract_legacy_settings(cfg)
+    assert extracted == {
+        "global_proxy_url": "http://127.0.0.1:20172",
+        "batch_download_naming": "{author_name}/{series_name}/#{series_index}_{title}_{id}",
+        "telegram_enabled": "true",
+        "telegram_bot_token": "123456:TESTTOKEN",
+        "telegram_chat_id": "5947378292",
+    }

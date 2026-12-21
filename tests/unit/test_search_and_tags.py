@@ -75,3 +75,21 @@ def test_validate_tags_enforces_empty_count_and_length_bounds():
     with pytest.raises(ValidationError, match="标签过长"):
         validate_tags(["abcdef"], max_length=5)
     assert validate_tags(["  Alpha ", "beta/ALPHA"], max_count=5) == ["alpha", "beta"]
+
+
+def test_has_epub_filter_conditions_and_bool_normalization():
+    from copixiv.core.search import QuerySpec
+    from copixiv.features.novels.repo.read_repo import SQLAlchemyNovelReadRepository
+    from copixiv.features.novels.routes.query import build_query_conditions
+    from copixiv.features.novels.schemas import NovelFilterParams
+
+    cond_true, _ = build_query_conditions(NovelFilterParams(has_epub=True))
+    cond_false, _ = build_query_conditions(NovelFilterParams(has_epub=False))
+    assert cond_true == [("has_epub", "1")]
+    assert cond_false == [("has_epub", "0")]
+
+    for raw, expected in (("1", 1), ("0", 0), ("true", 1), ("FALSE", 0)):
+        _, _, int_filters, _, _, _ = SQLAlchemyNovelReadRepository._parse_spec_conditions(
+            QuerySpec(conditions=[("has_epub", raw)])
+        )
+        assert int_filters == [("has_epub", expected)]

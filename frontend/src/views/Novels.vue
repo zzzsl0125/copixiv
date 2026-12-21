@@ -10,7 +10,6 @@ import ErrorAlert from '../components/ui/ErrorAlert.vue'
 import BatchBar from '../components/features/BatchBar.vue'
 import SourceShelfBar from '../components/features/SourceShelfBar.vue'
 import ExclusionBar from '../components/features/ExclusionBar.vue'
-import FilterChipsBar from '../components/features/FilterChipsBar.vue'
 import NovelModalsHost from '../components/features/NovelModalsHost.vue'
 import {
   canonicalFilterKey,
@@ -61,11 +60,21 @@ const {
 } = useNovels({ onlyBlocked: viewingExcluded })
 
 const { shelves } = useSources()
-const { likeTiers } = useSystem()
+const { likeTiers, defaultExportFormat } = useSystem()
 const activeSourceShelf = computed(() => {
   const source = filters.value.source
   if (!source) return null
   return shelves.value.find((entry) => entry.shelf.source === source) ?? null
+})
+const activeAuthorLabel = computed(() => {
+  const aid = filters.value.author_id
+  if (aid == null) return null
+  return novels.value.find((n) => n.author_id === aid)?.author_name ?? null
+})
+const activeSeriesLabel = computed(() => {
+  const sid = filters.value.series_id
+  if (sid == null) return null
+  return novels.value.find((n) => n.series_id === sid)?.series_name ?? null
 })
 const hasActiveQuery = computed(() => hasActiveStructuredQuery(filters.value))
 
@@ -262,12 +271,11 @@ const applyNovelStateChange = (payload: NovelStateChange, authorId?: number) => 
 }
 
 const handleDownloadNovel = (novel: Novel) => {
-  const fmt = novel.has_epub ? 'epub' : 'txt'
   if (novel.is_series && novel.series_id != null) {
-    downloadUrl(novelApi.seriesDownloadUrl(novel.series_id, fmt))
+    downloadUrl(novelApi.seriesDownloadUrl(novel.series_id))
     return
   }
-  downloadUrl(novelApi.downloadUrl(novel.id, fmt))
+  downloadUrl(novelApi.downloadUrl(novel.id))
 }
 
 const handleToggleFavourite = async (novel: Novel) => {
@@ -346,15 +354,14 @@ const handleNovelDeleted = (novelId: number) => {
     <div ref="stickyHeaderRef" class="sticky top-0 z-20">
       <NovelHeader
         :filters="filters"
+        :author-label="activeAuthorLabel"
+        :series-label="activeSeriesLabel"
         @search="(q?: string) => void handleSearch(q)"
         @select-history="(item: SearchHistory) => void handleHistorySelect(item)"
+        @remove-chip="(field, value) => void removeFilterChip(field, value)"
+        @clear-all="void resetFilters()"
         @toggle-sidebar="emit('toggle-sidebar')"
         @logo-click="handleLogoClick"
-      />
-      <FilterChipsBar
-        :filters="filters"
-        @remove="(field, value) => void removeFilterChip(field, value)"
-        @clear-all="void resetFilters()"
       />
       <ExclusionBar
         v-if="hasActiveQuery && (hasExcluded || viewingExcluded)"
@@ -434,6 +441,7 @@ const handleNovelDeleted = (novelId: number) => {
             :is-active="activeCardId === displayNovels[vItem.index]!.id"
             :tag-preference-map="tagPreferenceMap"
             :like-tiers="likeTiers"
+            :default-export-format="defaultExportFormat"
             :batch-mode="batchMode"
             :batch-selected="isCardSelected(displayNovels[vItem.index]!)"
             @toggle-active="handleToggleActive"

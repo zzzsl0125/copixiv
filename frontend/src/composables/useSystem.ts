@@ -42,6 +42,7 @@ export function useSystem() {
     return {
       systemConfig: computed<SystemConfig | null>(() => null),
       browseDefaults: computed<BrowseDefaults>(() => DEFAULT_BROWSE_DEFAULTS),
+      defaultExportFormat: computed<'txt' | 'prefer_epub'>(() => 'txt'),
       likeTiers: computed<readonly LikeFilterTier[]>(() => DEFAULT_LIKE_TIERS),
       textTiers: computed<readonly number[]>(() => DEFAULT_TEXT_TIERS),
       isReady: computed(() => true),
@@ -68,6 +69,9 @@ export function useSystem() {
 
   const systemConfig = computed<SystemConfig | null>(() => query.data.value ?? null)
   const browseDefaults = computed<BrowseDefaults>(() => resolveBrowseDefaults(systemConfig.value))
+  const defaultExportFormat = computed<'txt' | 'prefer_epub'>(
+    () => systemConfig.value?.default_export_format ?? 'txt',
+  )
   const likeTiers = computed<readonly LikeFilterTier[]>(() => resolveLikeTiers(systemConfig.value))
   const textTiers = computed<readonly number[]>(() => resolveTextTiers(systemConfig.value))
   const isReady = computed(() => !query.isPending.value)
@@ -99,6 +103,7 @@ export function useSystem() {
   return {
     systemConfig,
     browseDefaults,
+    defaultExportFormat,
     likeTiers,
     textTiers,
     isReady,

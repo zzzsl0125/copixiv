@@ -17,6 +17,7 @@ const props = defineProps<{
   isActive: boolean
   tagPreferenceMap?: ReadonlyMap<string, TagPreference['preference']>
   likeTiers?: readonly LikeFilterTier[]
+  defaultExportFormat?: 'txt' | 'prefer_epub'
   batchMode?: boolean
   batchSelected?: boolean
 }>()
@@ -37,6 +38,10 @@ const showMobileActions = computed(() => props.isActive)
 const isSeriesCard = computed(() => Boolean(props.novel.is_series && props.novel.series_id != null))
 const hasEpubReady = computed(() => Boolean(props.novel.has_epub))
 const isMissingSource = computed(() => Boolean(props.novel.file_missing))
+const downloadLabel = computed(() => {
+  if (!props.defaultExportFormat) return '下载'
+  return props.defaultExportFormat === 'prefer_epub' && hasEpubReady.value ? '下载 EPUB' : '下载 TXT'
+})
 const sourceBadge = computed(() => getBadge(props.novel.source))
 
 const badges = computed(() => {
@@ -270,7 +275,7 @@ const getTagClass = (tag: string) => {
             data-testid="novel-download"
             @click="stopPropagation($event); emit('download', novel)"
           >
-            下载
+            {{ downloadLabel }}
           </button>
           <button
             class="flex-1 flex items-center justify-center text-xs font-medium rounded-lg transition-colors cursor-pointer"

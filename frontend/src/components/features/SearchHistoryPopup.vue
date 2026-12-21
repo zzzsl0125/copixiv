@@ -41,7 +41,7 @@ function formatSearchTypeLabel(type: string): string {
 </script>
 
 <template>
-  <div v-if="show && history.length > 0" class="absolute top-full mt-2 w-full max-w-md bg-white border border-gray-200 rounded-md shadow-lg z-20">
+  <div v-if="show && history.length > 0" class="absolute top-full left-0 mt-2 w-full bg-white border border-gray-200 rounded-md shadow-lg z-20">
     <div class="px-4 py-2 flex justify-between items-center border-b border-gray-200">
       <h3 class="text-sm font-semibold text-gray-700">搜索历史</h3>
       <button type="button" @click.stop="emit('clear-all')" class="text-xs text-blue-500 hover:text-blue-700">

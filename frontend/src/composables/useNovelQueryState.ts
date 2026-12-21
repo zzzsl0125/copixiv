@@ -468,6 +468,7 @@ export function useNovelQueryState() {
           {
             view: cur.view,
             source: cur.source,
+            author_id: cur.author_id,
             tags: nextTags,
             q: cur.q,
             has_epub: cur.has_epub,

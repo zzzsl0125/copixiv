@@ -493,6 +493,14 @@ class SQLAlchemyNovelReadRepository:
             if value == "":
                 continue
             if qtype in _INT_FILTER_COLS:
+                if qtype == "has_epub" and isinstance(value, str):
+                    lowered = value.strip().lower()
+                    if lowered == "true":
+                        int_filters.append((qtype, 1))
+                        continue
+                    if lowered == "false":
+                        int_filters.append((qtype, 0))
+                        continue
                 int_filters.append((qtype, _parse_query_int(value, qtype)))
             else:
                 str_filters.append((qtype, value))
