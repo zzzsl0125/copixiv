@@ -156,8 +156,12 @@ class ImageDownloader:
                             raise _PermanentImageError(f"Image exceeded {self._max_image_bytes} bytes: {url}")
             except (_PermanentImageError, _TransientImageError):
                 raise
+            except (httpx.InvalidURL, httpx.UnsupportedProtocol) as exc:
+                detail = str(exc) or type(exc).__name__
+                raise _PermanentImageError(f"Invalid URL {url}: {detail}") from exc
             except httpx.HTTPError as exc:
-                raise _TransientImageError(f"HTTP error for {url}: {exc}") from exc
+                detail = str(exc) or type(exc).__name__
+                raise _TransientImageError(f"HTTP error for {url}: {detail}") from exc
 
             downloaded_size = len(buf)
             if expected_size and not has_encoding and downloaded_size != expected_size:

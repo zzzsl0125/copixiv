@@ -498,6 +498,8 @@ def test_parse_chapter_preserves_traditional_chinese_paragraphs_images_and_meta(
           <p><img src="/assets/img/p1.jpg" /></p>
           <p><img src="data:image/png;base64,AAAA" data-src="https://img.example.com/p2.png" /></p>
           <p><img src="data:image/gif;base64,INLINE_ONLY" /></p>
+          <p><img src="blob:https://www.esjzone.one/9c0c610d-fa91-488e-b64a-c585c6936f02" /></p>
+          <p><img data-src="blob:https://www.esjzone.one/temp-id" src="/assets/img/p4.png" /></p>
           <p><img data-original="/assets/img/p3.webp" /></p>
         </div>
       </body>
@@ -519,7 +521,8 @@ def test_parse_chapter_preserves_traditional_chinese_paragraphs_images_and_meta(
     assert chapter.images == {
         "1": "https://www.esjzone.cc/assets/img/p1.jpg",
         "2": "https://img.example.com/p2.png",
-        "3": "https://www.esjzone.cc/assets/img/p3.webp",
+        "3": "https://www.esjzone.cc/assets/img/p4.png",
+        "4": "https://www.esjzone.cc/assets/img/p3.webp",
     }
     assert chapter.content == (
         "　　這是一段繁體中文，包含「引號」與<特殊符號>。\n\n"
@@ -528,7 +531,8 @@ def test_parse_chapter_preserves_traditional_chinese_paragraphs_images_and_meta(
         "第三段內容 續接\n\n"
         "[uploadedimage:1]\n\n"
         "[uploadedimage:2]\n\n"
-        "[uploadedimage:3]"
+        "[uploadedimage:3]\n\n"
+        "[uploadedimage:4]"
     )
     assert "alert" not in chapter.content
 
@@ -553,10 +557,32 @@ def test_parse_chapter_detects_password_and_challenge_markers():
 
     assert is_challenge_html('<div class="cf-turnstile" data-sitekey="x"></div>') is True
     assert is_challenge_html("<title>Just a moment...</title>") is True
+    assert is_challenge_html("<title>Attention Required! | Cloudflare</title>") is True
     assert is_challenge_html('<script src="/cdn-cgi/challenge-platform/h/b/orchestrate"></script>') is True
     assert is_challenge_html('<input type="hidden" name="__cf_chl_tk" value="x">') is True
     assert (
         is_challenge_html('<div class="forum-content"><p>He said "Just a moment" quietly.</p></div>') is False
+    )
+    assert (
+        is_challenge_html(
+            '<div class="book-detail"><h2>Book</h2></div>'
+            '<div id="chapterList"></div>'
+            '<p class="comment-text">https://example.com/ch1?__cf_chl_rt_tk=abc-123</p>'
+        )
+        is False
+    )
+    assert (
+        is_challenge_html(
+            '<div class="forum-content"><p>cf-turnstile and ?__cf_chl_opt=1 mentioned in text</p></div>'
+        )
+        is False
+    )
+    assert (
+        is_challenge_html(
+            '<div class="card"><h5 class="card-title">Just a moment</h5>'
+            '<div class="card-author">author</div><p>?__cf_chl_rt_tk=xyz</p></div>'
+        )
+        is False
     )
 
 
@@ -684,6 +710,26 @@ async def test_esj_waf_and_challenge_abort_immediately(status_code: int, body: s
 
 
 @pytest.mark.asyncio
+async def test_esj_cf_mitigated_challenge_header_aborts_even_with_esj_dom():
+    http_manager = SourceHttpManager()
+    try:
+        plugin = EsjSourcePlugin(http_manager=http_manager, default_request_interval=0.0)
+        with respx.mock(assert_all_called=True) as mock:
+            route = mock.get("https://www.esjzone.cc/detail/300.html").mock(
+                return_value=httpx.Response(
+                    200,
+                    headers={"cf-mitigated": "challenge"},
+                    text='<div class="book-detail"><h2>Book</h2></div><div id="chapterList"></div>',
+                )
+            )
+            with pytest.raises(EsjChallengeError):
+                await plugin.fetch_book_outline("300", _make_runtime(), ())
+            assert route.call_count == 1
+    finally:
+        await http_manager.aclose()
+
+
+@pytest.mark.asyncio
 async def test_esj_404_raises_not_found():
     http_manager = SourceHttpManager()
     try:
@@ -787,6 +833,17 @@ async def test_esj_test_connection_logged_in_anonymous_and_challenge():
             res = await plugin.test_connection(runtime, ())
             assert res.ok is False
             assert "403" in res.message or "Cloudflare" in res.message
+
+        # 7) Empty-message httpx timeout exceptions retain exception class name in both fetch and test_connection
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get("https://www.esjzone.cc/detail/999.html").mock(side_effect=httpx.PoolTimeout(""))
+            with pytest.raises(EsjRequestError, match="PoolTimeout"):
+                await plugin.fetch_book_outline("999", runtime, ())
+
+            mock.get("https://www.esjzone.cc/my/profile").mock(side_effect=httpx.ReadTimeout(""))
+            res_timeout = await plugin.test_connection(runtime, ())
+            assert res_timeout.ok is False
+            assert "ReadTimeout" in res_timeout.message
     finally:
         await http_manager.aclose()
 

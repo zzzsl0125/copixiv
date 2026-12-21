@@ -2469,6 +2469,10 @@ export interface components {
             default?: unknown;
             /** Description */
             description?: string | null;
+            /** Max Value */
+            max_value?: number | null;
+            /** Min Value */
+            min_value?: number | null;
             /** Name */
             name: string;
             /**

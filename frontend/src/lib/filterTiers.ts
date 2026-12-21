@@ -141,44 +141,61 @@ function parsePositiveIntToken(
   return num
 }
 
-export function parseLikeTiersInput(raw: string): ParsedLikeTiers | string {
+function isTierParseError(res: object): res is { error: string } {
+  return 'error' in res && typeof (res as { error?: unknown }).error === 'string'
+}
+
+export interface ParseTiersOptions<T extends { value: number }> {
+  minCount?: number
+  maxCount?: number
+  emptyError: string
+  countError: (min: number, max: number) => string
+  multipleDefaultError?: string
+  duplicateError?: (value: number) => string
+  parseItem: (token: string, rawItem: string) => T | { error: string }
+}
+
+export function parseTiersInput<T extends { value: number }>(
+  raw: string,
+  opts: ParseTiersOptions<T>,
+): { tiers: T[]; defaultValue: number | null } | { error: string } {
+  const minCount = opts.minCount ?? FILTER_TIERS_MIN_COUNT
+  const maxCount = opts.maxCount ?? FILTER_TIERS_MAX_COUNT
   const trimmed = raw.trim()
   if (!trimmed) {
-    return '点赞档位不能为空，格式如 *500:#bbf7d0, 2500:#fef08a, 5000:#fecaca'
+    return { error: opts.emptyError }
   }
   const tokens = trimmed
     .split(/[,，]/)
     .map((s) => s.trim())
     .filter(Boolean)
-  if (tokens.length < FILTER_TIERS_MIN_COUNT || tokens.length > FILTER_TIERS_MAX_COUNT) {
-    return `点赞档位数量必须在 ${FILTER_TIERS_MIN_COUNT} ~ ${FILTER_TIERS_MAX_COUNT} 之间`
+  if (tokens.length < minCount || tokens.length > maxCount) {
+    return { error: opts.countError(minCount, maxCount) }
   }
 
-  const parsed: LikeFilterTier[] = []
+  const parsed: T[] = []
   const seen = new Set<number>()
-  let defaultValue = 0
+  let defaultValue: number | null = null
 
-  for (const token of tokens) {
-    const { isDefault, body } = stripDefaultStar(token)
-    if (isDefault && defaultValue > 0) {
-      return '点赞档位最多只能用 * 标记一个默认档位'
+  for (const rawItem of tokens) {
+    const { isDefault, body } = stripDefaultStar(rawItem)
+    if (isDefault && defaultValue !== null) {
+      return { error: opts.multipleDefaultError ?? '最多只能用 * 标记一个默认档位' }
     }
-    const parts = body.split(/[:：]/)
-    if (parts.length !== 2) {
-      return `点赞档位格式错误「${token}」，请使用 阈值:颜色（如 *500:#bbf7d0）`
+    const item = opts.parseItem(body, rawItem)
+    if (isTierParseError(item)) {
+      return { error: item.error }
     }
-    const val = parsePositiveIntToken(parts[0]!.trim(), '点赞档位阈值', LIKE_TIER_MAX_VALUE)
-    if (typeof val === 'string') return val
-    if (seen.has(val)) {
-      return `点赞档位阈值不能重复：${val}`
+    if (seen.has(item.value)) {
+      return {
+        error: opts.duplicateError
+          ? opts.duplicateError(item.value)
+          : `档位阈值不能重复：${item.value}`,
+      }
     }
-    const color = normalizeHexColor(parts[1]!)
-    if (!color) {
-      return `颜色格式无效「${parts[1]!.trim() || '(空)'}」，请使用 #RGB 或 #RRGGBB`
-    }
-    seen.add(val)
-    if (isDefault) defaultValue = val
-    parsed.push({ value: val, color })
+    seen.add(item.value)
+    if (isDefault) defaultValue = item.value
+    parsed.push(item)
   }
 
   return {
@@ -187,40 +204,48 @@ export function parseLikeTiersInput(raw: string): ParsedLikeTiers | string {
   }
 }
 
-export function parseTextTiersInput(raw: string): ParsedTextTiers | string {
-  const trimmed = raw.trim()
-  if (!trimmed) {
-    return '字数档位不能为空，格式如 *3000, 10000, 30000'
-  }
-  const tokens = trimmed
-    .split(/[,，]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  if (tokens.length < FILTER_TIERS_MIN_COUNT || tokens.length > FILTER_TIERS_MAX_COUNT) {
-    return `字数档位数量必须在 ${FILTER_TIERS_MIN_COUNT} ~ ${FILTER_TIERS_MAX_COUNT} 之间`
-  }
-
-  const parsed: number[] = []
-  const seen = new Set<number>()
-  let defaultValue = 0
-
-  for (const token of tokens) {
-    const { isDefault, body } = stripDefaultStar(token)
-    if (isDefault && defaultValue > 0) {
-      return '字数档位最多只能用 * 标记一个默认档位'
-    }
-    const val = parsePositiveIntToken(body, '字数档位阈值', TEXT_TIER_MAX_VALUE)
-    if (typeof val === 'string') return val
-    if (seen.has(val)) {
-      return `字数档位阈值不能重复：${val}`
-    }
-    seen.add(val)
-    if (isDefault) defaultValue = val
-    parsed.push(val)
-  }
-
+export function parseLikeTiersInput(raw: string): ParsedLikeTiers | string {
+  const result = parseTiersInput<LikeFilterTier>(raw, {
+    emptyError: '点赞档位不能为空，格式如 *500:#bbf7d0, 2500:#fef08a, 5000:#fecaca',
+    countError: (min, max) => `点赞档位数量必须在 ${min} ~ ${max} 之间`,
+    multipleDefaultError: '点赞档位最多只能用 * 标记一个默认档位',
+    duplicateError: (val) => `点赞档位阈值不能重复：${val}`,
+    parseItem: (token, rawItem) => {
+      const parts = token.split(/[:：]/)
+      if (parts.length !== 2) {
+        return { error: `点赞档位格式错误「${rawItem}」，请使用 阈值:颜色（如 *500:#bbf7d0）` }
+      }
+      const val = parsePositiveIntToken(parts[0]!.trim(), '点赞档位阈值', LIKE_TIER_MAX_VALUE)
+      if (typeof val === 'string') return { error: val }
+      const color = normalizeHexColor(parts[1]!)
+      if (!color) {
+        return { error: `颜色格式无效「${parts[1]!.trim() || '(空)'}」，请使用 #RGB 或 #RRGGBB` }
+      }
+      return { value: val, color }
+    },
+  })
+  if ('error' in result) return result.error
   return {
-    tiers: parsed.sort((a, b) => a - b),
-    defaultValue,
+    tiers: result.tiers,
+    defaultValue: result.defaultValue ?? 0,
+  }
+}
+
+export function parseTextTiersInput(raw: string): ParsedTextTiers | string {
+  const result = parseTiersInput<{ value: number }>(raw, {
+    emptyError: '字数档位不能为空，格式如 *3000, 10000, 30000',
+    countError: (min, max) => `字数档位数量必须在 ${min} ~ ${max} 之间`,
+    multipleDefaultError: '字数档位最多只能用 * 标记一个默认档位',
+    duplicateError: (val) => `字数档位阈值不能重复：${val}`,
+    parseItem: (token) => {
+      const val = parsePositiveIntToken(token, '字数档位阈值', TEXT_TIER_MAX_VALUE)
+      if (typeof val === 'string') return { error: val }
+      return { value: val }
+    },
+  })
+  if ('error' in result) return result.error
+  return {
+    tiers: result.tiers.map((t) => t.value),
+    defaultValue: result.defaultValue ?? 0,
   }
 }

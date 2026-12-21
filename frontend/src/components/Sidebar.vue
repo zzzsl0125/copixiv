@@ -19,12 +19,13 @@ import {
   Tags,
 } from '@lucide/vue'
 import type { SectionId } from '../config'
-import type { NovelFilters } from '../types'
+import type { NovelFilters, OrderBy } from '../types'
 import type { SourceShelfDef } from '../types/sources'
 import { useNovelQueryState, useNovelShellState, useSystem } from '../composables'
 import { useSources } from '../composables/useSources'
 import { buildLikeFilterOptions, buildTextFilterOptions } from '../lib/filterTiers'
 import { getShelfIcon } from './icons/sourceIcons'
+import SegmentedControl, { type SegmentedOption } from './ui/SegmentedControl.vue'
 import SidebarNavGroup from './ui/SidebarNavGroup.vue'
 import SteppedFilterBar from './ui/SteppedFilterBar.vue'
 
@@ -72,6 +73,17 @@ const isOtherActive = computed(
 
 const minLikeOptions = computed(() => buildLikeFilterOptions(likeTiers.value))
 const minTextOptions = computed(() => buildTextFilterOptions(textTiers.value))
+const sortOptions = computed<readonly SegmentedOption<OrderBy>[]>(() => [
+  { value: 'like', label: '点赞', icon: Heart, testId: 'sort-by-like' },
+  { value: 'id', label: '时间', icon: Clock, testId: 'sort-by-id' },
+  {
+    value: 'random',
+    label: '随机',
+    icon: Shuffle,
+    disabled: isInCollectionView.value,
+    testId: 'sort-by-random',
+  },
+])
 
 const handleSectionClick = (section: SectionId) => {
   void navigateToSection(section)
@@ -312,55 +324,12 @@ const navIconClass = 'mr-3 h-4.5 w-4.5 text-gray-400 group-hover:text-gray-500 s
             </div>
           </div>
 
-          <div
-            class="bg-gray-100/90 p-1 rounded-lg grid grid-cols-3 gap-0.5"
-            role="group"
+          <SegmentedControl
+            :model-value="filters.order_by"
+            :options="sortOptions"
             aria-label="排序方式"
-          >
-            <button
-              type="button"
-              data-testid="sort-by-like"
-              class="inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs transition-all cursor-pointer"
-              :class="
-                filters.order_by === 'like'
-                  ? 'bg-white text-gray-900 shadow-xs font-semibold'
-                  : 'text-gray-600 hover:text-gray-900 font-medium'
-              "
-              @click="handleSortFieldClick('like')"
-            >
-              <Heart class="w-3.5 h-3.5" />
-              <span>点赞</span>
-            </button>
-            <button
-              type="button"
-              data-testid="sort-by-id"
-              class="inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs transition-all cursor-pointer"
-              :class="
-                filters.order_by === 'id'
-                  ? 'bg-white text-gray-900 shadow-xs font-semibold'
-                  : 'text-gray-600 hover:text-gray-900 font-medium'
-              "
-              @click="handleSortFieldClick('id')"
-            >
-              <Clock class="w-3.5 h-3.5" />
-              <span>时间</span>
-            </button>
-            <button
-              type="button"
-              data-testid="sort-by-random"
-              :disabled="isInCollectionView"
-              class="inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-              :class="
-                filters.order_by === 'random'
-                  ? 'bg-white text-gray-900 shadow-xs font-semibold'
-                  : 'text-gray-600 hover:text-gray-900 font-medium'
-              "
-              @click="handleSortFieldClick('random')"
-            >
-              <Shuffle class="w-3.5 h-3.5" />
-              <span>随机</span>
-            </button>
-          </div>
+            @select="handleSortFieldClick($event as 'like' | 'id' | 'random')"
+          />
         </div>
 
         <!-- 筛选（最低点赞优先于最低字数） -->

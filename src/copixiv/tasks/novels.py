@@ -2,7 +2,7 @@
 
 import asyncio
 
-from pydantic import BaseModel, Field, JsonValue, field_validator
+from pydantic import BaseModel, Field, JsonValue
 
 from copixiv.core.models import SOURCE_PIXIV, TaskResult
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
@@ -19,6 +19,7 @@ from copixiv.features.novels.use_cases.discovery import (
 from copixiv.features.system.service import resolve_failed_max_retries
 from copixiv.tasks.executor import TaskContext
 from copixiv.tasks.registry import register
+from copixiv.tasks.schemas import BlankToNoneInt, BlankToNoneStr
 
 
 class NovelFollowArgs(BaseModel):
@@ -74,30 +75,15 @@ class FailedRetryArgs(BaseModel):
         default_factory=list,
         description="兼容参数：指定 Pixiv 小说 ID 列表（留空时忽略）",
     )
-    source: str | None = Field(
+    source: BlankToNoneStr = Field(
         default=None,
         description="仅重试指定书源（如 pixiv / esj；留空表示全部已启用源；自动拉取模式生效）",
     )
-    limit: int | None = Field(
+    limit: BlankToNoneInt = Field(
         default=None,
         ge=1,
         description="自动拉取模式下本轮最多重试条数（留空表示不限）",
     )
-
-    @field_validator("source", mode="before")
-    @classmethod
-    def _blank_source_to_none(cls, value: object) -> object:
-        if isinstance(value, str):
-            stripped = value.strip()
-            return stripped or None
-        return value
-
-    @field_validator("limit", mode="before")
-    @classmethod
-    def _blank_limit_to_none(cls, value: object) -> object:
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
 
 
 async def _failed_retry_timeout_sources(

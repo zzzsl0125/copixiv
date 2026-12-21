@@ -448,10 +448,11 @@ class PixivSourcePlugin(BaseSourcePlugin):
             )
         except (PixivApiError, httpx.HTTPError) as exc:
             latency_ms = max(0, round((time.monotonic() - started) * 1000))
+            detail = str(exc) or type(exc).__name__
             return SourceTestResult(
                 ok=False,
                 latency_ms=latency_ms,
-                message=f"Pixiv 连接失败：{exc}",
+                message=f"Pixiv 连接失败：{detail}",
                 account_summary=first.name,
             )
         finally:

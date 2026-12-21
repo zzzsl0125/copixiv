@@ -3,9 +3,22 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, field_validator
+
+
+def blank_to_none(value: object) -> object:
+    """Coerce blank/whitespace-only strings to ``None`` while stripping non-empty strings."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    return value
+
+
+BlankToNone = BeforeValidator(blank_to_none)
+BlankToNoneInt = Annotated[int | None, BlankToNone]
+BlankToNoneStr = Annotated[str | None, BlankToNone]
 
 # ---------------------------------------------------------------------------
 # Task Management
@@ -117,6 +130,8 @@ class TaskArgumentField(BaseModel):
     default: Any = None
     description: str | None = None
     options: list[TaskArgumentOption] | None = None
+    min_value: float | None = None
+    max_value: float | None = None
 
 
 class TaskMethod(BaseModel):

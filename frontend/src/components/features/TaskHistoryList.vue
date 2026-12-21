@@ -23,13 +23,15 @@ const emit = defineEmits<{
 interface TaskHistoryRow {
   item: TaskHistory
   isExport: boolean
-  argsText: string
-  exportLabel: string
   progressText: string
+  summaryText: string
+  argsText: string
   startTimeText: string
   newNovelsCount: number | null
   newNovelTitles: string[]
 }
+
+const COMPACT_ARRAY_THRESHOLD = 5
 
 const drawerOpen = ref(false)
 const drawerMode = ref<'log' | 'titles'>('log')
@@ -44,18 +46,11 @@ const drawerLogTitle = computed(() =>
 const isExportTask = (item: TaskHistory): boolean =>
   item.task_func === 'batch_export' || item.name === 'batch_export'
 
-const exportLabel = (item: TaskHistory): string => {
-  const args = item.arguments
-  if (!args) return ''
-  const ids = Array.isArray(args.novel_ids) ? args.novel_ids.length : 0
-  const fmt = args.format_mode === 'prefer_epub' ? '优先 epub' : 'txt'
-  return `批量导出 · ${ids} 篇 · ${fmt}`
-}
+const progressText = (item: TaskHistory): string =>
+  typeof item.progress === 'string' && item.progress ? item.progress : ''
 
-const progressText = (item: TaskHistory): string => {
-  if (typeof item.progress === 'string' && item.progress) return item.progress
-  return typeof item.result?.summary === 'string' ? item.result.summary : ''
-}
+const summaryText = (item: TaskHistory): string =>
+  typeof item.result?.summary === 'string' && item.result.summary ? item.result.summary : ''
 
 const newNovelsCount = (item: TaskHistory): number | null =>
   typeof item.result?.new_novels_count === 'number' ? item.result.new_novels_count : null
@@ -65,26 +60,40 @@ const newNovelTitles = (item: TaskHistory): string[] =>
     ? (item.result.new_novel_titles as string[])
     : []
 
-const argsText = (item: TaskHistory): string =>
-  item.arguments ? JSON.stringify(item.arguments) : 'None'
+const formatArgValue = (value: unknown): string => {
+  if (Array.isArray(value)) {
+    return value.length > COMPACT_ARRAY_THRESHOLD
+      ? `[${value.length} 项]`
+      : JSON.stringify(value)
+  }
+  if (value === null) return 'null'
+  if (value === undefined) return 'undefined'
+  if (typeof value === 'string') return value === '' ? '""' : value
+  if (typeof value === 'object') return JSON.stringify(value)
+  return String(value)
+}
+
+const formatArgsText = (args: TaskHistory['arguments']): string => {
+  if (!args || typeof args !== 'object') return ''
+  const entries = Object.entries(args)
+  if (entries.length === 0) return ''
+  return entries.map(([key, val]) => `${key}=${formatArgValue(val)}`).join(', ')
+}
 
 const formatDate = (dateStr?: string | null): string =>
   dateStr ? new Date(dateStr).toLocaleString() : '-'
 
 const rows = computed<TaskHistoryRow[]>(() =>
-  props.history.map((item) => {
-    const isExport = isExportTask(item)
-    return {
-      item,
-      isExport,
-      argsText: isExport ? '' : argsText(item),
-      exportLabel: isExport ? exportLabel(item) : '',
-      progressText: progressText(item),
-      startTimeText: formatDate(item.start_time),
-      newNovelsCount: newNovelsCount(item),
-      newNovelTitles: newNovelTitles(item),
-    }
-  }),
+  props.history.map((item) => ({
+    item,
+    isExport: isExportTask(item),
+    progressText: progressText(item),
+    summaryText: summaryText(item),
+    argsText: formatArgsText(item.arguments),
+    startTimeText: formatDate(item.start_time),
+    newNovelsCount: newNovelsCount(item),
+    newNovelTitles: newNovelTitles(item),
+  })),
 )
 
 const handleDownloadExport = (item: TaskHistory) => {
@@ -139,18 +148,30 @@ const statusIs = (status: string, ...names: string[]) =>
               <div class="min-w-0 flex-1 ml-4 grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-4 items-center">
                 <div class="col-span-1 min-w-0">
                   <p class="text-sm font-medium text-gray-900 truncate">{{ row.item.name }}</p>
-                  <template v-if="row.isExport">
-                    <p class="text-xs text-gray-500 mt-1 truncate">{{ row.exportLabel }}</p>
-                    <p
-                      v-if="statusIs(row.item.status, 'running', 'pending') && row.progressText"
-                      class="text-xs text-blue-600 mt-0.5 truncate"
-                      :title="row.progressText"
-                    >
-                      {{ row.progressText }}
-                    </p>
-                  </template>
-                  <p v-else class="text-xs text-gray-500 mt-1 font-mono truncate max-w-lg" :title="row.argsText">
-                    args: {{ row.argsText }}
+                  <p
+                    v-if="statusIs(row.item.status, 'running', 'pending') && row.progressText"
+                    class="text-xs text-blue-600 mt-1 truncate"
+                    :title="row.progressText"
+                    data-testid="task-progress"
+                  >
+                    {{ row.progressText }}
+                  </p>
+                  <p
+                    v-else-if="row.summaryText"
+                    class="text-xs mt-1 truncate"
+                    :class="statusIs(row.item.status, 'failed') ? 'text-red-600 font-medium' : 'text-gray-600'"
+                    :title="row.summaryText"
+                    data-testid="task-summary"
+                  >
+                    {{ row.summaryText }}
+                  </p>
+                  <p
+                    v-if="row.argsText"
+                    class="text-[11px] text-gray-400 mt-0.5 font-mono truncate max-w-lg"
+                    :title="row.argsText"
+                    data-testid="task-args"
+                  >
+                    {{ row.argsText }}
                   </p>
                 </div>
                 <div class="col-span-1 text-xs text-gray-500 flex flex-col justify-center">

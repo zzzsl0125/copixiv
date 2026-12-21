@@ -1,6 +1,7 @@
-import { computed, toValue, type MaybeRefOrGetter } from 'vue'
+import { computed, toValue, type Component, type MaybeRefOrGetter } from 'vue'
 import { type QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { getApiErrorMessage, queryKeys, sourceApi } from '../api'
+import { getShelfIcon } from '../components/icons/sourceIcons'
 import type {
   SourceConfigUpdate,
   SourceCredential,
@@ -15,6 +16,16 @@ import type {
 export interface SourceBadge {
   label: string
   class: string
+  title: string
+}
+
+export interface SourceMeta {
+  source: string
+  displayName: string
+  badgeLabel: string
+  badgeClass: string
+  icon: Component
+  hideCardBadge: boolean
   title: string
 }
 
@@ -36,6 +47,83 @@ function tryUseQueryClient(): QueryClient | null {
   }
 }
 
+interface ColdLoadSourceDefault {
+  displayName: string
+  badgeLabel: string
+  badgeClass: string
+  iconName: string
+  hideCardBadge: boolean
+}
+
+const COLD_LOAD_SOURCE_DEFAULTS: Record<string, ColdLoadSourceDefault> = {
+  pixiv: {
+    displayName: 'Pixiv',
+    badgeLabel: 'Pixiv',
+    badgeClass: 'bg-blue-100 text-blue-800',
+    iconName: 'pixiv',
+    hideCardBadge: true,
+  },
+  local: {
+    displayName: '本地上传',
+    badgeLabel: '本地',
+    badgeClass: 'bg-amber-100 text-amber-800',
+    iconName: 'hard-drive',
+    hideCardBadge: false,
+  },
+  esj: {
+    displayName: 'ESJZone',
+    badgeLabel: 'ESJ',
+    badgeClass: 'bg-indigo-100 text-indigo-800',
+    iconName: 'book-marked',
+    hideCardBadge: false,
+  },
+}
+
+/**
+ * Resolve complete source display metadata (display name, badge, icon, card visibility)
+ * from loaded source manifests, falling back to cold-load defaults before `/api/sources` settles.
+ */
+export function sourceMetaFor(
+  source: string,
+  items?: readonly SourceItem[],
+): SourceMeta {
+  const matched = items?.find((item) => item.source === source)
+  const fallback = COLD_LOAD_SOURCE_DEFAULTS[source]
+  if (matched) {
+    const m = matched.manifest
+    const displayName = m.display_name
+    return {
+      source,
+      displayName,
+      badgeLabel: m.badge_label || displayName || source.toUpperCase(),
+      badgeClass: m.badge_class || fallback?.badgeClass || 'bg-gray-100 text-gray-700',
+      icon: getShelfIcon(m.shelf?.icon ?? fallback?.iconName ?? null, source),
+      hideCardBadge: !m.badge_label,
+      title: `${displayName}（source=${source}）`,
+    }
+  }
+  if (fallback) {
+    return {
+      source,
+      displayName: fallback.displayName,
+      badgeLabel: fallback.badgeLabel,
+      badgeClass: fallback.badgeClass,
+      icon: getShelfIcon(fallback.iconName, source),
+      hideCardBadge: fallback.hideCardBadge,
+      title: `${fallback.displayName}（source=${source}）`,
+    }
+  }
+  return {
+    source,
+    displayName: source,
+    badgeLabel: source.toUpperCase(),
+    badgeClass: 'bg-gray-100 text-gray-700',
+    icon: getShelfIcon(null, source),
+    hideCardBadge: false,
+    title: `source=${source}`,
+  }
+}
+
 /**
  * Resolve display badge metadata for a novel/entity source from loaded source
  * manifests, falling back to known cold-load defaults before `/api/sources` settles.
@@ -45,34 +133,12 @@ export function sourceBadgeFor(
   items?: readonly SourceItem[],
 ): SourceBadge | null {
   if (!source) return null
-  const matched = items?.find((item) => item.source === source)
-  if (matched) {
-    if (!matched.manifest.badge_label) return null
-    return {
-      label: matched.manifest.badge_label,
-      class: matched.manifest.badge_class || 'bg-gray-100 text-gray-700',
-      title: `${matched.manifest.display_name}（source=${source}）`,
-    }
-  }
-  if (source === 'pixiv') return null
-  if (source === 'local') {
-    return {
-      label: '本地',
-      class: 'bg-amber-100 text-amber-800',
-      title: '本地上传（source=local）',
-    }
-  }
-  if (source === 'esj') {
-    return {
-      label: 'ESJ',
-      class: 'bg-indigo-100 text-indigo-800',
-      title: 'ESJZone（source=esj）',
-    }
-  }
+  const meta = sourceMetaFor(source, items)
+  if (meta.hideCardBadge || !meta.badgeLabel) return null
   return {
-    label: source.toUpperCase(),
-    class: 'bg-gray-100 text-gray-700',
-    title: `source=${source}`,
+    label: meta.badgeLabel,
+    class: meta.badgeClass,
+    title: meta.title,
   }
 }
 
@@ -100,6 +166,7 @@ export function useSources() {
       getSource: (_source: string): SourceItem | undefined => undefined,
       getManifest: (_source: string): SourceManifest | undefined => undefined,
       getBadge: (source: string): SourceBadge | null => sourceBadgeFor(source),
+      getSourceMeta: (source: string): SourceMeta => sourceMetaFor(source),
     }
   }
 
@@ -143,6 +210,9 @@ export function useSources() {
   const getBadge = (source: string): SourceBadge | null =>
     sourceBadgeFor(source, sources.value)
 
+  const getSourceMeta = (source: string): SourceMeta =>
+    sourceMetaFor(source, sources.value)
+
   const updateConfigMutation = useMutation({
     mutationFn: ({ source, body }: { source: string; body: SourceConfigUpdate }) =>
       sourceApi.updateConfig(source, body),
@@ -176,6 +246,7 @@ export function useSources() {
     getSource,
     getManifest,
     getBadge,
+    getSourceMeta,
   }
 }
 

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict
 
 from copixiv.core.models import SOURCE_PIXIV, TaskResult
 from copixiv.features.series.service import run_series_repair
 from copixiv.tasks.executor import TaskContext
 from copixiv.tasks.registry import register
+from copixiv.tasks.schemas import BlankToNoneInt
 
 
 class FixSeriesIndexArgs(BaseModel):
@@ -15,14 +16,7 @@ class FixSeriesIndexArgs(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    max_series: int | None = 200
-
-    @field_validator("max_series", mode="before")
-    @classmethod
-    def _blank_means_unlimited(cls, value: object) -> object:
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
+    max_series: BlankToNoneInt = 200
 
 
 @register(

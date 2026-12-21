@@ -581,6 +581,20 @@ def test_describe_tasks_exposes_source_and_excludes_retired_tasks():
         {"value": 3, "label": "韩轻 (3)"},
     ]
     assert len(esj_args["sort"]["options"]) == 8
+    assert esj_args["pages"]["min_value"] == 1
+    assert esj_args["pages"]["nullable"] is True
+    assert esj_args["pages"]["default"] is None
+    assert "max_value" not in esj_args["pages"]
+    assert esj_args["skip_existing"]["type"] == "boolean"
+    assert esj_args["skip_existing"]["default"] is True
+
+    esj_search_args = {a["name"]: a for a in described["esj_search"]["arguments"]}
+    assert list(esj_search_args)[0] == "query"
+    assert esj_search_args["category"]["default"] == 0
+    assert esj_search_args["pages"]["max_value"] == 20
+
+    retry_args = {a["name"]: a for a in described["failed_retry"]["arguments"]}
+    assert retry_args["limit"]["min_value"] == 1
 
     ranking_args = {a["name"]: a for a in described["novel_ranking"]["arguments"]}
     assert any(o["value"] == "day_r18" for o in ranking_args["mode"]["options"])
@@ -589,6 +603,21 @@ def test_describe_tasks_exposes_source_and_excludes_retired_tasks():
     assert fetch_args["force"]["type"] == "boolean"
     assert fetch_args["force"]["nullable"] is True
     assert fetch_args["force"]["default"] is None
+
+    from copixiv.tasks.maintenance.series import FixSeriesIndexArgs
+    from copixiv.tasks.novels import FailedRetryArgs
+    from copixiv.tasks.sources import EsjBookUpdateArgs, EsjRankingArgs
+
+    assert FailedRetryArgs(source="   ", limit="").source is None
+    assert FailedRetryArgs(source="  esj ", limit="5").model_dump(include={"source", "limit"}) == {
+        "source": "esj",
+        "limit": 5,
+    }
+    assert EsjBookUpdateArgs(limit="   ").limit is None
+    assert EsjRankingArgs(pages="   ").pages is None
+    assert EsjRankingArgs(pages="15").pages == 15
+    assert EsjRankingArgs().skip_existing is True
+    assert FixSeriesIndexArgs(max_series="").max_series is None
 
 
 @pytest.mark.asyncio

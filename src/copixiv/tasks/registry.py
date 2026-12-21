@@ -148,6 +148,25 @@ def _extract_field_options(field_info: FieldInfo, inner: Any) -> list[dict[str, 
     return None
 
 
+def _extract_numeric_bounds(field_info: FieldInfo) -> tuple[float | int | None, float | int | None]:
+    min_value: float | int | None = None
+    max_value: float | int | None = None
+    for meta in field_info.metadata:
+        ge = getattr(meta, "ge", None)
+        if isinstance(ge, (int, float)) and not isinstance(ge, bool):
+            min_value = ge if min_value is None else max(min_value, ge)
+        gt = getattr(meta, "gt", None)
+        if isinstance(gt, (int, float)) and not isinstance(gt, bool):
+            min_value = gt if min_value is None else max(min_value, gt)
+        le = getattr(meta, "le", None)
+        if isinstance(le, (int, float)) and not isinstance(le, bool):
+            max_value = le if max_value is None else min(max_value, le)
+        lt = getattr(meta, "lt", None)
+        if isinstance(lt, (int, float)) and not isinstance(lt, bool):
+            max_value = lt if max_value is None else min(max_value, lt)
+    return min_value, max_value
+
+
 def _describe_args_model(args_model: type[BaseModel]) -> list[dict[str, Any]]:
     """Flatten a Pydantic args model into field descriptors for the UI."""
     fields: list[dict[str, Any]] = []
@@ -166,6 +185,11 @@ def _describe_args_model(args_model: type[BaseModel]) -> list[dict[str, Any]]:
         options = _extract_field_options(field_info, inner)
         if options is not None:
             entry["options"] = options
+        min_value, max_value = _extract_numeric_bounds(field_info)
+        if min_value is not None:
+            entry["min_value"] = min_value
+        if max_value is not None:
+            entry["max_value"] = max_value
         fields.append(entry)
     return fields
 

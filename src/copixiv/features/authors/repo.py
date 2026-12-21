@@ -137,6 +137,30 @@ class SQLAlchemyAuthorRepository:
         )
         return {str(name) for name in self.session.execute(stmt).scalars().all() if name}
 
+    def find_names_with_last_update(
+        self,
+        source: str,
+        author_names: Sequence[str],
+    ) -> set[str]:
+        """Return normalized lowercase author names under *source* that have a recorded ``last_update``."""
+        normalized = list(
+            dict.fromkeys(cleaned for raw in author_names if (cleaned := (raw or "").strip().lower()))
+        )
+        if not normalized:
+            return set()
+        norm_col = func.lower(func.trim(models.Author.author_name))
+        stmt = (
+            _select(norm_col)
+            .where(
+                models.Author.source == source,
+                models.Author.author_name.isnot(None),
+                models.Author.last_update.isnot(None),
+                norm_col.in_(normalized),
+            )
+            .distinct()
+        )
+        return {str(name) for name in self.session.execute(stmt).scalars().all() if name}
+
     def was_any_updated_within(
         self,
         source: str,
@@ -298,12 +322,12 @@ class SQLAlchemyAuthorRepository:
                 grouped.setdefault(str(source), []).append(str(source_key))
         return grouped
 
-    def get_special_follow_esj_targets(self) -> tuple[list[str], list[str]]:
-        """Return ``(author_names, existing_book_keys)`` for specially-followed ESJ authors."""
+    def get_special_follow_targets(self, source: str) -> tuple[list[str], list[str]]:
+        """Return ``(author_names, existing_book_keys)`` for specially-followed authors of *source*."""
         author_rows = self.session.execute(
             _select(models.Author.author_id, models.Author.author_name)
             .where(
-                models.Author.source == SOURCE_ESJ,
+                models.Author.source == source,
                 models.Author.is_special_follow == True,
             )
             .order_by(models.Author.author_id.asc())
@@ -327,7 +351,7 @@ class SQLAlchemyAuthorRepository:
             self.session.execute(
                 _select(models.Series.source_key)
                 .where(
-                    models.Series.source == SOURCE_ESJ,
+                    models.Series.source == source,
                     models.Series.author_id.in_(author_ids),
                 )
                 .order_by(models.Series.series_id.desc())
@@ -342,6 +366,10 @@ class SQLAlchemyAuthorRepository:
                 book_keys.append(cleaned_key)
 
         return author_names, book_keys
+
+    def get_special_follow_esj_targets(self) -> tuple[list[str], list[str]]:
+        """Backward-compatible alias delegating to :meth:`get_special_follow_targets` for ESJ."""
+        return self.get_special_follow_targets(SOURCE_ESJ)
 
     def toggle_special_follow(self, author_id: int) -> None:
         result = self.session.execute(

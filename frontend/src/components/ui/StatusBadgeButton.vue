@@ -3,9 +3,9 @@
     type="button"
     @click="$emit('click', $event)"
     :class="computedClasses"
-    class="px-3 py-1 inline-flex items-center text-xs leading-5 font-semibold rounded-full border transition-colors hover:shadow-sm"
+    class="px-3 py-1 inline-flex items-center text-xs leading-5 font-semibold rounded-full border transition-colors hover:shadow-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
   >
-    <span><slot></slot></span>
+    <slot />
   </button>
 </template>
 

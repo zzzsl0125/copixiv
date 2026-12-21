@@ -97,14 +97,15 @@ describe('Phase 5 UI components', () => {
     })
 
     const wrapper = mount(Host)
-    const modeSelect = wrapper.get('select[aria-label="执行频率模式"]')
-    expect((modeSelect.element as HTMLSelectElement).value).toBe('custom')
+    const modeGroup = wrapper.get('[role="radiogroup"][aria-label="执行频率模式"]')
+    const customRadio = modeGroup.get('[role="radio"][value="custom"]')
+    expect(customRadio.attributes('aria-checked')).toBe('true')
 
     const preview = wrapper.get('[data-testid="cron-preview"]')
     expect(preview.text()).not.toContain('NaN')
     expect(preview.text()).toContain('调度预览：')
 
-    await modeSelect.setValue('daily')
+    await wrapper.get('[data-testid="cron-mode-opt-daily"]').trigger('click')
     await wrapper.get('input[aria-label="小时"]').setValue('8')
     await wrapper.get('input[aria-label="分钟"]').setValue('30')
     await nextTick()

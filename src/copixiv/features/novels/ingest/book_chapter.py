@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import select
 
 from copixiv.core.draft import NovelDraft, build_novel
-from copixiv.core.exceptions import NotFoundError, ValidationError
+from copixiv.core.exceptions import NotFoundError, SourceChallengeError, ValidationError
 from copixiv.core.models import EpubStatus
 from copixiv.core.sources import (
     ExternalBookOutline,
@@ -38,7 +38,6 @@ from copixiv.features.sources.entity_resolver import EntityResolver, lock_local_
 from copixiv.features.system.service import resolve_failed_max_retries
 from copixiv.features.tags.resolver import TagAliasResolver
 from copixiv.log import logger
-from copixiv.sources.esj.client import EsjChallengeError
 from copixiv.sources.registry import SourceRegistry
 
 if TYPE_CHECKING:
@@ -457,7 +456,7 @@ class BookChapterIngestor:
         persisted_count = 0
         metadata_applied = False
         sticky_book_author: tuple[str, str] | None = None
-        aborted_challenge: EsjChallengeError | None = None
+        aborted_challenge: SourceChallengeError | None = None
         last_progress_at = time.monotonic()
 
         if on_progress is not None and total_to_fetch > 0:
@@ -508,7 +507,7 @@ class BookChapterIngestor:
                 )
             except asyncio.CancelledError:
                 raise
-            except EsjChallengeError as exc:
+            except SourceChallengeError as exc:
                 logger.warning(f"抓取 {source} 书本 {book_key} 时触发站点验证，中止剩余章节: {exc}")
                 aborted_challenge = exc
                 break
@@ -607,7 +606,7 @@ class BookChapterIngestor:
             outline = await plugin.fetch_book_outline(clean_book, runtime, creds)
         except asyncio.CancelledError:
             raise
-        except EsjChallengeError:
+        except SourceChallengeError:
             raise
         except Exception as exc:
             reason = str(exc) or type(exc).__name__
@@ -652,7 +651,7 @@ class BookChapterIngestor:
             )
         except asyncio.CancelledError:
             raise
-        except EsjChallengeError:
+        except SourceChallengeError:
             raise
         except Exception as exc:
             reason = str(exc) or type(exc).__name__
@@ -929,7 +928,7 @@ class BookChapterIngestor:
                     batch_size=effective_batch_size,
                     on_progress=on_progress,
                 )
-            except EsjChallengeError:
+            except SourceChallengeError:
                 raise
             except Exception as exc:
                 reason = str(exc) or type(exc).__name__
@@ -945,7 +944,7 @@ class BookChapterIngestor:
             all_rewritten_ids.update(out.rewritten_ids)
             total_new_count += out.new_count
 
-        aborted_challenge: EsjChallengeError | None = None
+        aborted_challenge: SourceChallengeError | None = None
         total_retry_chapters = sum(len(g) for g in grouped_chapters.values())
         processed_chapters = 0
         persisted_chapters = 0
@@ -960,7 +959,7 @@ class BookChapterIngestor:
                 outline = await plugin.fetch_book_outline(book_id, runtime, creds)
             except asyncio.CancelledError:
                 raise
-            except EsjChallengeError as exc:
+            except SourceChallengeError as exc:
                 aborted_challenge = exc
                 break
             except Exception as exc:
@@ -1052,7 +1051,7 @@ class BookChapterIngestor:
                     )
                 except asyncio.CancelledError:
                     raise
-                except EsjChallengeError as exc:
+                except SourceChallengeError as exc:
                     aborted_challenge = exc
                     break
                 except Exception as exc:

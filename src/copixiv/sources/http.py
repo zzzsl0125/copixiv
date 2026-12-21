@@ -14,6 +14,7 @@ from copixiv.core.sources import ProxyMode, normalize_proxy_url
 from copixiv.storage.image_downloader import ImageDownloader
 
 _DEFAULT_LIMITS = httpx.Limits(max_connections=32, max_keepalive_connections=16)
+_IMAGE_LIMITS = httpx.Limits(max_connections=16, max_keepalive_connections=8)
 
 
 def _make_cookie_stripping_hooks(client_ref: list[httpx.AsyncClient]) -> dict[str, list[Any]]:
@@ -33,6 +34,26 @@ def _make_cookie_stripping_hooks(client_ref: list[httpx.AsyncClient]) -> dict[st
     }
 
 
+def _build_async_client(
+    *,
+    proxy: str | None,
+    timeout: float,
+    limits: httpx.Limits,
+    strip_cookies: bool = False,
+) -> httpx.AsyncClient:
+    client_ref: list[httpx.AsyncClient] = []
+    event_hooks = _make_cookie_stripping_hooks(client_ref) if strip_cookies else None
+    client = httpx.AsyncClient(
+        proxy=proxy,
+        timeout=timeout,
+        limits=limits,
+        event_hooks=event_hooks,
+        trust_env=False,
+    )
+    client_ref.append(client)
+    return client
+
+
 @dataclass(frozen=True)
 class _SourceHttpSpec:
     proxy: str | None
@@ -45,6 +66,7 @@ class _SourceHttpSpec:
 class _SourceHttpEntry:
     spec: _SourceHttpSpec
     client: httpx.AsyncClient
+    image_client: httpx.AsyncClient
     image_downloader: ImageDownloader
 
 
@@ -66,7 +88,7 @@ class SourceHttpManager:
             return self._global_proxy_url
 
     def _new_global_client_locked(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
+        return _build_async_client(
             proxy=self._global_proxy_url,
             timeout=self._timeout,
             limits=_DEFAULT_LIMITS,
@@ -128,29 +150,33 @@ class SourceHttpManager:
         if existing is not None and existing.spec == spec:
             return existing.client
 
-        client_ref: list[httpx.AsyncClient] = []
-        event_hooks = _make_cookie_stripping_hooks(client_ref) if strip_cookies else None
-        client = httpx.AsyncClient(
+        client = _build_async_client(
             proxy=effective_proxy,
             timeout=effective_timeout,
             limits=_DEFAULT_LIMITS,
-            event_hooks=event_hooks,
+            strip_cookies=strip_cookies,
         )
-        client_ref.append(client)
+        image_client = _build_async_client(
+            proxy=effective_proxy,
+            timeout=effective_timeout,
+            limits=_IMAGE_LIMITS,
+            strip_cookies=True,
+        )
 
         downloader = ImageDownloader(
-            http_client=client,
+            http_client=image_client,
             max_concurrency=4,
             default_headers=dict(normalized_headers) if normalized_headers else None,
         )
         self._entries[source] = _SourceHttpEntry(
             spec=spec,
             client=client,
+            image_client=image_client,
             image_downloader=downloader,
         )
         if existing is not None:
             with self._lock:
-                self._retired.append(existing.client)
+                self._retired.extend((existing.client, existing.image_client))
         return client
 
     def get_client(self, source: str) -> httpx.AsyncClient:
@@ -198,6 +224,8 @@ class SourceHttpManager:
         for entry in entries:
             with contextlib.suppress(Exception):
                 await entry.client.aclose()
+            with contextlib.suppress(Exception):
+                await entry.image_client.aclose()
 
 
 __all__ = ["SourceHttpManager"]

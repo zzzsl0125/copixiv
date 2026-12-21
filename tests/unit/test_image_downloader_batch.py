@@ -132,6 +132,26 @@ async def test_image_downloader_async_respx_retries_corrupt_and_permanent_404(
             )
             assert encoded_target.read_bytes() == png_bytes
 
+        # Unsupported protocol URLs (e.g. blob:) fail permanently on 1 attempt without sleeping/retrying
+        sleep_calls = 0
+
+        async def _counting_sleep(_sec: float) -> None:
+            nonlocal sleep_calls
+            sleep_calls += 1
+
+        monkeypatch.setattr("copixiv.storage.image_downloader.asyncio.sleep", _counting_sleep)
+        blob_target = tmp_path / "0000" / "10_u_5.png"
+        assert (
+            await downloader.download_image(
+                "blob:https://www.esjzone.one/9c0c610d-fa91-488e-b64a-c585c6936f02",
+                blob_target,
+                root=tmp_path,
+            )
+            is False
+        )
+        assert sleep_calls == 0
+        assert not blob_target.exists()
+
 
 @pytest.mark.asyncio
 async def test_asset_batches_isolate_overlapping_and_disjoint_novels_without_rescan(

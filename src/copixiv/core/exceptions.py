@@ -35,3 +35,7 @@ class NovelNotFoundError(NotFoundError):
 
 class ValidationError(DomainError):
     """Input validation failed."""
+
+
+class SourceChallengeError(DomainError):
+    """Raised when an upstream source blocks requests behind Cloudflare, Turnstile, or WAF."""

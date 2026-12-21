@@ -52,7 +52,16 @@ _CHALLENGE_STRONG_MARKERS = (
     "cf-challenge-running",
     "attention required! | cloudflare",
 )
-_ESJ_PAGE_MARKERS = ("book-detail", "forum-content", "chapterlist")
+_CHALLENGE_TITLE_RE = re.compile(
+    r"<title[^>]*>\s*(?:just a moment(?:\.\.\.|…)?|attention required!\s*\|\s*cloudflare)\s*</title>",
+    re.IGNORECASE,
+)
+_ESJ_CONTENT_DOM_RE = re.compile(
+    r"""(?:class\s*=\s*["'][^"']*\b(?:book-detail|forum-content)\b|id\s*=\s*["']chapterlist["'])""",
+    re.IGNORECASE,
+)
+_ESJ_LIST_CARD_TITLE_RE = re.compile(r"""class\s*=\s*["'][^"']*\bcard-title\b""", re.IGNORECASE)
+_ESJ_LIST_CARD_AUTHOR_RE = re.compile(r"""class\s*=\s*["'][^"']*\bcard-author\b""", re.IGNORECASE)
 _PASSWORD_MARKERS = ("btn-send-pw", "內文目前施工中", "内文目前施工中")
 
 _VOID_TAGS = frozenset(
@@ -219,19 +228,24 @@ def build_esj_author_key(
     return f"name:{clean_name}"
 
 
+def _has_esj_content_markers(html: str) -> bool:
+    if _ESJ_CONTENT_DOM_RE.search(html):
+        return True
+    return bool(_ESJ_LIST_CARD_TITLE_RE.search(html) and _ESJ_LIST_CARD_AUTHOR_RE.search(html))
+
+
 def is_challenge_html(html: str) -> bool:
     """Detect Cloudflare Turnstile / JS challenge / WAF interstitial pages."""
     if not html:
         return False
+    if _CHALLENGE_TITLE_RE.search(html):
+        return True
+    if _has_esj_content_markers(html):
+        return False
     lowered = html.lower()
     if any(marker in lowered for marker in _CHALLENGE_STRONG_MARKERS):
         return True
-    if "just a moment" in lowered:
-        if "<title>just a moment" in lowered:
-            return True
-        if not any(page_marker in lowered for page_marker in _ESJ_PAGE_MARKERS):
-            return True
-    return False
+    return "just a moment" in lowered
 
 
 def is_password_challenge_html(html: str) -> bool:
@@ -291,15 +305,15 @@ def _attrs_dict(attrs: list[tuple[str, str | None]]) -> dict[str, str]:
     return {k.lower(): (v if v is not None else "") for k, v in attrs}
 
 
-def _pick_image_url(attrs: dict[str, str]) -> str | None:
+def _pick_image_url(attrs: dict[str, str], base_url: str) -> str | None:
     for key in ("data-src", "data-original", "src"):
         candidate = attrs.get(key, "").strip()
         if not candidate:
             continue
-        lowered = candidate.lower()
-        if lowered.startswith(("data:", "javascript:")):
-            continue
-        return candidate
+        resolved = urljoin(base_url, candidate)
+        parsed = urlparse(resolved)
+        if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+            return resolved
     return None
 
 
@@ -381,9 +395,9 @@ class _BookOutlineHTMLParser(HTMLParser):
 
         if tag == "img":
             if self._gallery_depth > 0 and self.cover_url is None:
-                raw_img = _pick_image_url(attr_map)
-                if raw_img is not None:
-                    self.cover_url = urljoin(self._base_url, raw_img)
+                cover_url = _pick_image_url(attr_map, self._base_url)
+                if cover_url is not None:
+                    self.cover_url = cover_url
             return
 
         if tag in _VOID_TAGS:
@@ -646,11 +660,11 @@ class _ChapterHTMLParser(HTMLParser):
                 elif tag == "hr":
                     self._body_parts.append("\n\n")
                 elif tag == "img":
-                    raw_src = _pick_image_url(attr_map)
-                    if raw_src is not None:
+                    img_url = _pick_image_url(attr_map, self._image_base_url)
+                    if img_url is not None:
                         self._image_counter += 1
                         key = str(self._image_counter)
-                        self.images[key] = urljoin(self._image_base_url, raw_src)
+                        self.images[key] = img_url
                         self._body_parts.append(f"[uploadedimage:{key}]")
             return
 

@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { Bell, BellOff, Edit, Play, Square, Trash2, Zap } from '@lucide/vue'
 import DraggableTable, { type TableColumn } from './DraggableTable.vue'
+import SourceBadge from '../ui/SourceBadge.vue'
+import StatusBadgeButton from '../ui/StatusBadgeButton.vue'
 import { formatCronZh } from '../../lib/cron'
 import type { ScheduledTask } from '../../types'
 
@@ -28,36 +31,15 @@ const columns: TableColumn[] = [
   { key: 'actions', label: '操作', align: 'right' },
 ]
 
-const pillButtonClass = (active: boolean) => [
-  'px-3 py-1 inline-flex items-center text-xs leading-5 font-semibold rounded-full border transition-colors cursor-pointer',
-  active
-    ? 'bg-green-100 text-green-800 border-green-200'
-    : 'bg-gray-100 text-gray-800 border-gray-200',
-]
-
 const isRunning = (task: ScheduledTask) => props.runningIds?.has(task.id) ?? false
 
-const SOURCE_LABELS: Record<string, string> = {
-  pixiv: 'Pixiv',
-  esj: 'ESJZone',
-  local: '本地',
-}
-
-const methodScopeBadge = (taskName: string): { label: string; classes: string } | null => {
-  const map = props.methodSourceMap
-  if (!map || map.size === 0) return null
-  if (!map.has(taskName)) {
-    return { label: '已移除', classes: 'bg-amber-50 text-amber-700 border-amber-200' }
-  }
-  const src = map.get(taskName)
-  if (!src) {
-    return { label: '通用', classes: 'bg-gray-100 text-gray-700 border-gray-200' }
-  }
-  return {
-    label: SOURCE_LABELS[src] ?? src.toUpperCase(),
-    classes: 'bg-blue-50 text-blue-700 border-blue-200',
-  }
-}
+const hasMethodCatalog = computed(
+  () => Boolean(props.methodSourceMap && props.methodSourceMap.size > 0),
+)
+const isRemovedMethod = (taskName: string): boolean =>
+  hasMethodCatalog.value && !props.methodSourceMap!.has(taskName)
+const taskSourceScope = (taskName: string): string | null =>
+  props.methodSourceMap?.get(taskName) ?? null
 </script>
 
 <template>
@@ -73,13 +55,27 @@ const methodScopeBadge = (taskName: string): { label: string; classes: string } 
         <div class="text-sm font-medium text-gray-900">{{ task.name }}</div>
         <div class="flex items-center gap-2 mt-1">
           <span class="text-xs text-gray-500 font-mono">{{ task.task }}</span>
-          <span
-            v-if="methodScopeBadge(task.task)"
-            :class="methodScopeBadge(task.task)!.classes"
-            class="px-1.5 py-0.5 text-[11px] leading-none font-medium rounded border"
-          >
-            {{ methodScopeBadge(task.task)!.label }}
-          </span>
+          <template v-if="hasMethodCatalog">
+            <span
+              v-if="isRemovedMethod(task.task)"
+              class="px-1.5 py-0.5 text-[11px] leading-none font-medium rounded border bg-amber-50 text-amber-700 border-amber-200"
+            >
+              已移除
+            </span>
+            <SourceBadge
+              v-else-if="taskSourceScope(task.task)"
+              :source="taskSourceScope(task.task)!"
+              variant="list"
+              use-display-name
+              suffix="专用"
+            />
+            <span
+              v-else
+              class="px-1.5 py-0.5 text-[11px] leading-none font-medium rounded border bg-gray-100 text-gray-700 border-gray-200"
+            >
+              通用
+            </span>
+          </template>
         </div>
       </template>
       <template #cron="{ item: task }">
@@ -88,27 +84,22 @@ const methodScopeBadge = (taskName: string): { label: string; classes: string } 
         </div>
       </template>
       <template #status="{ item: task }">
-        <button
-          type="button"
-          @click="emit('toggle', task)"
-          :class="pillButtonClass(task.is_enabled)"
-        >
-          <span v-if="task.is_enabled" class="flex items-center"><Play class="w-3 h-3 mr-1" /> 已启用</span>
-          <span v-else class="flex items-center"><Square class="w-3 h-3 mr-1" /> 已停用</span>
-        </button>
+        <StatusBadgeButton :active="task.is_enabled" @click="emit('toggle', task)">
+          <template v-if="task.is_enabled"><Play class="w-3 h-3 mr-1" /> 已启用</template>
+          <template v-else><Square class="w-3 h-3 mr-1" /> 已停用</template>
+        </StatusBadgeButton>
       </template>
       <template #notify="{ item: task }">
-        <button
-          type="button"
+        <StatusBadgeButton
+          :active="task.notify"
           data-testid="toggle-task-notify"
           :aria-label="task.notify ? '关闭该任务通知' : '开启该任务通知'"
           :title="task.notify ? '完成后发送通知' : '完成后不发送通知'"
-          :class="pillButtonClass(task.notify)"
           @click="emit('toggle-notify', task)"
         >
-          <span v-if="task.notify" class="flex items-center"><Bell class="w-3 h-3 mr-1" /> 通知</span>
-          <span v-else class="flex items-center"><BellOff class="w-3 h-3 mr-1" /> 不通知</span>
-        </button>
+          <template v-if="task.notify"><Bell class="w-3 h-3 mr-1" /> 通知</template>
+          <template v-else><BellOff class="w-3 h-3 mr-1" /> 不通知</template>
+        </StatusBadgeButton>
       </template>
       <template #actions="{ item: task }">
         <div class="flex items-center justify-end space-x-2">

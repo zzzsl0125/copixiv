@@ -275,7 +275,7 @@ class TelegramNotifier:
         except Exception as exc:
             logger.error(
                 "Failed to send Telegram message: {}",
-                str(exc).replace(self._token, "***") if self._token else str(exc),
+                self._redact(str(exc) or type(exc).__name__),
             )
 
     async def _send_document(
@@ -305,7 +305,7 @@ class TelegramNotifier:
         except Exception as exc:
             logger.error(
                 "Failed to send Telegram document: {}",
-                str(exc).replace(self._token, "***") if self._token else str(exc),
+                self._redact(str(exc) or type(exc).__name__),
             )
 
     def _redact(self, message: str) -> str:

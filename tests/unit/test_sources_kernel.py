@@ -411,13 +411,14 @@ async def test_source_http_manager_configure_source_reuse_and_retirement():
         assert manager._retired == []
         assert manager.get_client("pixiv") is c1
         downloader = manager.get_image_downloader("pixiv")
-        assert downloader._http_client is c1
+        img_c1 = downloader._http_client
+        assert img_c1 is not c1
         assert downloader._default_headers == {
             "Referer": "https://www.pixiv.net/",
             "User-Agent": "PixivTest",
         }
 
-        # Changing proxy_mode retires old client and swaps in a new one.
+        # Changing proxy_mode retires old client + image_client and swaps in new ones.
         c3 = manager.configure_source(
             "pixiv",
             proxy_mode="direct",
@@ -426,7 +427,9 @@ async def test_source_http_manager_configure_source_reuse_and_retirement():
             timeout=20.0,
         )
         assert c3 is not c1
-        assert manager._retired == [c1]
+        img_c3 = manager.get_image_downloader("pixiv")._http_client
+        assert img_c3 is not img_c1
+        assert manager._retired == [c1, img_c1]
 
         # Changing proxy_url (when proxy_mode="custom") swaps.
         c4 = manager.configure_source(
@@ -437,6 +440,7 @@ async def test_source_http_manager_configure_source_reuse_and_retirement():
             image_headers={"Referer": "https://www.pixiv.net/", "User-Agent": "PixivTest"},
             timeout=20.0,
         )
+        img_c4 = manager.get_image_downloader("pixiv")._http_client
         c5 = manager.configure_source(
             "pixiv",
             proxy_mode="custom",
@@ -445,9 +449,10 @@ async def test_source_http_manager_configure_source_reuse_and_retirement():
             image_headers={"Referer": "https://www.pixiv.net/", "User-Agent": "PixivTest"},
             timeout=20.0,
         )
+        img_c5 = manager.get_image_downloader("pixiv")._http_client
         assert c4 is not c3
         assert c5 is not c4
-        assert manager._retired == [c1, c3, c4]
+        assert manager._retired == [c1, img_c1, c3, img_c3, c4, img_c4]
 
         # Changing strip_cookies swaps.
         c6 = manager.configure_source(
@@ -458,6 +463,7 @@ async def test_source_http_manager_configure_source_reuse_and_retirement():
             image_headers={"Referer": "https://www.pixiv.net/", "User-Agent": "PixivTest"},
             timeout=20.0,
         )
+        img_c6 = manager.get_image_downloader("pixiv")._http_client
         assert c6 is not c5
 
         # Changing image_headers swaps.
@@ -469,6 +475,7 @@ async def test_source_http_manager_configure_source_reuse_and_retirement():
             image_headers={"Referer": "https://other.example/"},
             timeout=20.0,
         )
+        img_c7 = manager.get_image_downloader("pixiv")._http_client
         assert c7 is not c6
 
         # Changing timeout swaps.
@@ -481,8 +488,23 @@ async def test_source_http_manager_configure_source_reuse_and_retirement():
             timeout=45.0,
         )
         assert c8 is not c7
-        assert manager._retired == [c1, c3, c4, c5, c6, c7]
-        assert manager.get_image_downloader("pixiv")._http_client is c8
+        assert manager._retired == [
+            c1,
+            img_c1,
+            c3,
+            img_c3,
+            c4,
+            img_c4,
+            c5,
+            img_c5,
+            c6,
+            img_c6,
+            c7,
+            img_c7,
+        ]
+        img_c8 = manager.get_image_downloader("pixiv")._http_client
+        assert img_c8 is not c8
+        assert img_c8 is not img_c7
     finally:
         await manager.aclose()
 
@@ -529,26 +551,31 @@ async def test_source_http_manager_strip_cookies_and_lifecycle_closing():
         assert seen_headers[1]["cookie"] == "jar_cookie=jar_val"
         assert dict(normal.cookies) == {"jar_cookie": "jar_val", "sid": "abc123", "prefs": "dark"}
 
-        # Retire one client while keeping active clients open.
+        # Retire one client (+ its image_client) while keeping active clients open.
         retired_client = stripped
+        retired_image_client = manager.get_image_downloader("stripped")._http_client
         active_swapped = manager.configure_source("stripped", strip_cookies=False)
-        assert manager._retired == [retired_client]
+        active_swapped_image = manager.get_image_downloader("stripped")._http_client
+        assert manager._retired == [retired_client, retired_image_client]
         assert not retired_client.is_closed
+        assert not retired_image_client.is_closed
         assert not active_swapped.is_closed
         assert not normal.is_closed
 
         await manager.aclose_retired()
         assert retired_client.is_closed is True
+        assert retired_image_client.is_closed is True
         assert manager._retired == []
         assert active_swapped.is_closed is False
         assert normal.is_closed is False
 
         # Retire another client, then verify aclose() closes both retired and active clients.
         active_newest = manager.configure_source("stripped", strip_cookies=True)
-        assert manager._retired == [active_swapped]
+        assert manager._retired == [active_swapped, active_swapped_image]
 
         await manager.aclose()
         assert active_swapped.is_closed is True
+        assert active_swapped_image.is_closed is True
         assert active_newest.is_closed is True
         assert normal.is_closed is True
         assert manager._retired == []
@@ -682,6 +709,7 @@ async def test_pixiv_source_plugin_on_reload_updates_pool_and_client():
     http_manager = SourceHttpManager(global_proxy_url="127.0.0.1:7890")
     try:
         initial_client = http_manager.get_client(SOURCE_PIXIV)
+        initial_image_client = http_manager.get_image_downloader(SOURCE_PIXIV)._http_client
         pool = AccountPool(http_client=initial_client, min_interval=2.0, cooling_duration=120.0)
         client = PixivClient(account_pool=pool, max_concurrency=5)
         plugin = PixivSourcePlugin(http_manager=http_manager, account_pool=pool, client=client)
@@ -709,7 +737,7 @@ async def test_pixiv_source_plugin_on_reload_updates_pool_and_client():
 
         reloaded_http = http_manager.get_client(SOURCE_PIXIV)
         assert reloaded_http is not initial_client
-        assert http_manager._retired == [initial_client]
+        assert http_manager._retired == [initial_client, initial_image_client]
         assert http_manager._entries[SOURCE_PIXIV].spec.proxy == "http://127.0.0.1:1080"
         assert http_manager._entries[SOURCE_PIXIV].spec.strip_cookies is True
         assert http_manager.get_image_downloader(SOURCE_PIXIV)._default_headers == PIXIV_IMAGE_HEADERS

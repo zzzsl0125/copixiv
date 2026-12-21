@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
-from pydantic import BaseModel, Field, JsonValue, field_validator
+from pydantic import BaseModel, Field
 
 from copixiv.core.exceptions import ValidationError
 from copixiv.core.models import SOURCE_ESJ, SOURCE_PIXIV, TaskResult
@@ -18,18 +18,19 @@ from copixiv.features.novels.use_cases.esj_discovery import (
 )
 from copixiv.features.novels.use_cases.series_actions import ingest_pixiv_series
 from copixiv.log import logger
-from copixiv.sources.esj.client import EsjChallengeError
+from copixiv.sources.esj.client import ESJ_CATEGORY_OPTIONS, ESJ_SORT_OPTIONS, EsjChallengeError
 from copixiv.sources.local import LocalSourcePlugin
 from copixiv.sources.pixiv import PixivSourcePlugin
 from copixiv.sources.registry import SourceRegistry
 from copixiv.tasks.executor import TaskContext
 from copixiv.tasks.registry import register
+from copixiv.tasks.schemas import BlankToNoneInt, BlankToNoneStr
 
 
 class SourceFetchArgs(BaseModel):
     """Arguments for the ``source_fetch`` background task."""
 
-    source: str | None = None
+    source: BlankToNoneStr = None
     refs: list[str] = Field(default_factory=list)
     force: bool | None = Field(
         default=None,
@@ -277,73 +278,24 @@ async def source_fetch(args: SourceFetchArgs, ctx: TaskContext) -> TaskResult:
     )
 
 
-_ESJ_CATEGORY_OPTIONS: tuple[JsonValue, ...] = (
-    {"value": 0, "label": "全部 (0)"},
-    {"value": 1, "label": "日轻 (1)"},
-    {"value": 2, "label": "原创 (2)"},
-    {"value": 3, "label": "韩轻 (3)"},
-)
-
-_ESJ_SORT_OPTIONS: tuple[JsonValue, ...] = (
-    {"value": 7, "label": "最多收藏 (7)"},
-    {"value": 1, "label": "最新更新 (1)"},
-    {"value": 8, "label": "最多字数 (8)"},
-    {"value": 3, "label": "最高评分 (3)"},
-    {"value": 4, "label": "最多观看 (4)"},
-    {"value": 5, "label": "最多文章 (5)"},
-    {"value": 6, "label": "最多讨论 (6)"},
-    {"value": 2, "label": "最新上架 (2)"},
-)
-
-
-class EsjRankingArgs(BaseModel):
-    """Arguments for the ``esj_ranking`` background task."""
+class EsjDiscoveryArgsBase(BaseModel):
+    """Shared filter and expansion arguments for ESJZone discovery tasks."""
 
     category: int = Field(
         default=2,
         ge=0,
         le=3,
         description="ESJ 分类",
-        json_schema_extra={"options": list(_ESJ_CATEGORY_OPTIONS)},
-    )
-    sort: int = Field(
-        default=7,
-        ge=1,
-        le=8,
-        description="排序方式（推荐最多收藏）",
-        json_schema_extra={"options": list(_ESJ_SORT_OPTIONS)},
-    )
-    pages: int = Field(default=2, ge=1, le=20, description="最多抓取列表页数（每页 40 本）")
-    min_like: int = Field(default=0, ge=0, description="最低收藏筛选阈值（sort=7 时低于此值提前停止翻页）")
-    min_words: int = Field(default=0, ge=0, description="最低字数筛选阈值")
-    r18_only: bool = Field(default=False, description="是否仅筛选 18+ 书籍")
-    expand_authors: bool = Field(
-        default=True,
-        description="是否以达标书籍的作者为单位抓取其全部作品",
-    )
-    max_books: int = Field(default=30, ge=1, le=200, description="单次任务最多抓取书籍本数上限")
-    force: bool = Field(default=False, description="是否强制重抓已存在章节并忽略作者冷却期")
-
-
-class EsjSearchArgs(BaseModel):
-    """Arguments for the ``esj_search`` background task."""
-
-    query: str = Field(..., min_length=1, description="ESJ 搜索标签或关键词")
-    category: int = Field(
-        default=0,
-        ge=0,
-        le=3,
-        description="ESJ 分类",
-        json_schema_extra={"options": list(_ESJ_CATEGORY_OPTIONS)},
+        json_schema_extra={"options": list(ESJ_CATEGORY_OPTIONS)},
     )
     sort: int = Field(
         default=7,
         ge=1,
         le=8,
         description="排序方式（推荐最多收藏 / 最新更新）",
-        json_schema_extra={"options": list(_ESJ_SORT_OPTIONS)},
+        json_schema_extra={"options": list(ESJ_SORT_OPTIONS)},
     )
-    pages: int = Field(default=2, ge=1, le=20, description="最多抓取结果页数（每页 40 本）")
+    pages: int = Field(default=2, ge=1, le=20, description="最多抓取列表页数（每页 40 本）")
     min_like: int = Field(default=0, ge=0, description="最低收藏筛选阈值")
     min_words: int = Field(default=0, ge=0, description="最低字数筛选阈值")
     r18_only: bool = Field(default=False, description="是否仅筛选 18+ 书籍")
@@ -353,6 +305,49 @@ class EsjSearchArgs(BaseModel):
     )
     max_books: int = Field(default=30, ge=1, le=200, description="单次任务最多抓取书籍本数上限")
     force: bool = Field(default=False, description="是否强制重抓已存在章节并忽略作者冷却期")
+
+
+class _EsjQueryArg(BaseModel):
+    query: str = Field(..., min_length=1, description="ESJ 搜索标签或关键词")
+
+
+class EsjRankingArgs(EsjDiscoveryArgsBase):
+    """Arguments for the ``esj_ranking`` background task."""
+
+    sort: int = Field(
+        default=7,
+        ge=1,
+        le=8,
+        description="排序方式（推荐最多收藏）",
+        json_schema_extra={"options": list(ESJ_SORT_OPTIONS)},
+    )
+    pages: BlankToNoneInt = Field(  # type: ignore[assignment]
+        default=None,
+        ge=1,
+        description="最多翻阅列表页数（每页 40 本；留空不限，凑满 max_books、触达阈值或榜尾即停）",
+    )
+    min_like: int = Field(
+        default=0,
+        ge=0,
+        description="最低收藏筛选阈值（sort=7 时低于此值提前停止翻页）",
+    )
+    skip_existing: bool = Field(
+        default=True,
+        description="是否跳过本地书库中已入库的书籍（不占 max_books 配额；开启 force 时不跳过）",
+    )
+
+
+class EsjSearchArgs(EsjDiscoveryArgsBase, _EsjQueryArg):
+    """Arguments for the ``esj_search`` background task."""
+
+    category: int = Field(
+        default=0,
+        ge=0,
+        le=3,
+        description="ESJ 分类",
+        json_schema_extra={"options": list(ESJ_CATEGORY_OPTIONS)},
+    )
+    pages: int = Field(default=2, ge=1, le=20, description="最多抓取结果页数（每页 40 本）")
 
 
 class EsjAuthorFetchArgs(BaseModel):
@@ -367,15 +362,8 @@ class EsjBookUpdateArgs(BaseModel):
     """Arguments for the ``esj_book_update`` background task."""
 
     only_favourites: bool = Field(default=False, description="是否仅检查含已收藏章节的 ESJ 书籍")
-    limit: int | None = Field(default=None, ge=1, le=500, description="单轮最多检查书籍数（留空不限）")
+    limit: BlankToNoneInt = Field(default=None, ge=1, le=500, description="单轮最多检查书籍数（留空不限）")
     force: bool = Field(default=False, description="是否强制重抓已存在章节（默认仅增量补全）")
-
-    @field_validator("limit", mode="before")
-    @classmethod
-    def _blank_limit_to_none(cls, value: object) -> object:
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
 
 
 @register(
@@ -396,6 +384,7 @@ async def esj_ranking(args: EsjRankingArgs, ctx: TaskContext) -> TaskResult:
         r18_only=args.r18_only,
         expand_authors=args.expand_authors,
         max_books=args.max_books,
+        skip_existing=args.skip_existing,
         force=args.force,
         session_factory=ctx.session_factory,
         file_storage=ctx.file_storage,

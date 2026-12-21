@@ -37,9 +37,11 @@ vi.mock('../../api', async (importOriginal) => {
 import {
   isMaskedSecret,
   sourceBadgeFor,
+  sourceMetaFor,
   useSourceCredentials,
   useSources,
 } from '../useSources'
+import { getShelfIcon } from '../../components/icons/sourceIcons'
 
 function makeSource(source: string, overrides: Partial<SourceItem> = {}): SourceItem {
   const defaultDisplay: Record<string, string> = {
@@ -139,6 +141,60 @@ describe('sourceBadgeFor & isMaskedSecret', () => {
     expect(sourceBadgeFor('')).toBeNull()
   })
 
+  it('resolves full SourceMeta using existing manifest fields and cold-load fallbacks', () => {
+    const items: SourceItem[] = [
+      makeSource('pixiv'),
+      makeSource('esj', {
+        manifest: {
+          ...makeSource('esj').manifest,
+          display_name: 'ESJZone',
+          badge_label: 'ESJ',
+          badge_class: 'bg-indigo-100 text-indigo-800',
+        },
+      }),
+    ]
+
+    expect(sourceMetaFor('pixiv', items)).toEqual({
+      source: 'pixiv',
+      displayName: 'Pixiv',
+      badgeLabel: 'Pixiv',
+      badgeClass: 'bg-blue-100 text-blue-800',
+      icon: getShelfIcon('pixiv', 'pixiv'),
+      hideCardBadge: true,
+      title: 'Pixiv（source=pixiv）',
+    })
+    expect(sourceBadgeFor('pixiv', items)).toBeNull()
+
+    expect(sourceMetaFor('esj', items)).toEqual({
+      source: 'esj',
+      displayName: 'ESJZone',
+      badgeLabel: 'ESJ',
+      badgeClass: 'bg-indigo-100 text-indigo-800',
+      icon: getShelfIcon('book-marked', 'esj'),
+      hideCardBadge: false,
+      title: 'ESJZone（source=esj）',
+    })
+
+    expect(sourceMetaFor('local')).toEqual({
+      source: 'local',
+      displayName: '本地上传',
+      badgeLabel: '本地',
+      badgeClass: 'bg-amber-100 text-amber-800',
+      icon: getShelfIcon('hard-drive', 'local'),
+      hideCardBadge: false,
+      title: '本地上传（source=local）',
+    })
+    expect(sourceMetaFor('novelpia')).toEqual({
+      source: 'novelpia',
+      displayName: 'novelpia',
+      badgeLabel: 'NOVELPIA',
+      badgeClass: 'bg-gray-100 text-gray-700',
+      icon: getShelfIcon(null, 'novelpia'),
+      hideCardBadge: false,
+      title: 'source=novelpia',
+    })
+  })
+
   it('recognizes backend-masked secrets', () => {
     expect(isMaskedSecret('****')).toBe(true)
     expect(isMaskedSecret('****abcd')).toBe(true)
@@ -174,6 +230,11 @@ describe('useSources & useSourceCredentials', () => {
     expect(sourcesResult.getManifest('local')).toBeUndefined()
     expect(sourcesResult.getBadge('local')?.label).toBe('本地')
     expect(sourcesResult.getBadge('pixiv')).toBeNull()
+    expect(sourcesResult.getSourceMeta('pixiv')).toMatchObject({
+      displayName: 'Pixiv',
+      badgeLabel: 'Pixiv',
+      hideCardBadge: true,
+    })
     await expect(sourcesResult.reload()).resolves.toEqual([])
     await expect(
       sourcesResult.updateConfig('pixiv', { enabled: false }),

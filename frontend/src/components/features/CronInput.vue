@@ -1,6 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { formatCronZh } from '../../lib/cron'
+import SegmentedControl, { type SegmentedOption } from '../ui/SegmentedControl.vue'
+
+type CronMode = 'daily' | 'weekly' | 'monthly' | 'custom'
+
+const cronModeOptions: readonly SegmentedOption<CronMode>[] = [
+  { value: 'daily', label: '每天' },
+  { value: 'weekly', label: '每周' },
+  { value: 'monthly', label: '每月' },
+  { value: 'custom', label: '自定义' },
+]
 
 const props = defineProps<{
   modelValue: string
@@ -10,7 +20,7 @@ const emit = defineEmits<{
   'update:modelValue': [cron: string]
 }>()
 
-const cronMode = ref<'daily' | 'weekly' | 'monthly' | 'custom'>('daily')
+const cronMode = ref<CronMode>('daily')
 const cronTime = ref({ hour: 0, minute: 0 })
 const cronWeekDay = ref(0)
 const cronMonthDay = ref(1)
@@ -127,68 +137,63 @@ const cronDescription = computed(() => formatCronZh(props.modelValue))
 <template>
   <div>
     <label class="block text-sm font-medium text-gray-700 mb-2">执行频率</label>
-    <div class="flex items-center space-x-4 bg-gray-50 p-3 rounded-md border border-gray-200">
-      <div class="shrink-0">
-        <select
-          v-model="cronMode"
-          aria-label="执行频率模式"
-          class="block w-28 border border-gray-300 rounded-md shadow-sm py-1.5 px-2 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-white"
-        >
-          <option value="daily">每天</option>
-          <option value="weekly">每周</option>
-          <option value="monthly">每月</option>
-          <option value="custom">自定义</option>
-        </select>
+    <div class="space-y-2.5 bg-gray-50 p-3 rounded-md border border-gray-200">
+      <SegmentedControl
+        v-model="cronMode"
+        aria-label="执行频率模式"
+        test-id="cron-mode"
+        :options="cronModeOptions"
+      />
+      <div v-if="cronMode !== 'custom'" class="flex flex-wrap items-center gap-3">
+        <div v-if="cronMode === 'weekly'" class="flex items-center">
+          <select
+            v-model="cronWeekDay"
+            aria-label="每周几"
+            class="block w-24 border border-gray-300 rounded-md shadow-sm py-1.5 px-2 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-white"
+          >
+            <option v-for="d in weekDays" :key="d.val" :value="d.val">{{ d.label }}</option>
+          </select>
+        </div>
+        <div v-if="cronMode === 'monthly'" class="flex items-center">
+          <input
+            v-model.number="cronMonthDay"
+            type="number"
+            min="1"
+            max="31"
+            aria-label="每月几日"
+            class="block w-16 border border-gray-300 rounded-md shadow-sm py-1.5 px-2 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-center bg-white"
+          />
+          <span class="ml-2 text-sm text-gray-600">日</span>
+        </div>
+        <div v-if="cronMode === 'weekly' || cronMode === 'monthly'" class="h-6 w-px bg-gray-300"></div>
+        <div class="flex items-center">
+          <input
+            v-model.number="cronTime.hour"
+            type="number"
+            min="0"
+            max="23"
+            aria-label="小时"
+            class="block w-16 border border-gray-300 rounded-md shadow-sm py-1.5 px-2 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-center bg-white"
+            placeholder="HH"
+          />
+          <span class="mx-1 font-bold text-gray-500">:</span>
+          <input
+            v-model.number="cronTime.minute"
+            type="number"
+            min="0"
+            max="59"
+            aria-label="分钟"
+            class="block w-16 border border-gray-300 rounded-md shadow-sm py-1.5 px-2 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-center bg-white"
+            placeholder="MM"
+          />
+        </div>
       </div>
-      <div v-if="cronMode !== 'custom'" class="h-6 w-px bg-gray-300"></div>
-      <div v-if="cronMode === 'weekly'" class="flex items-center">
-        <select
-          v-model="cronWeekDay"
-          aria-label="每周几"
-          class="block w-24 border border-gray-300 rounded-md shadow-sm py-1.5 px-2 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-white"
-        >
-          <option v-for="d in weekDays" :key="d.val" :value="d.val">{{ d.label }}</option>
-        </select>
-      </div>
-      <div v-if="cronMode === 'monthly'" class="flex items-center">
-        <input
-          v-model.number="cronMonthDay"
-          type="number"
-          min="1"
-          max="31"
-          aria-label="每月几日"
-          class="block w-16 border border-gray-300 rounded-md shadow-sm py-1.5 px-2 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-center"
-        />
-        <span class="ml-2 text-sm text-gray-600">日</span>
-      </div>
-      <div v-if="cronMode === 'weekly' || cronMode === 'monthly'" class="h-6 w-px bg-gray-300"></div>
-      <div v-if="cronMode !== 'custom'" class="flex items-center">
-        <input
-          v-model.number="cronTime.hour"
-          type="number"
-          min="0"
-          max="23"
-          aria-label="小时"
-          class="block w-16 border border-gray-300 rounded-md shadow-sm py-1.5 px-2 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-center"
-          placeholder="HH"
-        />
-        <span class="mx-1 font-bold text-gray-500">:</span>
-        <input
-          v-model.number="cronTime.minute"
-          type="number"
-          min="0"
-          max="59"
-          aria-label="分钟"
-          class="block w-16 border border-gray-300 rounded-md shadow-sm py-1.5 px-2 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-center"
-          placeholder="MM"
-        />
-      </div>
-      <div v-if="cronMode === 'custom'" class="flex-1">
+      <div v-else>
         <input
           :value="modelValue"
           type="text"
           aria-label="Cron 表达式"
-          class="block w-full border border-gray-300 rounded-md shadow-sm py-1.5 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm font-mono"
+          class="block w-full border border-gray-300 rounded-md shadow-sm py-1.5 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm font-mono bg-white"
           placeholder="* * * * *"
           @input="onCustomInput"
         />

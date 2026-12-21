@@ -11,8 +11,9 @@ from urllib.parse import quote, urljoin, urlparse
 from weakref import WeakKeyDictionary
 
 import httpx
+from pydantic import JsonValue
 
-from copixiv.core.exceptions import DomainError, NotFoundError, ValidationError
+from copixiv.core.exceptions import DomainError, NotFoundError, SourceChallengeError, ValidationError
 from copixiv.core.models import SOURCE_ESJ
 from copixiv.core.sources import SourceCredentialRecord, SourceRuntimeConfig, SourceTestResult
 from copixiv.sources.esj.parser import (
@@ -30,11 +31,37 @@ _DEFAULT_USER_AGENT = (
 )
 _PROFILE_NAME_RE = re.compile(r"""href=["'][^"']*/my/profile\?uid=(\d+)[^"']*["'][^>]*>([^<]+)<""")
 
-ESJ_CATEGORIES: frozenset[int] = frozenset({0, 1, 2, 3})
-ESJ_SORTS: frozenset[int] = frozenset(range(1, 9))
+ESJ_CATEGORY_LABELS: dict[int, str] = {
+    0: "全部",
+    1: "日轻",
+    2: "原创",
+    3: "韩轻",
+}
+ESJ_SORT_LABELS: dict[int, str] = {
+    1: "最新更新",
+    2: "最新上架",
+    3: "最高评分",
+    4: "最多观看",
+    5: "最多文章",
+    6: "最多讨论",
+    7: "最多收藏",
+    8: "最多字数",
+}
+ESJ_SORT_DISPLAY_ORDER: tuple[int, ...] = (7, 1, 8, 3, 4, 5, 6, 2)
+
+ESJ_CATEGORIES: frozenset[int] = frozenset(ESJ_CATEGORY_LABELS)
+ESJ_SORTS: frozenset[int] = frozenset(ESJ_SORT_LABELS)
+
+ESJ_CATEGORY_OPTIONS: tuple[JsonValue, ...] = tuple(
+    {"value": code, "label": f"{label} ({code})"} for code, label in ESJ_CATEGORY_LABELS.items()
+)
+ESJ_SORT_OPTIONS: tuple[JsonValue, ...] = tuple(
+    {"value": code, "label": f"{ESJ_SORT_LABELS[code]} ({code})"} for code in ESJ_SORT_DISPLAY_ORDER
+)
 
 
-def _validate_list_params(category: int, sort: int, page: int) -> None:
+def validate_esj_list_params(category: int, sort: int, page: int = 1) -> None:
+    """Validate ESJ category, sort, and page parameters."""
     if category not in ESJ_CATEGORIES:
         raise ValidationError("ESJ 分类仅支持 0（全部）/ 1（日轻）/ 2（原创）/ 3（韩轻）")
     if sort not in ESJ_SORTS:
@@ -43,11 +70,14 @@ def _validate_list_params(category: int, sort: int, page: int) -> None:
         raise ValidationError("ESJ 页码必须大于等于 1")
 
 
+_validate_list_params = validate_esj_list_params
+
+
 class EsjError(DomainError):
     """Base domain/transport error raised by the ESJZone client."""
 
 
-class EsjChallengeError(EsjError):
+class EsjChallengeError(EsjError, SourceChallengeError):
     """Raised when Cloudflare Turnstile, WAF, or HTTP 403/503 blocks access."""
 
 
@@ -186,11 +216,19 @@ def _build_request_headers(
     return headers
 
 
+def _has_cf_challenge_header(resp: httpx.Response) -> bool:
+    return resp.headers.get("cf-mitigated", "").strip().lower() == "challenge"
+
+
 def _check_response(resp: httpx.Response, *, url: str) -> str:
     if resp.status_code in (403, 503):
         raise EsjChallengeError(
             f"ESJZone 返回 HTTP {resp.status_code}（可能触发 Cloudflare/WAF 验证或节点被屏蔽），"
             f"请检查代理或 Cookie：{url}"
+        )
+    if _has_cf_challenge_header(resp):
+        raise EsjChallengeError(
+            f"ESJZone 返回 Cloudflare Turnstile/人机验证页面，请检查代理或更新 Cookie：{url}"
         )
     if resp.status_code == 404:
         raise EsjNotFoundError(f"ESJZone 页面不存在（HTTP 404）：{url}")
@@ -312,7 +350,8 @@ class EsjClient:
                     follow_redirects=follow_redirects,
                 )
             except httpx.HTTPError as exc:
-                raise EsjRequestError(f"ESJZone 网络请求异常：{exc}") from exc
+                detail = str(exc) or type(exc).__name__
+                raise EsjRequestError(f"ESJZone 网络请求异常：{detail}") from exc
 
         return await self._throttled(runtime, _do_request)
 
@@ -521,7 +560,7 @@ class EsjClient:
             latency_ms = max(0, round((time.monotonic() - started) * 1000))
 
             if resp.status_code in (301, 302, 303, 307, 308):
-                if is_challenge_html(resp.text):
+                if _has_cf_challenge_header(resp) or is_challenge_html(resp.text):
                     raise EsjChallengeError(f"ESJZone 返回 Cloudflare Turnstile/人机验证页面：{profile_url}")
                 location = resp.headers.get("location", "")
                 if "login" in location.lower() or location:
@@ -572,17 +611,23 @@ class EsjClient:
             )
         except (EsjError, httpx.HTTPError) as exc:
             latency_ms = max(0, round((time.monotonic() - started) * 1000))
+            detail = str(exc) or type(exc).__name__
             return SourceTestResult(
                 ok=False,
                 latency_ms=latency_ms,
-                message=f"ESJZone 连接失败：{exc}",
+                message=f"ESJZone 连接失败：{detail}",
                 account_summary=cred.name if cred is not None else None,
             )
 
 
 __all__ = [
     "ESJ_CATEGORIES",
+    "ESJ_CATEGORY_LABELS",
+    "ESJ_CATEGORY_OPTIONS",
     "ESJ_SORTS",
+    "ESJ_SORT_DISPLAY_ORDER",
+    "ESJ_SORT_LABELS",
+    "ESJ_SORT_OPTIONS",
     "EsjChallengeError",
     "EsjClient",
     "EsjError",
@@ -592,4 +637,5 @@ __all__ = [
     "normalize_esj_base_url",
     "resolve_chapter_password",
     "resolve_esj_base_url",
+    "validate_esj_list_params",
 ]
