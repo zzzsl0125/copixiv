@@ -17,7 +17,6 @@ from copixiv.storage.orphan_cleanup import (
     EXPORT_FILE_PREFIX,
     collect_empty_dirs,
     collect_orphan_files,
-    extract_managed_novel_id,
     remove_empty_dirs,
     unlink_files,
 )
@@ -78,6 +77,17 @@ async def prune_orphan_files(
         args.min_age_days,
         now,
     )
+    if ctx.exports_dir:
+        exports_path = Path(ctx.exports_dir)
+        if exports_path.is_dir():
+            min_age_seconds = args.min_age_days * 86400
+            for entry in exports_path.glob(f"{EXPORT_FILE_PREFIX}*.zip"):
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if entry.is_file() and (now - st.st_mtime) >= min_age_seconds:
+                    orphans.append((entry, st.st_size))
     protected_top_dirs = {SOURCE_PIXIV, SOURCE_LOCAL}
     if ctx.source_registry is not None:
         protected_top_dirs.update(formats.source_subdir(s) for s in ctx.source_registry.sources())
@@ -147,6 +157,5 @@ __all__ = [
     "EXPORT_FILE_PREFIX",
     "PruneOrphanFilesArgs",
     "collect_orphan_files",
-    "extract_managed_novel_id",
     "prune_orphan_files",
 ]

@@ -11,10 +11,10 @@ from typing import Literal
 from sqlalchemy import event
 
 from copixiv.core import naming as formats
-from copixiv.core.models import UNKNOWN_AUTHOR, EpubStatus
-from copixiv.db.base import ensure_parent_rows
+from copixiv.core.models import SOURCE_LOCAL, SOURCE_PIXIV, UNKNOWN_AUTHOR
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.library.repo import LocalLibraryRepository
+from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.features.tags.resolver import TagAliasResolver
 from copixiv.log import logger
 from copixiv.sources.local import (
@@ -83,7 +83,7 @@ def _attach_epub_to_existing(
         return False
 
     path = formats.sibling_path(Path(novel.path), formats.EPUB)
-    if novel.has_epub == EpubStatus.DONE and path.is_file():
+    if bool(novel.has_epub) and path.is_file():
         return False
 
     existed_before = path.is_file()
@@ -182,7 +182,6 @@ def _handle_duplicate(
         wrote_preset = lib_repo.apply_preset_author(
             novel,
             preset_author_id,
-            preset_author_name,
         )
         duplicate_author_name = preset_author_name
 
@@ -229,12 +228,21 @@ def _create_row(
         default_unknown_author=default_unknown_author,
     )
     if preset_author_id is None:
-        author_id: int | None = None
-        author_name: str | None = parsed_author_name
+        cleaned_author = (parsed_author_name or "").strip()
+        if cleaned_author and cleaned_author != UNKNOWN_AUTHOR:
+            author_id: int | None = EntityResolver(lib_repo.session).resolve_author(
+                SOURCE_LOCAL,
+                f"name:{cleaned_author.lower()}",
+                name=cleaned_author,
+            )
+            author_name: str | None = cleaned_author
+        else:
+            author_id = None
+            author_name = parsed_author_name
     else:
         author_id, author_name = preset_author_id, preset_author_name
 
-    novel_id = lib_repo.next_local_id()
+    novel_id = lib_repo.next_novel_id()
 
     try:
         path, epub_path = _write_files(
@@ -262,10 +270,9 @@ def _create_row(
         novel_id=novel_id,
         title=title,
         author_id=author_id,
-        author_name=author_name,
         path=str(path),
-        text_length=len(body),
-        has_epub=(EpubStatus.DONE if epub_path is not None else EpubStatus.NO_IMAGES),
+        char_count=len(body),
+        has_epub=(epub_path is not None),
         source_key=source_key,
         tags=tags,
     )
@@ -312,7 +319,11 @@ def ingest_uploads(
     def _ensure_preset_author() -> None:
         nonlocal preset_ensured
         if not preset_ensured and preset_author_id is not None:
-            ensure_parent_rows(session, author_ids={preset_author_id})
+            EntityResolver(session).ensure_author_id(
+                preset_author_id,
+                source=SOURCE_PIXIV,
+                name=preset_author_name,
+            )
             preset_ensured = True
 
     for filename, data in files:
@@ -324,7 +335,7 @@ def ingest_uploads(
             continue
 
         if not prepared:
-            lib_repo.lock_local_ids()
+            lib_repo.lock_local_uploads()
             _track_created_files(session, created_paths)
             prepared = True
 

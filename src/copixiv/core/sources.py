@@ -60,14 +60,6 @@ class SourceCapability(StrEnum):
     TEST_CONNECTION = "test_connection"
 
 
-class EpubPolicy(StrEnum):
-    """How EPUB reconciliation validates novels belonging to a source."""
-
-    CONTAINER_ONLY = "container_only"
-    STRICT_PLACEHOLDERS = "strict_placeholders"
-    BEST_EFFORT_EXTERNAL = "best_effort_external"
-
-
 ProxyMode = Literal["inherit", "direct", "custom"]
 SettingFieldType = Literal["string", "number", "boolean", "select", "key_value"]
 CredentialFieldType = Literal["string", "secret", "boolean"]
@@ -166,7 +158,6 @@ class SourceManifest(BaseModel):
     badge_class: str = ""
     capabilities: frozenset[SourceCapability] = frozenset()
     editable_fields: tuple[str, ...] = ()
-    epub_policy: EpubPolicy = EpubPolicy.CONTAINER_ONLY
     settings_schema: tuple[SettingFieldSpec, ...] = ()
     credential_kinds: tuple[CredentialKindSpec, ...] = ()
     shelf: SourceShelfDef | None = None
@@ -330,7 +321,6 @@ def make_fallback_manifest(source: str) -> SourceManifest:
         badge_class="bg-gray-100 text-gray-700",
         capabilities=frozenset(),
         editable_fields=FALLBACK_EDITABLE_FIELDS,
-        epub_policy=EpubPolicy.CONTAINER_ONLY,
         shelf=None,
         allow_proxy_config=False,
     )
@@ -340,7 +330,6 @@ class FallbackSourcePolicy:
     """Policy helper applied when a novel's ``source`` is not registered."""
 
     editable_fields: tuple[str, ...] = FALLBACK_EDITABLE_FIELDS
-    epub_policy: EpubPolicy = EpubPolicy.CONTAINER_ONLY
     can_sync: bool = False
 
     @staticmethod
@@ -428,7 +417,6 @@ __all__ = [
     "CredentialFieldType",
     "CredentialKindSpec",
     "DEFAULT_FOLD_SERIES_SOURCES",
-    "EpubPolicy",
     "ExternalAuthor",
     "ExternalBookOutline",
     "ExternalChapter",

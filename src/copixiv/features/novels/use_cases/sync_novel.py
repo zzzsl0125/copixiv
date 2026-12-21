@@ -73,7 +73,6 @@ from copixiv.storage.file_storage import FileStorage
 # （``_with_author_name``），否则等于用它把名字清空。
 SYNC_FORCE_UPDATE: list[str] = [
     "author_id",
-    "author_name",
     "series_id",
     "create_time",
 ]
@@ -139,8 +138,9 @@ async def sync_novel(
     if client is None:
         raise ValidationError("Pixiv 客户端未配置，无法同步")
 
+    remote_id = int(novel.source_key) if novel.source_key.isdigit() else novel_id
     # ---- 以下两步都是网络 I/O，必须在写事务之外 ----
-    draft = await _fetch_draft(client, novel_id, download_dir)
+    draft = await _fetch_draft(client, remote_id, download_dir, db_novel_id=novel_id)
     if draft is None:
         # 与 ``ingest.py::_download_novels`` 的记账口径一致：webview 返回空
         # = 已删除 / 受限（那两条路都把它当"取不到"，只是这里回 404 而不是
@@ -189,29 +189,23 @@ def _read_novel(uow: SqlUnitOfWork, novel_id: int) -> StoredNovel | None:
 
 async def _fetch_draft(
     client: PixivClient,
-    novel_id: int,
+    remote_id: int,
     download_dir: str,
+    *,
+    db_novel_id: int | None = None,
 ) -> NovelDraft | None:
-    """``webview_novel`` → ``build_from_webview``；取不到返回 ``None``。
-
-    取数方式与 ``ingest.py::_download_novels`` 的同一条路
-    （``fetch_novel_and_assets`` 内部就是这两步），但这里刻意**不**做它另外
-    两件事：不写正文文件、不触发资产 / EPUB 流水线——同步只动元数据，
-    点一下"同步"不该顺带重建 EPUB。
-    """
     try:
-        response = await client.webview_novel(novel_id)
+        response = await client.webview_novel(remote_id)
     except NovelNotFoundError:
-        # 确定性失败（404 / 内容被删）——与下载路径同一种处理，交给调用方 404；
-        # 网络错误 / 限流**不**吞，让它们照旧冒泡（那才是可重试的失败）。
-        logger.warning(f"同步: #{novel_id} 在 pixiv 上不存在或不可访问")
+        logger.warning(f"同步: #{remote_id} 在 pixiv 上不存在或不可访问")
         return None
     if not response:
         return None
 
     draft = build_from_webview(response, download_dir)
-    # has_epub 归产线所有：None = "别覆盖库里的值"（见模块 docstring 第 1 条）。
-    return replace(draft, has_epub=None)
+    target_id = db_novel_id if db_novel_id is not None else draft.id
+    # has_epub / file_missing are owned by the EPUB pipeline/reconciler.
+    return replace(draft, id=target_id, has_epub=None, file_missing=None)
 
 
 async def _with_author_name(
@@ -248,8 +242,6 @@ def _persist_sync(uow: SqlUnitOfWork, draft: NovelDraft, *, series_changed: bool
     worker 线程里——写成 ``async def`` 会被当成普通返回值，写入静默丢失。
     """
     force_update = list(SYNC_FORCE_UPDATE)
-    if not draft.author_name:
-        force_update = [f for f in force_update if f != "author_name"]
     if draft.series_id is None or series_changed:
         if draft.series_id is None:
             draft = replace(draft, series_index=None)

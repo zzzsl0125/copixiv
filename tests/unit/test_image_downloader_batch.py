@@ -25,8 +25,14 @@ def _make_png_bytes() -> bytes:
 
 
 class _FakeEpubBuilder:
-    def create_epub(self, novel, needs_epub=None, asset_paths=None) -> EpubBuildResult:
-        del asset_paths
+    def create_epub(
+        self,
+        novel,
+        needs_epub=None,
+        cover_path=None,
+        image_map=None,
+    ) -> EpubBuildResult:
+        del cover_path, image_map
         return EpubBuildResult(
             ok=True,
             written=needs_epub is not False,
@@ -172,11 +178,11 @@ async def test_asset_batches_isolate_overlapping_and_disjoint_novels_without_res
         worker_started = asyncio.Event()
         release_worker = asyncio.Event()
 
-        async def _fake_download_all(novel, base_dir):
-            del novel, base_dir
+        async def _fake_download_all(novel, tmp_dir):
+            del novel, tmp_dir
             worker_started.set()
             await asyncio.wait_for(release_worker.wait(), timeout=5.0)
-            return []
+            return None, {}
 
         monkeypatch.setattr(pipeline, "_download_all_images", _fake_download_all)
 
@@ -246,8 +252,14 @@ async def test_asset_pipeline_cleans_temp_files_and_incomplete_epub_on_failure(
         incomplete_epub = tmp_path / "0000" / "55_Novel.epub"
 
         class _IncompleteEpubBuilder:
-            def create_epub(self, novel, needs_epub=None, asset_paths=None) -> EpubBuildResult:
-                del novel, needs_epub, asset_paths
+            def create_epub(
+                self,
+                novel,
+                needs_epub=None,
+                cover_path=None,
+                image_map=None,
+            ) -> EpubBuildResult:
+                del novel, needs_epub, cover_path, image_map
                 incomplete_epub.write_bytes(b"incomplete-epub")
                 return EpubBuildResult(
                     ok=True,
@@ -264,9 +276,11 @@ async def test_asset_pipeline_cleans_temp_files_and_incomplete_epub_on_failure(
             download_root=tmp_path,
         )
 
-        async def _fake_download_all(novel, base_dir):
-            del novel, base_dir
-            return [cover_file]
+        async def _fake_download_all(novel, tmp_dir):
+            del novel
+            temp_cover = tmp_dir / "cover.jpg"
+            temp_cover.write_bytes(b"cover-bytes")
+            return temp_cover, {}
 
         pipeline._download_all_images = _fake_download_all  # type: ignore[method-assign]
 
@@ -282,7 +296,6 @@ async def test_asset_pipeline_cleans_temp_files_and_incomplete_epub_on_failure(
             failures = await batch.await_all()
             assert len(failures) == 1
             assert failures[0][0] == 55
-            assert not cover_file.exists()
             assert not incomplete_epub.exists()
         finally:
             await pipeline.aclose()
@@ -294,7 +307,6 @@ async def test_fetch_novel_and_assets_has_epub_only_none_when_stored_path_and_no
 ):
     from types import SimpleNamespace
 
-    from copixiv.core.models import EpubStatus
     from copixiv.features.novels.ingest.download import fetch_novel_and_assets
     from copixiv.storage.file_storage import FileStorage
 
@@ -342,7 +354,8 @@ async def test_fetch_novel_and_assets_has_epub_only_none_when_stored_path_and_no
             )
             await batch1.await_all()
             assert draft_new is not None
-            assert draft_new.has_epub == EpubStatus.NO_IMAGES
+            assert draft_new.has_epub is False
+            assert draft_new.file_missing is False
             assert draft_new.rewrote_body is False
 
             batch2 = pipeline.new_batch()

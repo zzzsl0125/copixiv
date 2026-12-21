@@ -14,7 +14,6 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import QueuePool
 
 from copixiv.core.draft import NovelDraft
-from copixiv.core.models import EpubStatus
 from copixiv.core.search import (
     EXCLUDE_BLOCKED_SETTING_KEY,
     QuerySpec,
@@ -24,7 +23,12 @@ from copixiv.core.snapshot_types import SlimNovelRecord
 from copixiv.core.time import datetime_to_us, us_to_datetime
 from copixiv.db import models
 from copixiv.db.delta import SESSION_ENGINE_KEY, detach_engine_runtime, get_attached_engine
-from copixiv.db.novel_snapshot import PgSnapshotStore, fetch_folded_sources, fold_series_rows
+from copixiv.db.novel_snapshot import (
+    PgSnapshotStore,
+    fetch_folded_sources,
+    fold_series_rows,
+    pack_epub_flags,
+)
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
@@ -48,9 +52,9 @@ def _seed_dataset(session_factory) -> None:
             author_id=10,
             author_name="AuthorTen",
             path="p/101.txt",
-            text=4000,
-            like=500,
-            view=2000,
+            char_count=4000,
+            likes=500,
+            views=2000,
             series_id=1,
             series_name="SeriesOne",
             series_index=2,
@@ -63,24 +67,24 @@ def _seed_dataset(session_factory) -> None:
             author_id=10,
             author_name="AuthorTen",
             path="p/102.txt",
-            text=1500,
-            like=200,
-            view=900,
+            char_count=1500,
+            likes=200,
+            views=900,
             series_id=1,
             series_name="SeriesOne",
             series_index=1,
-            create_time=None,
+            create_time=now,
             tags=["blocked_tag", "scifi"],
         ),
         NovelDraft(
-            id=-150,
+            id=150,
             title="Local Alpha Ñ Upload",
             author_id=20,
             author_name="AuthorTwenty",
-            path="p/neg150.txt",
-            text=6000,
-            like=500,
-            view=3000,
+            path="p/local150.txt",
+            char_count=6000,
+            likes=500,
+            views=3000,
             series_id=None,
             series_name=None,
             series_index=None,
@@ -93,10 +97,10 @@ def _seed_dataset(session_factory) -> None:
             author_id=20,
             author_name="AuthorTwenty",
             path="p/200.txt",
-            text=8000,
-            like=900,
-            view=5000,
-            create_time=None,
+            char_count=8000,
+            likes=900,
+            views=5000,
+            create_time=now,
             tags=["blocked_tag", "原神"],
         ),
     ]
@@ -104,7 +108,7 @@ def _seed_dataset(session_factory) -> None:
     uow = SqlUnitOfWork(session_factory)
     with uow.begin():
         SQLAlchemyNovelRepository(uow.session).upsert_novels(drafts)
-        local_row = uow.session.get(models.Novel, -150)
+        local_row = uow.session.get(models.Novel, 150)
         assert local_row is not None
         local_row.source = "local"
         SQLAlchemyTagRepository(uow.session).create_preference(
@@ -128,7 +132,8 @@ def _slim_to_oracle_dict(rec: SlimNovelRecord, *, is_series: bool) -> dict[str, 
         "text": rec.text,
         "like": rec.like,
         "view": rec.view,
-        "has_epub": rec.has_epub,
+        "has_epub": bool(rec.has_epub & 1),
+        "file_missing": bool(rec.has_epub & 2),
         "create_time": us_to_datetime(rec.create_time_us),
         "source": rec.source,
         "is_favourite": rec.is_favourite,
@@ -179,14 +184,16 @@ def _load_db_truth(session) -> tuple[list[dict[str, Any]], set[str], bool]:
             int(n.id),
             n.title,
             n.author_id,
-            n.author_name,
+            author_names.get(n.author_id) if n.author_id is not None else None,
             n.series_id,
-            n.series_name,
+            series_meta[int(n.series_id)][0]
+            if n.series_id is not None and int(n.series_id) in series_meta
+            else None,
             n.series_index,
-            int(n.text),
-            int(n.like),
-            int(n.view),
-            int(n.has_epub),
+            int(n.char_count),
+            int(n.likes),
+            int(n.views),
+            pack_epub_flags(bool(n.has_epub), bool(n.file_missing)),
             datetime_to_us(n.create_time),
             n.source,
             bool(n.is_favourite),
@@ -334,6 +341,7 @@ def _assert_db_oracle_parity(session_factory, engine, specs: list[QuerySpec]) ->
             "like",
             "view",
             "has_epub",
+            "file_missing",
             "create_time",
             "source",
             "is_favourite",
@@ -351,8 +359,6 @@ def _assert_db_oracle_parity(session_factory, engine, specs: list[QuerySpec]) ->
                 for f in card_fields:
                     got = getattr(n, f)
                     exp = truth[f]
-                    if f == "has_epub":
-                        got = int(got)
                     assert got == exp, f"{context} field {f} mismatch on novel {n.id}: {got!r} != {exp!r}"
 
         for spec in specs:
@@ -384,7 +390,7 @@ def _assert_db_oracle_parity(session_factory, engine, specs: list[QuerySpec]) ->
                 )
             assert rs_repo.list_matching_ids(spec) == sorted(r["id"] for r in expected_vis)
 
-            scope = [-150, 101, 102, 200, 999999]
+            scope = [150, 101, 102, 200, 999999]
             expected_scope = _oracle_filter(rows, blocked, exclude_default, spec, restrict_ids=scope)
             assert rs_repo.filter_ids_in_scope(scope, spec) == sorted(r["id"] for r in expected_scope)
 
@@ -425,7 +431,7 @@ def test_parity_across_filters_sorts_and_nulls(db_session_factory):
         unfolded_all = repo.get_novels(
             QuerySpec(order_by="id", order_direction="ASC", exclude_blocked_tags=False)
         )["novels"]
-        assert [n.id for n in unfolded_all] == [101, 102, -150, 200]
+        assert [n.id for n in unfolded_all] == [101, 102, 150, 200]
         assert all(n.is_series is False and n.chapter_count == 1 for n in unfolded_all)
         direct_101 = repo.get_novels(QuerySpec(conditions=[("id", "101")], exclude_blocked_tags=False))
         assert [n.id for n in direct_101["novels"]] == [101]
@@ -478,7 +484,7 @@ def test_delta_sync_all_write_paths_and_rollback_isolation(db_session_factory):
         QuerySpec(exclude_blocked_tags=None),
     ]
 
-    # 1. toggle_favourite + toggle_series_favourite (unfolded sync) + toggle_special_follow + update_has_epub_status
+    # 1. toggle_favourite + toggle_series_favourite (unfolded sync) + toggle_special_follow + update_epub_flags
     uow = SqlUnitOfWork(db_session_factory)
     with uow.begin():
         nrepo = SQLAlchemyNovelRepository(uow.session)
@@ -486,7 +492,7 @@ def test_delta_sync_all_write_paths_and_rollback_isolation(db_session_factory):
         nrepo.toggle_favourite(101)
         nrepo.toggle_series_favourite(1)
         SQLAlchemyAuthorRepository(uow.session).toggle_special_follow(10)
-        nrepo.update_has_epub_status([101], EpubStatus.DONE)
+        nrepo.update_epub_flags([101], has_epub=True, file_missing=False)
     _assert_db_oracle_parity(db_session_factory, engine, probe_specs)
 
     # 2. update_metadata (ORM) + update_series_indices (Core SQL)
@@ -503,9 +509,9 @@ def test_delta_sync_all_write_paths_and_rollback_isolation(db_session_factory):
     uow = SqlUnitOfWork(db_session_factory)
     with uow.begin():
         nrepo = SQLAlchemyNovelRepository(uow.session)
-        nrepo.add_tags_to_novels([101, -150], {"batch_tag", "legacy_alias_src"})
+        nrepo.add_tags_to_novels([101, 150], {"batch_tag", "legacy_alias_src"})
         nrepo.remove_tags_from_novels([101], {"fantasy"})
-        nrepo.update_metadata_many([-150], {"series_id": 1, "series_name": "SeriesOne"})
+        nrepo.update_metadata_many([150], {"series_id": 1})
     _assert_db_oracle_parity(db_session_factory, engine, probe_specs)
 
     # 4. update_author_name + update_series_name + apply_alias_retroactively
@@ -584,16 +590,17 @@ def test_raw_session_bypass_uow_and_savepoint_isolation(committed_session_factor
     assert engine is not None
 
     # Direct raw sessionmaker ORM write (no SqlUnitOfWork) syncs via after_flush/after_commit/after_transaction_end
+    now = datetime(2025, 6, 2, 12, 0, tzinfo=UTC)
     with committed_session_factory() as s, s.begin():
         s.add(
             models.Novel(
                 id=501,
                 title="DirectRawORM",
                 author_id=10,
-                author_name="AuthorTen",
-                like=777,
+                likes=777,
                 tags=["raw_tag"],
                 source_key="501",
+                create_time=now,
             )
         )
     with committed_session_factory() as s:
@@ -609,9 +616,9 @@ def test_raw_session_bypass_uow_and_savepoint_isolation(committed_session_factor
                 id=502,
                 title="OuterKept",
                 author_id=10,
-                author_name="AuthorTen",
                 tags=["kept_tag"],
                 source_key="502",
+                create_time=now,
             )
         )
         with suppress(ValueError), s.begin_nested():
@@ -622,6 +629,7 @@ def test_raw_session_bypass_uow_and_savepoint_isolation(committed_session_factor
                     author_id=10,
                     tags=["aborted_sp_tag"],
                     source_key="503",
+                    create_time=now,
                 )
             )
             s.flush()
@@ -635,7 +643,15 @@ def test_raw_session_bypass_uow_and_savepoint_isolation(committed_session_factor
     # Scenario B: inner savepoint commits, outer rolls back -> nothing synced
     with committed_session_factory() as s, suppress(ValueError), s.begin():
         with s.begin_nested():
-            s.add(models.Novel(id=504, title="InnerCommitOuterAbort", author_id=10, source_key="504"))
+            s.add(
+                models.Novel(
+                    id=504,
+                    title="InnerCommitOuterAbort",
+                    author_id=10,
+                    source_key="504",
+                    create_time=now,
+                )
+            )
         raise ValueError("outer failure")
     with committed_session_factory() as s:
         assert (
@@ -660,7 +676,16 @@ def test_pool_size_one_no_deadlock_on_after_transaction_end(pg_test_engine, comm
     eng = attach_and_start_engine(store, build_initial=True)
     try:
         with sf() as s, s.begin():
-            s.add(models.Novel(id=801, title="PoolOneCheck", like=42, tags=["pool1"], source_key="801"))
+            s.add(
+                models.Novel(
+                    id=801,
+                    title="PoolOneCheck",
+                    likes=42,
+                    tags=["pool1"],
+                    source_key="801",
+                    create_time=datetime(2025, 6, 2, 12, 0, tzinfo=UTC),
+                )
+            )
         with sf() as s:
             hits = SQLAlchemyNovelRepository(s, query_engine=eng).list_matching_ids(
                 QuerySpec(conditions=[("tags", "pool1")])
@@ -693,7 +718,7 @@ def test_concurrent_readers_writers_and_self_healing_rebuild(committed_session_f
                                 path=f"p/{nid}.txt",
                                 author_id=10,
                                 author_name="AuthorTen",
-                                like=nid,
+                                likes=nid,
                                 tags=[f"ctag_{j % 3}"],
                             )
                         ]
@@ -757,12 +782,28 @@ def test_concurrent_readers_writers_and_self_healing_rebuild(committed_session_f
 
     monkeypatch.setattr(PgSnapshotStore, "stream_snapshot", _flaky_stream)
     with committed_session_factory() as s, s.begin():
-        s.add(models.Novel(id=3001, title="NeedRebuildRow", author_id=10, source_key="3001"))
+        s.add(
+            models.Novel(
+                id=3001,
+                title="NeedRebuildRow",
+                author_id=10,
+                source_key="3001",
+                create_time=datetime(2025, 6, 2, 12, 0, tzinfo=UTC),
+            )
+        )
     assert eng2.needs_rebuild() is True
 
     # Next commit succeeds in full self-healing rebuild and clears needs_rebuild
     with committed_session_factory() as s, s.begin():
-        s.add(models.Novel(id=3002, title="HealedRow", author_id=10, source_key="3002"))
+        s.add(
+            models.Novel(
+                id=3002,
+                title="HealedRow",
+                author_id=10,
+                source_key="3002",
+                create_time=datetime(2025, 6, 2, 12, 0, tzinfo=UTC),
+            )
+        )
     assert eng2.needs_rebuild() is False
     with committed_session_factory() as s:
         assert set(

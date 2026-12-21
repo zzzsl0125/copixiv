@@ -4,14 +4,10 @@ from collections.abc import Iterable
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.orm import Session
-
-from copixiv.db import models
 
 __all__ = [
     "delete_by_id",
-    "ensure_parent_rows",
     "model_to_dict",
     "reorder_rows",
     "update_attrs",
@@ -21,29 +17,6 @@ __all__ = [
 def model_to_dict(obj: Any) -> dict:
     """Convert a single ORM instance to a plain dict."""
     return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
-
-
-def ensure_parent_rows(
-    session: Session,
-    *,
-    author_ids: Iterable[int | None] = (),
-    series_ids: Iterable[int | None] = (),
-) -> None:
-    """INSERT ... ON CONFLICT DO NOTHING Pixiv placeholder rows for positive FK safety."""
-    a_ids = sorted({aid for aid in author_ids if aid is not None and aid > 0})
-    s_ids = sorted({sid for sid in series_ids if sid is not None and sid > 0})
-    if a_ids:
-        session.execute(
-            postgresql_insert(models.Author)
-            .values([{"author_id": aid, "source": "pixiv", "source_key": str(aid)} for aid in a_ids])
-            .on_conflict_do_nothing()
-        )
-    if s_ids:
-        session.execute(
-            postgresql_insert(models.Series)
-            .values([{"series_id": sid, "source": "pixiv", "source_key": str(sid)} for sid in s_ids])
-            .on_conflict_do_nothing()
-        )
 
 
 def update_attrs[ModelType: Any](

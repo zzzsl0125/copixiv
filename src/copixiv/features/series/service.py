@@ -7,13 +7,11 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
 
-from sqlalchemy import case, func
-from sqlalchemy import delete as _delete
+from sqlalchemy import case, func, update
 from sqlalchemy import select as _select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from copixiv.core.draft import NovelDraft, safe_get
-from copixiv.core.models import TaskResult
+from copixiv.core.models import SOURCE_PIXIV, TaskResult
 from copixiv.db import models
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
@@ -41,82 +39,70 @@ def is_definitive_error(exc: BaseException | None) -> bool:
 def _case_retire(prior_failures):
     return case(
         (prior_failures + 1 >= RETIRE_AFTER_FAILURES, func.now()),
-        else_=models.SeriesDeadLetter.retired_at,
+        else_=models.Series.index_sync_retired_at,
     )
 
 
 def note_failure(session, series_id: int, exc: BaseException | None) -> bool:
-    """Record one failed roster fetch; return True when this retires the series."""
+    """Record one failed roster fetch on ``series``; return True when this retires the series."""
     if not is_definitive_error(exc):
         return False
 
-    status = getattr(exc, "status_code", None)
-    detail = f"HTTP {status}: {exc}"
-    now = datetime.now(UTC)
-
-    stmt = (
-        pg_insert(models.SeriesDeadLetter)
+    count = session.execute(
+        update(models.Series)
+        .where(models.Series.series_id == series_id)
         .values(
-            series_id=series_id,
-            consecutive_failures=1,
-            last_error=detail,
-            last_failed_at=now,
+            index_sync_failures=models.Series.index_sync_failures + 1,
+            index_sync_retired_at=_case_retire(models.Series.index_sync_failures),
         )
-        .on_conflict_do_update(
-            index_elements=[models.SeriesDeadLetter.series_id],
-            set_={
-                "consecutive_failures": (models.SeriesDeadLetter.consecutive_failures + 1),
-                "last_error": detail,
-                "last_failed_at": now,
-                "retired_at": _case_retire(models.SeriesDeadLetter.consecutive_failures),
-            },
-        )
-        .returning(models.SeriesDeadLetter.consecutive_failures)
-    )
-    count = int(session.execute(stmt).scalar_one())
+        .returning(models.Series.index_sync_failures)
+    ).scalar_one_or_none()
 
-    if count >= RETIRE_AFTER_FAILURES:
+    if count is None:
+        return False
+    if int(count) >= RETIRE_AFTER_FAILURES:
         logger.warning(
-            f"fix_series_index: 系列 {series_id} 连续 {count} 轮 404，"
-            "已判死并从候选集移除（恢复见 series_dead_letter 文档）"
+            f"fix_series_index: 系列 {series_id} 连续 {count} 轮 404，已标记 Retired 并从候选集移除"
         )
         return True
     return False
 
 
 def retire_series(session, series_id: int, reason: str) -> None:
-    """Immediately retire *series_id* in ``series_dead_letter`` (idempotent)."""
+    """Immediately retire *series_id* by setting ``index_sync_retired_at`` (idempotent)."""
+    del reason
     now = datetime.now(UTC)
-    stmt = (
-        pg_insert(models.SeriesDeadLetter)
+    session.execute(
+        update(models.Series)
+        .where(models.Series.series_id == series_id)
         .values(
-            series_id=series_id,
-            consecutive_failures=RETIRE_AFTER_FAILURES,
-            last_error=reason,
-            last_failed_at=now,
-            retired_at=now,
-        )
-        .on_conflict_do_update(
-            index_elements=[models.SeriesDeadLetter.series_id],
-            set_={
-                "consecutive_failures": RETIRE_AFTER_FAILURES,
-                "last_error": reason,
-                "last_failed_at": now,
-                "retired_at": now,
-            },
+            index_sync_failures=RETIRE_AFTER_FAILURES,
+            index_sync_retired_at=now,
         )
     )
-    session.execute(stmt)
 
 
 def note_success(session, series_id: int) -> None:
-    """Clear a series' ledger entry after a successful roster fetch."""
-    session.execute(_delete(models.SeriesDeadLetter).where(models.SeriesDeadLetter.series_id == series_id))
+    """Reset ``series.index_sync_failures`` / ``index_sync_retired_at`` after a successful fetch."""
+    session.execute(
+        update(models.Series)
+        .where(models.Series.series_id == series_id)
+        .values(index_sync_failures=0, index_sync_retired_at=None)
+    )
 
 
 def tracked_series_ids(session) -> set[int]:
-    """Series IDs currently present in ``series_dead_letter``."""
-    return set(session.execute(_select(models.SeriesDeadLetter.series_id)).scalars().all())
+    """Series IDs currently carrying non-zero failure counts or a retirement timestamp."""
+    return {
+        int(sid)
+        for sid in session.execute(
+            _select(models.Series.series_id).where(
+                (models.Series.index_sync_failures > 0) | models.Series.index_sync_retired_at.isnot(None)
+            )
+        )
+        .scalars()
+        .all()
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -140,14 +126,23 @@ async def lookup_series_profile(
     client: PixivClient | None,
 ) -> SeriesProfile:
     """Resolve one series id → name. Read-only, never raises."""
-    local_name = await read_transaction(
+    row = await read_transaction(
         uow,
-        lambda tx: SQLAlchemySeriesRepository(tx.session).get_name_fallback(series_id),
+        lambda tx: SQLAlchemySeriesRepository(tx.session).get_by_id(series_id),
     )
-    if local_name:
-        return SeriesProfile(series_id, local_name, "local")
+    if row is not None:
+        local_name = row.get("series_name")
+        if local_name:
+            return SeriesProfile(series_id, str(local_name), "local")
+        src = str(row.get("source") or SOURCE_PIXIV)
+        if src != SOURCE_PIXIV:
+            return SeriesProfile(series_id, None, "unknown")
+        raw_key = str(row.get("source_key") or "")
+        remote_id = int(raw_key) if raw_key.isdigit() else series_id
+    else:
+        remote_id = series_id
 
-    name = await fetch_series_name(client, series_id)
+    name = await fetch_series_name(client, remote_id)
     if name:
         return SeriesProfile(series_id, name, "pixiv")
     return SeriesProfile(series_id, None, "unknown")
@@ -181,11 +176,12 @@ async def fetch_series_name(
 # ---------------------------------------------------------------------------
 
 
-def _positions_by_series(drafts: list[NovelDraft]) -> dict[int, list[int]]:
-    needs: dict[int, list[int]] = {}
+def _positions_by_series(drafts: list[NovelDraft]) -> dict[str, list[int]]:
+    needs: dict[str, list[int]] = {}
     for index, draft in enumerate(drafts):
-        if draft.series_id and draft.series_index is None:
-            needs.setdefault(int(draft.series_id), []).append(index)
+        s_key = draft.series_source_key or (str(draft.series_id) if draft.series_id else None)
+        if s_key and draft.series_index is None and s_key.isdigit():
+            needs.setdefault(s_key, []).append(index)
     return needs
 
 
@@ -219,28 +215,32 @@ async def resolve_series_indices(drafts: list[NovelDraft], client) -> list[Novel
     if not needs:
         return drafts
 
-    series_ids = list(needs)
+    series_keys = list(needs)
     rosters = await asyncio.gather(
-        *[_fetch_ingest_roster(client, sid) for sid in series_ids],
+        *[_fetch_ingest_roster(client, int(skey)) for skey in series_keys],
     )
 
     resolved = list(drafts)
     filled = 0
-    for series_id, roster in zip(series_ids, rosters, strict=True):
+    for series_key, roster in zip(series_keys, rosters, strict=True):
         if not roster:
             continue
         authority = _authority_from_roster(roster)
         if not authority:
             continue
-        for index in needs[series_id]:
-            want = authority.get(drafts[index].id)
+        for index in needs[series_key]:
+            d = drafts[index]
+            raw_key = d.source_key or (str(d.id) if d.id is not None else "")
+            if not raw_key.isdigit():
+                continue
+            want = authority.get(int(raw_key))
             if want is None:
                 continue
-            resolved[index] = replace(drafts[index], series_index=want)
+            resolved[index] = replace(d, series_index=want)
             filled += 1
 
     if filled:
-        logger.info(f"series_index: 下载阶段按名册补号 {filled} 本（涉及 {len(series_ids)} 个系列）")
+        logger.info(f"series_index: 下载阶段按名册补号 {filled} 本（涉及 {len(series_keys)} 个系列）")
     return resolved
 
 
@@ -278,12 +278,14 @@ async def run_series_repair(
             f"（免去 {len(single_book_ids)} 次名册请求）"
         )
 
-    def _read_candidates(uw: SqlUnitOfWork) -> tuple[set[int], list[int]]:
+    def _read_candidates(uw: SqlUnitOfWork) -> tuple[set[int], list[int], dict[int, str]]:
         dl_ids = tracked_series_ids(uw.session)
-        cands = sorted(SQLAlchemySeriesRepository(uw.session).series_with_empty_index())
-        return dl_ids, cands
+        srepo = SQLAlchemySeriesRepository(uw.session)
+        cands = sorted(srepo.series_with_empty_index())
+        skeys = srepo.get_source_keys_by_ids(cands)
+        return dl_ids, cands, skeys
 
-    dead_letter_ids, candidates = await read_transaction(uow, _read_candidates)
+    dead_letter_ids, candidates, series_keys = await read_transaction(uow, _read_candidates)
     series_page, series_truncated = _page(candidates, max_series)
 
     if not series_page:
@@ -312,8 +314,11 @@ async def run_series_repair(
             logger.exception(f"fix_series_index: 系列 {series_id} 台账清理失败（不影响本轮）")
 
     async def _fetch_roster(series_id: int) -> list | None:
+        raw_key = series_keys.get(series_id, str(series_id))
+        if not raw_key.isdigit():
+            return None
         try:
-            resp = await client.novel_series(series_id, fetch_all=True)
+            resp = await client.novel_series(int(raw_key), fetch_all=True)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"fix_series_index: 系列 {series_id} 名册请求失败: {exc}")
             await _note_roster_failure(series_id, exc)
@@ -338,7 +343,8 @@ async def run_series_repair(
         has_unresolvable_missing = False
         for columns in stored:
             novel_id = int(columns["id"])
-            want = authority.get(novel_id)
+            raw_key = str(columns.get("source_key") or novel_id)
+            want = authority.get(int(raw_key)) if raw_key.isdigit() else None
             if want is None or not columns.get("author_id"):
                 if columns["series_index"] is None:
                     has_unresolvable_missing = True

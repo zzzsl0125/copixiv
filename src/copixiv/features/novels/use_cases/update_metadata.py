@@ -49,12 +49,10 @@ from datetime import datetime
 from typing import Any
 
 from copixiv.core.exceptions import NotFoundError, ValidationError
-from copixiv.core.models import UNKNOWN_AUTHOR
 from copixiv.core.models import author_id as _author_id
 from copixiv.core.models import series_id as _series_id
 from copixiv.core.text import MAX_TAG_LENGTH, parse_tags, validate_tags
 from copixiv.core.time import parse_pixiv_time
-from copixiv.db.base import ensure_parent_rows
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
@@ -63,6 +61,7 @@ from copixiv.features.novels import field_policy
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
 from copixiv.features.series.repo import SQLAlchemySeriesRepository
 from copixiv.features.series.service import lookup_series_profile
+from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.features.tags.resolver import TagAliasResolver
 from copixiv.pixiv.client import PixivClient
 
@@ -148,29 +147,13 @@ async def update_novel_metadata(
         if current is None:
             raise NotFoundError(f"Novel {novel_id} not found")
 
-        ensure_parent_rows(
-            tx.session,
-            author_ids=(
-                {values["author_id"]} if "author_id" in values and values["author_id"] is not None else ()
-            ),
-            series_ids=(
-                {values["series_id"]} if "series_id" in values and values["series_id"] is not None else ()
-            ),
-        )
+        resolver = EntityResolver(tx.session)
         target_author_id = values.get("author_id")
-        if (
-            target_author_id is not None
-            and target_author_id < 0
-            and author_repo.get_by_id(target_author_id) is None
-        ):
-            raise ValidationError("本地或外部作者不存在，请先从搜索结果中选择")
+        if target_author_id is not None:
+            resolver.ensure_author_id(int(target_author_id))
         target_series_id = values.get("series_id")
-        if (
-            target_series_id is not None
-            and target_series_id < 0
-            and series_repo.get_by_id(target_series_id) is None
-        ):
-            raise ValidationError("本地或外部系列不存在，请先从搜索结果中选择")
+        if target_series_id is not None:
+            resolver.ensure_series_id(int(target_series_id))
 
         novel_repo.update_metadata(novel_id, values)
 
@@ -239,30 +222,20 @@ async def _author_columns(
     client: PixivClient | None,
 ) -> tuple[dict[str, Any], tuple[int, str] | None]:
     """``author_id`` 提交值 → 列值 + 需要写回作者行的 ``(id, 名字)``。"""
+    del novel
     if raw is None:
-        values: dict[str, Any] = {"author_id": None}
-        if novel.author_name is None:
-            values["author_name"] = UNKNOWN_AUTHOR
-        return values, None
+        return {"author_id": None}, None
 
     author_id = _author_id(raw)
-    if author_id < 0:
-        row = await read_transaction(
-            uow,
-            lambda tx: SQLAlchemyAuthorRepository(tx.session).get_by_id(author_id),
-        )
-        if row is None:
-            raise ValidationError("本地或外部作者不存在，请先从搜索结果中选择")
-        return {"author_id": author_id, "author_name": row.get("author_name")}, None
-
     profile = await lookup_author_profile(
         author_id,
         uow=uow,
         client=client,
     )
-    values = {"author_id": author_id, "author_name": profile.author_name}
+    if profile.source == "unknown":
+        raise ValidationError("作者不存在，请先从搜索结果中选择")
     resolved = (author_id, profile.author_name) if profile.author_name else None
-    return values, resolved
+    return {"author_id": author_id}, resolved
 
 
 async def _series_columns(
@@ -275,28 +248,19 @@ async def _series_columns(
     if raw is None:
         return {
             "series_id": None,
-            "series_name": None,
             "series_index": None,
         }, None
 
     series_id = _series_id(raw)
-    if series_id < 0:
-        row = await read_transaction(
-            uow,
-            lambda tx: SQLAlchemySeriesRepository(tx.session).get_by_id(series_id),
-        )
-        if row is None:
-            raise ValidationError("本地或外部系列不存在，请先从搜索结果中选择")
-        return {"series_id": series_id, "series_name": row.get("series_name")}, None
-
     profile = await lookup_series_profile(
         series_id,
         uow=uow,
         client=client,
     )
-    values = {"series_id": series_id, "series_name": profile.series_name}
+    if profile.source == "unknown":
+        raise ValidationError("系列不存在，请先从搜索结果中选择")
     resolved = (series_id, profile.series_name) if profile.series_name else None
-    return values, resolved
+    return {"series_id": series_id}, resolved
 
 
 def _normalize_tags(raw: Any, tag_resolver: TagAliasResolver) -> list[str]:
@@ -353,11 +317,11 @@ def _series_index(raw: Any) -> int | None:
     return raw
 
 
-def _create_time(raw: Any) -> datetime | None:
-    """``YYYY-MM-DD`` 或 ISO 时间 → tz-aware datetime；空 = 清空（NULL）。"""
+def _create_time(raw: Any) -> datetime:
+    """Parse ``YYYY-MM-DD`` or ISO datetime into a tz-aware datetime; reject null/blank."""
     text = _text(raw)
     if not text:
-        return None
+        raise ValidationError("发布时间不能为空")
     parsed = parse_pixiv_time(text)
     if parsed is None:
         raise ValidationError("日期无法解析（用 YYYY-MM-DD 或 ISO 时间）")

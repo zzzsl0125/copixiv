@@ -16,14 +16,14 @@ from typing import Any
 from pydantic import BaseModel
 
 from copixiv.core.exceptions import NotFoundError, ValidationError
-from copixiv.core.models import SOURCE_PIXIV, EpubStatus, TaskResult
+from copixiv.core.models import SOURCE_PIXIV, TaskResult
 from copixiv.db.novel_snapshot import fetch_folded_sources
 from copixiv.db.tx import read_transaction
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
 from copixiv.features.novels.use_cases.batch_operations import BATCH_ID_CHUNK_SIZE
 from copixiv.features.system.service import resolve_export_retention_hours
 from copixiv.log import logger
-from copixiv.storage.epub.series_builder import SeriesBookSpec, SeriesChapterSource
+from copixiv.storage.epub.builder import SeriesBookSpec, SeriesChapterSource
 from copixiv.storage.orphan_cleanup import EXPORT_FILE_PREFIX
 from copixiv.storage.zip import SeriesExportEntry, build_batch_zip_to_file
 from copixiv.tasks.executor import TaskContext
@@ -73,7 +73,8 @@ async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
         if ctx.uow is not None
         else 24
     )
-    export_dir = Path(ctx.require_file_storage().download_dir)
+    export_dir = Path(ctx.exports_dir)
+    download_root = Path(ctx.require_file_storage().download_dir)
     await asyncio.to_thread(_prepare_export_dir, export_dir, max_age_seconds=retention_hours * 3600)
 
     await ctx.report_progress("批量导出进行中：收集小说信息…")
@@ -165,7 +166,7 @@ async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
                 args.format_mode,
                 args.naming_template,
                 on_progress,
-                download_root=export_dir,
+                download_root=download_root,
             )
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
@@ -190,7 +191,7 @@ def _build_series_export_entry(
     series_meta: dict[str, Any] | None,
     chapters: list[StoredNovel],
 ) -> SeriesExportEntry:
-    rep = max(chapters, key=lambda ch: (abs(ch.id), ch.id))
+    rep = max(chapters, key=lambda ch: ch.id)
     book_title = (
         ((series_meta or {}).get("series_name") or "").strip()
         or next((ch.series_name for ch in chapters if ch.series_name), None)
@@ -212,20 +213,10 @@ def _build_series_export_entry(
         or next((ch.author_name for ch in chapters if ch.author_name), None)
     )
     source = (series_meta or {}).get("source") or str(rep.source or SOURCE_PIXIV)
-    total_text = sum(max(0, ch.text) for ch in chapters)
-    max_like = max(ch.like for ch in chapters)
-    max_view = max(ch.view for ch in chapters)
-    statuses = [int(ch.has_epub) for ch in chapters]
-    if EpubStatus.DONE in statuses:
-        agg_has_epub = EpubStatus.DONE
-    elif all(s == EpubStatus.MISSING_SOURCE for s in statuses):
-        agg_has_epub = EpubStatus.MISSING_SOURCE
-    elif EpubStatus.PENDING in statuses:
-        agg_has_epub = EpubStatus.PENDING
-    elif all(s == EpubStatus.NO_IMAGES for s in statuses):
-        agg_has_epub = EpubStatus.NO_IMAGES
-    else:
-        agg_has_epub = EpubStatus.NO
+    total_text = sum(max(0, ch.char_count) for ch in chapters)
+    max_like = max(ch.likes for ch in chapters)
+    max_view = max(ch.views for ch in chapters)
+    agg_has_epub = any(bool(ch.has_epub) for ch in chapters)
     create_times = [ch.create_time for ch in chapters if ch.create_time is not None]
     max_ct = max(create_times) if create_times else None
     chapter_sources = [
@@ -234,7 +225,7 @@ def _build_series_export_entry(
             title=ch.title,
             series_index=ch.series_index,
             text_path=Path(ch.path),
-            has_epub=int(ch.has_epub),
+            has_epub=bool(ch.has_epub),
         )
         for ch in chapters
         if ch.path

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from copixiv.core.draft import NovelDraft, NovelInfoLike, build_from_novel_info
-from copixiv.core.models import SOURCE_PIXIV, EpubStatus
+from copixiv.core.models import SOURCE_PIXIV
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.service import collect_author_names, writeback_author_names
@@ -52,6 +52,7 @@ async def _download_novels(
     stored_paths: dict[int, str] | None = None,
     asset_batch: AssetBatch | None = None,
     series_dirs: Mapping[int, Path] | None = None,
+    existing_ids_map: Mapping[int, int] | None = None,
 ) -> tuple[list[NovelDraft], list[tuple[int, str]]]:
     """Download novels via webview concurrently.
 
@@ -86,6 +87,7 @@ async def _download_novels(
             stored_path=(stored_paths or {}).get(nid),
             asset_batch=asset_batch,
             series_dirs=series_dirs,
+            existing_novel_id=(existing_ids_map or {}).get(nid),
         )
         if data is None:
             logger.warning(f"下载: #{nid} webview 返回空")
@@ -152,11 +154,16 @@ def _plan_batch(
 
     ids = {n.id for n in novels}
     repo = SQLAlchemyNovelRepository(uow.session)
-    existing = repo.get_existing_ids(ids)
+    existing_by_key = repo.get_existing_by_source_keys(SOURCE_PIXIV, (str(i) for i in ids))
+    existing_key_ints = {int(k) for k in existing_by_key if k.isdigit()}
+    existing_db_ids = {int(v.id) for v in existing_by_key.values()}
+    existing = existing_key_ints | (repo.get_existing_ids(ids - existing_key_ints))
+    existing_db_by_source_id: dict[int, int] = {
+        int(k): int(v.id) for k, v in existing_by_key.items() if k.isdigit()
+    }
+    for eid in existing:
+        existing_db_by_source_id.setdefault(eid, eid)
 
-    # Exclude new novels that have already failed too many times, while
-    # retrying existing rows that still have an active failure record (e.g.
-    # text persisted but asset/EPUB build failed on an earlier round).
     skip_ids: set[int] = set()
     retry_existing: set[int] = set()
     if failed_repo is not None and not force:
@@ -177,17 +184,24 @@ def _plan_batch(
         existing_meta = [
             build_from_novel_info(n) for n in novels if n.id in existing and n.id not in need_download
         ]
-        series_meta_ids = {d.id for d in existing_meta if d.series_id}
+        series_meta_ids = {
+            existing_db_by_source_id[d.id] for d in existing_meta if d.series_id and d.id is not None
+        } | existing_db_ids
         if series_meta_ids:
-            missing_index_ids = frozenset(repo.get_ids_missing_series_index(series_meta_ids))
+            missing_db_ids = repo.get_ids_missing_series_index(series_meta_ids)
+            db_to_source_id = {v: k for k, v in existing_db_by_source_id.items()}
+            missing_index_ids = frozenset(db_to_source_id.get(mid, mid) for mid in missing_db_ids)
 
-    # Dedup: the same id can appear twice in one discovered batch (a ranking
-    # / search page shifted between two offset requests).  Keeping both would
-    # download the body twice and then INSERT the same primary key twice in
-    # one transaction — a UniqueViolation that rolls back the *whole* batch,
-    # losing every other novel in it.
     download_ids = list(dict.fromkeys(n.id for n in novels if n.id in need_download))
-    stored_paths = repo.get_stored_paths(set(download_ids)) if download_ids else {}
+    stored_paths: dict[int, str] = {}
+    if download_ids:
+        dl_by_key = repo.get_existing_by_source_keys(SOURCE_PIXIV, (str(i) for i in download_ids))
+        for skey, sn in dl_by_key.items():
+            if skey.isdigit() and sn.path:
+                stored_paths[int(skey)] = sn.path
+        remaining = {i for i in download_ids if i not in stored_paths}
+        if remaining:
+            stored_paths.update(repo.get_stored_paths(remaining))
     return existing_meta, missing_index_ids, download_ids, stored_paths
 
 
@@ -219,7 +233,7 @@ def _upsert_batch(
         logger.info(f"_upsert_batch: metadata upsert done for {len(existing_meta)} existing novels")
 
     if downloaded:
-        success_ids = {d.id for d in downloaded}
+        success_ids = {d.id for d in downloaded if d.id is not None}
         already_in_db = SQLAlchemyNovelRepository(uow.session).get_existing_ids(success_ids)
         # ``path`` is fill-once by default ("non-empty wins"), because it is the
         # anchor every reader resolves and rewriting it would orphan the file
@@ -383,17 +397,29 @@ def _plan_round(
             for n in novels
             if n.id in need_set and n.series is not None and getattr(n.series, "id", None)
         }
-        series_paths = SQLAlchemyNovelRepository(uow.session).get_series_paths(series_ids)
+        repo = SQLAlchemyNovelRepository(uow.session)
+        series_paths: dict[int, list[str]] = {}
+        if series_ids:
+            by_key = repo.get_series_paths_by_source_keys(SOURCE_PIXIV, (str(s) for s in series_ids))
+            for skey, plist in by_key.items():
+                if skey.isdigit():
+                    series_paths[int(skey)] = plist
+            remaining_sids = series_ids - set(series_paths)
+            if remaining_sids:
+                series_paths.update(repo.get_series_paths(remaining_sids))
         return _RoundPlan(existing_meta, missing_index_ids, download_ids, stored_paths, series_paths)
 
     download_ids = list(dict.fromkeys(ids or []))
     stored_paths = {}
-    # Single-novel path: the id may already be known (re-download), in which
-    # case its body must go to the stored anchor, not to a path recomputed
-    # from a title that may have changed at the source.
     if download_ids:
-        # 调用方（``ingest``）用 ``read_transaction`` 包住本函数，事务边界在那里。
-        stored_paths = SQLAlchemyNovelRepository(uow.session).get_stored_paths(set(download_ids))
+        repo = SQLAlchemyNovelRepository(uow.session)
+        existing_by_key = repo.get_existing_by_source_keys(SOURCE_PIXIV, (str(i) for i in download_ids))
+        for skey, sn in existing_by_key.items():
+            if skey.isdigit() and sn.path:
+                stored_paths[int(skey)] = sn.path
+        remaining = {i for i in download_ids if i not in stored_paths}
+        if remaining:
+            stored_paths.update(repo.get_stored_paths(remaining))
     return _RoundPlan([], frozenset(), download_ids, stored_paths)
 
 
@@ -433,6 +459,7 @@ async def _download_round(
     stored_paths: dict[int, str],
     asset_batch: AssetBatch | None = None,
     series_dirs: Mapping[int, Path] | None = None,
+    existing_ids_map: Mapping[int, int] | None = None,
 ) -> tuple[list[NovelDraft], list[tuple[int, str]]]:
     """Download phase —— 并发网络 / 文件 I/O，**不碰数据库**。
 
@@ -615,7 +642,7 @@ async def ingest(
         new_count=new_count,
         # 正文文件这一轮被替换过的 id。只有下载阶段知道这件事（内容比较发生在
         # 那里），而 ``new_count`` 答不出它：改写正文的重抓不插入新行。
-        rewritten_ids={d.id for d in downloaded if d.rewrote_body},
+        rewritten_ids={d.id for d in downloaded if d.rewrote_body and d.id is not None},
     )
 
 
@@ -635,7 +662,7 @@ def _titles_by_id(
         if getattr(n, "title", None):
             titles.setdefault(n.id, n.title)
     for draft in downloaded:
-        if draft.title:
+        if draft.title and draft.id is not None:
             titles.setdefault(draft.id, draft.title)
     return titles
 
@@ -665,7 +692,9 @@ def _persist_round(
     """
     if done_ids:
         done_set = set(done_ids)
-        downloaded = [replace(d, has_epub=EpubStatus.DONE) if d.id in done_set else d for d in downloaded]
+        downloaded = [
+            replace(d, has_epub=True, file_missing=False) if d.id in done_set else d for d in downloaded
+        ]
 
     titles_out, new_titles_out, new_count = _upsert_batch(
         existing_meta,

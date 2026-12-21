@@ -44,7 +44,7 @@ def test_baseline_upgrade_downgrade_upgrade_and_metadata_parity(pg_test_engine):
 
         with isolated_engine.begin() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0008_scheduled_task_notify"
+            assert ver == "0009_v3_schema"
 
             # ORM Base.metadata parity (types & server defaults)
             mc = MigrationContext.configure(
@@ -122,10 +122,22 @@ def test_baseline_upgrade_downgrade_upgrade_and_metadata_parity(pg_test_engine):
             )
             assert {"tag_alias_pkey", "tag_alias_source_key", "ck_tag_alias_distinct"} <= alias_constraints
 
-            # Custom sequences, analyze tuning, and basic novel writes without tag table
-            assert conn.execute(text("SELECT nextval('novel_local_coord_seq')")).scalar_one() == 1
-            assert conn.execute(text("SELECT nextval('author_ext_id_seq')")).scalar_one() == 1
-            assert conn.execute(text("SELECT nextval('series_ext_id_seq')")).scalar_one() == 1
+            # Legacy negative-ID sequences are dropped at v3 head; PKs use IDENTITY sequences
+            assert conn.execute(text("SELECT to_regclass('novel_local_coord_seq')")).scalar() is None
+            assert conn.execute(text("SELECT to_regclass('author_ext_id_seq')")).scalar() is None
+            assert conn.execute(text("SELECT to_regclass('series_ext_id_seq')")).scalar() is None
+            assert (
+                conn.execute(text("SELECT pg_get_serial_sequence('author', 'author_id')")).scalar()
+                is not None
+            )
+            assert (
+                conn.execute(text("SELECT pg_get_serial_sequence('series', 'series_id')")).scalar()
+                is not None
+            )
+            assert conn.execute(text("SELECT pg_get_serial_sequence('novel', 'id')")).scalar() is not None
+            assert (
+                conn.execute(text("SELECT nextval(pg_get_serial_sequence('novel', 'id'))")).scalar_one() >= 1
+            )
 
             conn.execute(text("INSERT INTO author (author_id, author_name, source_key) VALUES (1, 'A', '1')"))
             conn.execute(
@@ -249,7 +261,7 @@ def test_0005_align_schema_drift_fixes_legacy_default_and_constraint(pg_test_eng
                 )
             )
 
-        command.upgrade(alembic_cfg, "head")
+        command.upgrade(alembic_cfg, "0005_align_schema_drift")
 
         with isolated_engine.begin() as conn:
             col_default = conn.execute(
@@ -278,6 +290,15 @@ def test_0005_align_schema_drift_fixes_legacy_default_and_constraint(pg_test_eng
             )
             assert "ck_tag_preference_value" in constraints
             assert "tag_preference_preference_check" not in constraints
+
+        command.upgrade(alembic_cfg, "head")
+        with isolated_engine.begin() as conn:
+            assert conn.execute(text("SELECT to_regclass('series_dead_letter')")).scalar() is None
+            mc = MigrationContext.configure(
+                conn,
+                opts={"compare_type": True, "compare_server_default": True},
+            )
+            assert compare_metadata(mc, Base.metadata) == []
     finally:
         isolated_engine.dispose()
         with pg_test_engine.begin() as admin_conn:
@@ -319,17 +340,12 @@ def test_0006_drop_tag_table_preserves_aliases_and_repopulates_on_downgrade(pg_t
                 )
             )
 
-        # Upgrade 0005 -> 0006 (head)
-        command.upgrade(alembic_cfg, "head")
+        # Upgrade 0005 -> 0006
+        command.upgrade(alembic_cfg, "0006_drop_tag_table")
         with isolated_engine.begin() as conn:
             assert conn.execute(text("SELECT to_regclass('tag')")).scalar() is None
             alias_rows = set(conn.execute(text("SELECT source, target FROM tag_alias ORDER BY id")).all())
             assert alias_rows == {("beta", "alpha"), ("orphan_src", "alpha")}
-            mc = MigrationContext.configure(
-                conn,
-                opts={"compare_type": True, "compare_server_default": True},
-            )
-            assert compare_metadata(mc, Base.metadata) == []
 
         # Downgrade 0006 -> 0005 restores tag table counts, tag_alias FKs, and triggers
         command.downgrade(alembic_cfg, "0005_align_schema_drift")
@@ -408,8 +424,8 @@ def test_0007_multi_source_roundtrip(pg_test_engine):
                 )
             )
 
-        # Upgrade 0006 -> 0007 (head)
-        command.upgrade(alembic_cfg, "head")
+        # Upgrade 0006 -> 0007
+        command.upgrade(alembic_cfg, "0007_multi_source_foundation")
         with isolated_engine.begin() as conn:
             assert conn.execute(text("SELECT to_regclass('token')")).scalar() is None
             assert conn.execute(text("SELECT source_key FROM author WHERE author_id = 1")).scalar_one() == "1"
@@ -441,12 +457,6 @@ def test_0007_multi_source_roundtrip(pg_test_engine):
                 )
             )
 
-            mc = MigrationContext.configure(
-                conn,
-                opts={"compare_type": True, "compare_server_default": True},
-            )
-            assert compare_metadata(mc, Base.metadata) == []
-
         # Downgrade 0007 -> 0006
         command.downgrade(alembic_cfg, "0006_drop_tag_table")
         with isolated_engine.begin() as conn:
@@ -461,6 +471,12 @@ def test_0007_multi_source_roundtrip(pg_test_engine):
 
         # Re-upgrade 0006 -> head
         command.upgrade(alembic_cfg, "head")
+        with isolated_engine.begin() as conn:
+            mc = MigrationContext.configure(
+                conn,
+                opts={"compare_type": True, "compare_server_default": True},
+            )
+            assert compare_metadata(mc, Base.metadata) == []
     finally:
         isolated_engine.dispose()
         with pg_test_engine.begin() as admin_conn:
@@ -488,8 +504,8 @@ def test_0008_scheduled_task_notify_roundtrip(pg_test_engine):
                 )
             )
 
-        # Upgrade 0007 -> 0008 (head)
-        command.upgrade(alembic_cfg, "head")
+        # Upgrade 0007 -> 0008
+        command.upgrade(alembic_cfg, "0008_scheduled_task_notify")
         with isolated_engine.begin() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
             assert ver == "0008_scheduled_task_notify"
@@ -506,12 +522,6 @@ def test_0008_scheduled_task_notify_roundtrip(pg_test_engine):
                 {"s": schema},
             ).one_or_none()
             assert th_notify_col == ("boolean", "YES")
-
-            mc = MigrationContext.configure(
-                conn,
-                opts={"compare_type": True, "compare_server_default": True},
-            )
-            assert compare_metadata(mc, Base.metadata) == []
 
         # Downgrade 0008 -> 0007 drops both notify columns
         command.downgrade(alembic_cfg, "0007_multi_source_foundation")

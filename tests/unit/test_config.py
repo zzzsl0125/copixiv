@@ -39,7 +39,13 @@ def test_env_overrides_yaml_deep_merge_lists_and_ignores_unrelated_env(
     # Direct AppConfig() does not implicitly read config.yaml from CWD
     direct = AppConfig()
     assert direct.backup.dir == "/tmp/from_env"
-    assert direct.path.download == "download"
+    assert direct.path.download is None
+    assert direct.download_dir == str(Path("./runtime") / "download")
+
+    monkeypatch.setenv("COPIXIV_DATA_DIR", str(tmp_path / "custom_data"))
+    custom_data_cfg = AppConfig()
+    assert custom_data_cfg.download_dir == str(tmp_path / "custom_data" / "download")
+    assert custom_data_cfg.exports_dir == str(tmp_path / "custom_data" / "exports")
 
 
 @pytest.mark.parametrize(

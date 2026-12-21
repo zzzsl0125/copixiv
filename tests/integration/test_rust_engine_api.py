@@ -38,8 +38,8 @@ def test_http_endpoints_rust_engine_and_live_mutations(
                     path=str(novel1_txt),
                     author_id=10,
                     author_name="Auth10",
-                    like=100,
-                    text=1000,
+                    likes=100,
+                    char_count=1000,
                     tags=["tagA"],
                 ),
                 NovelDraft(
@@ -48,18 +48,18 @@ def test_http_endpoints_rust_engine_and_live_mutations(
                     path="i/2.txt",
                     author_id=10,
                     author_name="Auth10",
-                    like=200,
-                    text=2000,
+                    likes=200,
+                    char_count=2000,
                     tags=["tagA", "spoiler"],
                 ),
                 NovelDraft(
-                    id=-5,
+                    id=5,
                     title="LocalFive",
-                    path="i/neg5.txt",
+                    path="i/local5.txt",
                     author_id=10,
                     author_name="Auth10",
-                    like=300,
-                    text=3000,
+                    likes=300,
+                    char_count=3000,
                     tags=["tagA"],
                 ),
                 NovelDraft(
@@ -68,13 +68,13 @@ def test_http_endpoints_rust_engine_and_live_mutations(
                     path="i/4.txt",
                     author_id=20,
                     author_name="Auth20",
-                    like=50,
-                    text=500,
+                    likes=50,
+                    char_count=500,
                     tags=["tagB"],
                 ),
             ]
         )
-        local_row = uow.session.get(models.Novel, -5)
+        local_row = uow.session.get(models.Novel, 5)
         assert local_row is not None
         local_row.source = "local"
 
@@ -88,7 +88,7 @@ def test_http_endpoints_rust_engine_and_live_mutations(
         r = client.get("/api/novels?order_by=like&order_direction=DESC&per_page=2")
         assert r.status_code == 200
         body = r.json()
-        assert [n["id"] for n in body["novels"]] == [-5, 2]
+        assert [n["id"] for n in body["novels"]] == [5, 2]
         assert body["cursor"] is not None
 
         r_p2 = client.get(
@@ -105,11 +105,11 @@ def test_http_endpoints_rust_engine_and_live_mutations(
 
         # Count, ids, sort-ids, match-ids
         assert client.get("/api/novels/count").json()["total"] == 4
-        assert client.get("/api/novels/ids").json()["ids"] == [-5, 1, 2, 4]
+        assert client.get("/api/novels/ids").json()["ids"] == [1, 2, 4, 5]
         assert client.post(
             "/api/novels/sort-ids",
-            json={"novel_ids": [4, 1, -5], "order_by": "id", "order_direction": "DESC"},
-        ).json()["ids"] == [-5, 4, 1]
+            json={"novel_ids": [4, 1, 5], "order_by": "id", "order_direction": "DESC"},
+        ).json()["ids"] == [5, 4, 1]
         assert client.post(
             "/api/novels/match-ids",
             json={"novel_ids": [1, 2, 4], "keyword": "One"},
@@ -131,7 +131,7 @@ def test_http_endpoints_rust_engine_and_live_mutations(
                 break
             assert isinstance(cursor_obj["seed"], str)
             assert isinstance(cursor_obj["h"], str)
-        assert set(rand_ids) == {-5, 1, 2, 4}
+        assert set(rand_ids) == {5, 1, 2, 4}
         assert len(rand_ids) == 4
 
         # Block tag via HTTP API -> immediate exclusion in /count, only_blocked, has_excluded
@@ -165,16 +165,16 @@ def test_http_endpoints_rust_engine_and_live_mutations(
         assert rfav["ids"] == [1]
         assert "truncated" not in rfav
         rsf = client.get("/api/novels/ids", params={"keyword": "is_special_follow:1"}).json()
-        assert rsf["ids"] == [-5, 1, 2]
+        assert rsf["ids"] == [1, 2, 5]
 
         # Direct Rust-hydrated /by-ids card projection preserves order, reflects bool flags,
         # and excludes removed `caption` field across both listing and PATCH contracts.
-        by_ids = client.post("/api/novels/by-ids", json={"novel_ids": [4, 1, -5, 999999]})
+        by_ids = client.post("/api/novels/by-ids", json={"novel_ids": [4, 1, 5, 999999]})
         assert by_ids.status_code == 200
         by_ids_body = by_ids.json()
         assert "truncated" not in by_ids_body
         by_ids_novels = by_ids_body["novels"]
-        assert [n["id"] for n in by_ids_novels] == [4, 1, -5]
+        assert [n["id"] for n in by_ids_novels] == [4, 1, 5]
         assert by_ids_novels[1]["is_favourite"] is True
         assert by_ids_novels[1]["is_special_follow"] is True
         assert by_ids_novels[0]["is_favourite"] is False
@@ -182,7 +182,7 @@ def test_http_endpoints_rust_engine_and_live_mutations(
         assert all("caption" not in n for n in by_ids_novels)
         assert all("caption" not in n for n in body["novels"])
 
-        bad_caption = client.patch("/api/novels/-5", json={"caption": "nope"})
+        bad_caption = client.patch("/api/novels/5", json={"caption": "nope"})
         assert bad_caption.status_code == 422
 
         # Legacy sync batch-download endpoints are removed; unified export runs via preview + batch-export + download
@@ -223,6 +223,7 @@ def test_http_endpoints_rust_engine_and_live_mutations(
                     uow=uow,
                     session_factory=committed_session_factory,
                     file_storage=FileStorage(str(tmp_path / "download")),
+                    exports_dir=str(app.state.config.exports_dir),
                     task_id=task_id,
                 ),
             )
@@ -236,10 +237,10 @@ def test_http_endpoints_rust_engine_and_live_mutations(
             assert zf.read("Auth10/One_1.txt") == b"Novel One Body"
 
         # PATCH returns NovelBase serialized directly from StoredNovel (no caption/source_key/path)
-        patched = client.patch("/api/novels/-5", json={"title": "LocalFiveEdited"})
+        patched = client.patch("/api/novels/5", json={"title": "LocalFiveEdited"})
         assert patched.status_code == 200
         patched_body = patched.json()
-        assert patched_body["id"] == -5
+        assert patched_body["id"] == 5
         assert patched_body["title"] == "LocalFiveEdited"
         assert patched_body["is_special_follow"] is True
         assert "title" in patched_body["editable_fields"]

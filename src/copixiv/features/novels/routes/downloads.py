@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse
 from copixiv.core.exceptions import NotFoundError
 from copixiv.core.naming import safe_filename
 from copixiv.deps import (
+    AppConfigDep,
     FileStorageDep,
     TaskManagerDep,
     UowDep,
@@ -33,11 +34,11 @@ def _strip_zip_suffix(name: str) -> str:
 @router.get("/export/{task_id}/download")
 def download_export_file(
     task_id: int,
-    file_storage: FileStorageDep,
+    app_config: AppConfigDep,
     task_manager: TaskManagerDep,
 ):
     """Stream a completed background export ZIP to the browser."""
-    file_path = Path(file_storage.download_dir) / f"batch_export_{task_id}.zip"
+    file_path = Path(app_config.exports_dir) / f"batch_export_{task_id}.zip"
     if not file_path.is_file():
         raise NotFoundError("导出文件不存在（可能已被自动清理），请重新导出")
 

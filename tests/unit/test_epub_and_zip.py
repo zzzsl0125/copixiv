@@ -12,7 +12,6 @@ from PIL import Image
 from tests.factories import make_minimal_epub
 
 from copixiv.core.draft import build_novel
-from copixiv.core.models import EpubStatus
 from copixiv.storage.epub import reader, state
 from copixiv.storage.epub.builder import EpubBuilder, EpubBuildResult
 from copixiv.storage.zip import build_batch_zip_to_file, zip_entry_path
@@ -35,16 +34,12 @@ def test_epub_builder_epub3_structure_spine_roundtrip_and_missing_images(tmp_pat
     target_txt.parent.mkdir(parents=True, exist_ok=True)
     target_txt.write_text(draft.content or "", encoding="utf-8")
     # Palette/RGBA PNG on disk for image 111 + cover; image 222 intentionally missing
-    Image.new("RGBA", (16, 16), (255, 0, 0, 128)).save(
-        target_txt.parent / f"{novel_id}_u_111.png",
-        format="PNG",
-    )
-    Image.new("RGB", (16, 16), (0, 128, 255)).save(
-        target_txt.parent / f"{novel_id}_c_cover.jpg",
-        format="JPEG",
-    )
+    img_111 = target_txt.parent / f"{novel_id}_u_111.png"
+    cover_file = target_txt.parent / f"{novel_id}_c_cover.jpg"
+    Image.new("RGBA", (16, 16), (255, 0, 0, 128)).save(img_111, format="PNG")
+    Image.new("RGB", (16, 16), (0, 128, 255)).save(cover_file, format="JPEG")
 
-    res = EpubBuilder().create_epub(draft)
+    res = EpubBuilder().create_epub(draft, cover_path=cover_file, image_map={"111": img_111})
     assert isinstance(res, EpubBuildResult)
     assert bool(res) is True
     assert res.ok is True
@@ -133,7 +128,7 @@ def test_zip_entry_path_formats_sanitization_and_validation():
         series_id=None,
         series_name=None,
         series_index=None,
-        has_epub=EpubStatus.DONE,
+        has_epub=True,
     )
     txt_fallback = SimpleNamespace(
         id=2,
@@ -142,7 +137,7 @@ def test_zip_entry_path_formats_sanitization_and_validation():
         series_id=None,
         series_name=None,
         series_index=None,
-        has_epub=EpubStatus.PENDING,
+        has_epub=False,
     )
 
     assert zip_entry_path(epub_ready, "prefer_epub", "{author_name}/{title}_{id}") == "A/One_1.epub"
@@ -178,7 +173,7 @@ def test_build_batch_zip_to_file_formats_compression_root_guard_and_progress(tmp
             series_id=None,
             series_name=None,
             series_index=None,
-            has_epub=EpubStatus.DONE,
+            has_epub=True,
         ),
         SimpleNamespace(
             id=2,
@@ -188,7 +183,7 @@ def test_build_batch_zip_to_file_formats_compression_root_guard_and_progress(tmp
             series_id=None,
             series_name=None,
             series_index=None,
-            has_epub=EpubStatus.PENDING,  # not DONE -> falls back to txt
+            has_epub=False,
         ),
         SimpleNamespace(
             id=3,
@@ -198,7 +193,7 @@ def test_build_batch_zip_to_file_formats_compression_root_guard_and_progress(tmp
             series_id=None,
             series_name=None,
             series_index=None,
-            has_epub=EpubStatus.NO_IMAGES,
+            has_epub=False,
         ),
         SimpleNamespace(
             id=4,
@@ -208,7 +203,7 @@ def test_build_batch_zip_to_file_formats_compression_root_guard_and_progress(tmp
             series_id=None,
             series_name=None,
             series_index=None,
-            has_epub=EpubStatus.NO_IMAGES,
+            has_epub=False,
         ),
     ]
     progress_calls: list[tuple[int, int]] = []
@@ -246,7 +241,7 @@ def test_build_batch_zip_to_file_direct_and_empty_guard(tmp_path: Path):
         series_id=None,
         series_name=None,
         series_index=None,
-        has_epub=EpubStatus.NO_IMAGES,
+        has_epub=False,
     )
     novel_missing = SimpleNamespace(
         id=2,
@@ -256,7 +251,7 @@ def test_build_batch_zip_to_file_direct_and_empty_guard(tmp_path: Path):
         series_id=None,
         series_name=None,
         series_index=None,
-        has_epub=EpubStatus.NO_IMAGES,
+        has_epub=False,
     )
 
     out_ok = tmp_path / "batch_export_1.zip"

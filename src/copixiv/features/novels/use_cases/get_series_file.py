@@ -8,9 +8,9 @@ from pathlib import Path
 
 from copixiv.core import naming as formats
 from copixiv.core.exceptions import NotFoundError
-from copixiv.core.models import SOURCE_PIXIV, EpubStatus
+from copixiv.core.models import SOURCE_PIXIV
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
-from copixiv.storage.epub.series_builder import (
+from copixiv.storage.epub.builder import (
     SeriesBookSpec,
     SeriesChapterSource,
     write_series_epub,
@@ -23,7 +23,7 @@ def build_series_download(
     fmt: str = "txt",
     *,
     novel_repo: SQLAlchemyNovelRepository,
-    download_root: str = "download",
+    download_root: str = "./runtime/download",
 ) -> tuple[Path, str, str]:
     """Synthesize a merged ``.txt`` or ``.epub`` temp file for *series_id*.
 
@@ -51,7 +51,7 @@ def build_series_download(
             title=ch.title,
             series_index=ch.series_index,
             text_path=Path(ch.path),
-            has_epub=int(ch.has_epub),
+            has_epub=bool(ch.has_epub),
         )
         for ch in chapters
         if ch.path
@@ -60,7 +60,7 @@ def build_series_download(
         raise NotFoundError(f"系列 #{series_id} 没有可用的本地正文文件")
 
     if fmt == formats.FormatMode.PREFER_EPUB:
-        actual_fmt = formats.EPUB if any(ch.has_epub == EpubStatus.DONE for ch in chapters) else formats.TEXT
+        actual_fmt = formats.EPUB if any(bool(ch.has_epub) for ch in chapters) else formats.TEXT
     else:
         actual_fmt = fmt
 

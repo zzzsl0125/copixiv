@@ -147,15 +147,23 @@ async def lookup_author_profile(
     key is ``ensure_exists``'s job, and that belongs to the write path).  Never
     raises: an unreachable Pixiv degrades to ``source='unknown'``.
     """
-    known = await read_transaction(
+    author_row = await read_transaction(
         uow,
-        lambda tx: SQLAlchemyAuthorRepository(tx.session).get_names_by_ids({author_id}),
+        lambda tx: SQLAlchemyAuthorRepository(tx.session).get_by_id(author_id),
     )
-    local_name = known.get(author_id)
-    if local_name:
-        return AuthorProfile(author_id, local_name, "local")
+    if author_row is not None:
+        local_name = author_row.get("author_name")
+        if local_name:
+            return AuthorProfile(author_id, local_name, "local")
+        src = str(author_row.get("source") or SOURCE_PIXIV)
+        if src != SOURCE_PIXIV:
+            return AuthorProfile(author_id, None, "unknown")
+        raw_key = str(author_row.get("source_key") or "")
+        remote_id = int(raw_key) if raw_key.isdigit() else author_id
+    else:
+        remote_id = author_id
 
-    name = await fetch_author_name(client, author_id)
+    name = await fetch_author_name(client, remote_id)
     if name:
         return AuthorProfile(author_id, name, "pixiv")
     return AuthorProfile(author_id, None, "unknown")

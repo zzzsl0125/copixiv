@@ -55,7 +55,7 @@ def test_library_uploads_http_contract(
         assert body["duplicate"] == 0
         assert body["failed"] == 1
         assert [r["status"] for r in body["results"]] == ["created", "created", "failed"]
-        assert all(r["novel_id"] < 0 for r in body["results"][:2])
+        assert all(r["novel_id"] > 0 for r in body["results"][:2])
 
         # 4. Duplicate TXT with preset author_id -> 200 duplicate
         dup_resp = client.post(

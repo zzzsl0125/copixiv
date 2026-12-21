@@ -38,11 +38,11 @@ from copixiv.core.sources import normalize_proxy_url
 
 
 class PathConfig(BaseModel):
-    """Filesystem paths for stored novel data."""
+    """Optional filesystem path overrides for stored novel data."""
 
     model_config = ConfigDict(extra="forbid")
 
-    download: str = "download"
+    download: str | None = None
 
 
 class PixivClientConfig(BaseModel):
@@ -76,11 +76,11 @@ class BatchDownloadConfig(BaseModel):
 
 
 class BackupConfig(BaseModel):
-    """Weekly database backup location."""
+    """Optional weekly database backup location override."""
 
     model_config = ConfigDict(extra="forbid")
 
-    dir: str = "backups"
+    dir: str | None = None
 
 
 class SecurityConfig(BaseModel):
@@ -149,6 +149,7 @@ class AppConfig(BaseSettings):
     )
 
     database_url: str = "postgresql+psycopg2://postgres@127.0.0.1:5433/copixiv"
+    data_dir: str = "./runtime"
 
     path: PathConfig = Field(default_factory=PathConfig)
     pixiv_client: PixivClientConfig = Field(default_factory=PixivClientConfig)
@@ -157,6 +158,26 @@ class AppConfig(BaseSettings):
     backup: BackupConfig = Field(default_factory=BackupConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     notifications: list[NotificationBackendConfig] = Field(default_factory=list)
+
+    @property
+    def download_dir(self) -> str:
+        """Resolved novel download directory (defaults to ``<data_dir>/download``)."""
+        return self.path.download or str(Path(self.data_dir) / "download")
+
+    @property
+    def backup_dir(self) -> str:
+        """Resolved database backup directory (defaults to ``<data_dir>/backups``)."""
+        return self.backup.dir or str(Path(self.data_dir) / "backups")
+
+    @property
+    def exports_dir(self) -> str:
+        """Resolved batch-export ZIP directory (``<data_dir>/exports``)."""
+        return str(Path(self.data_dir) / "exports")
+
+    @property
+    def log_dir(self) -> str:
+        """Resolved log directory (``<data_dir>/log``)."""
+        return str(Path(self.data_dir) / "log")
 
     @classmethod
     def settings_customise_sources(

@@ -9,8 +9,7 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
-from copixiv.core.models import EpubStatus
-from copixiv.storage.epub.series_builder import (
+from copixiv.storage.epub.builder import (
     SeriesBookSpec,
     SeriesChapterSource,
     format_chapter_heading,
@@ -96,33 +95,37 @@ def test_write_series_epub_packages_toc_cover_and_namespaced_images(tmp_path: Pa
     book_dir = root / "esj" / "冒險譚_50"
     book_dir.mkdir(parents=True)
 
-    ch1_txt = book_dir / "0001_第一章 啟程_-1.txt"
-    ch1_epub = book_dir / "0001_第一章 啟程_-1.epub"
-    ch2_txt = book_dir / "0002_重逢_-2.txt"
+    ch1_txt = book_dir / "0001_第一章 啟程_1.txt"
+    ch1_epub = book_dir / "0001_第一章 啟程_1.epub"
+    ch2_txt = book_dir / "0002_重逢_2.txt"
+    ch2_epub = book_dir / "0002_重逢_2.epub"
     ch1_txt.write_text("前文\n[uploadedimage:10]\n[pixivimage:99]\n后文", encoding="utf-8")
     ch2_txt.write_text("次章正文\n[uploadedimage:10]", encoding="utf-8")
 
-    # Disk fallback image & cover image
     cover_png = tmp_path / "tmp_cover.png"
     img10_png = tmp_path / "tmp_img10.png"
+    img2_png = tmp_path / "tmp_img2.png"
     _write_png(cover_png, (200, 10, 10))
     _write_png(img10_png, (10, 200, 10))
+    _write_png(img2_png, (10, 10, 200))
     _make_chapter_epub(
         ch1_epub,
         cover_bytes=cover_png.read_bytes(),
         images={"10": img10_png.read_bytes()},
     )
-    # Disk fallback image for ch2 (same image key '10' must be namespaced c0002_10 without colliding!)
-    _write_png(book_dir / "-2_u_10.png", (10, 10, 200))
+    _make_chapter_epub(
+        ch2_epub,
+        images={"10": img2_png.read_bytes()},
+    )
 
     spec = SeriesBookSpec(
-        series_id=-50,
+        series_id=50,
         title="冒險譚",
         author_name="譯者A",
         source="esj",
         chapters=[
-            SeriesChapterSource(-1, "第一章 啟程", 1, ch1_txt, epub_path=ch1_epub, has_epub=EpubStatus.DONE),
-            SeriesChapterSource(-2, "重逢", 2, ch2_txt, has_epub=EpubStatus.PENDING),
+            SeriesChapterSource(1, "第一章 啟程", 1, ch1_txt, epub_path=ch1_epub, has_epub=True),
+            SeriesChapterSource(2, "重逢", 2, ch2_txt, epub_path=ch2_epub, has_epub=True),
         ],
     )
     out_epub = tmp_path / "series.epub"
@@ -190,7 +193,7 @@ def test_build_batch_zip_with_mixed_standalone_and_series_entries(tmp_path: Path
         view=2,
         text=6,
         create_time=None,
-        has_epub=EpubStatus.NO_IMAGES,
+        has_epub=False,
         source="local",
         path=str(solo_path),
     )
@@ -209,7 +212,7 @@ def test_build_batch_zip_with_mixed_standalone_and_series_entries(tmp_path: Path
         title="合集",
         author_id=2,
         author_name="作者B",
-        has_epub=EpubStatus.DONE,
+        has_epub=True,
         source="pixiv",
     )
     # series_name & series_index cleared so default naming template avoids nested book folder

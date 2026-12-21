@@ -39,6 +39,7 @@ async def fetch_novel_and_assets(
     stored_path: str | None = None,
     asset_batch: AssetBatch | None = None,
     series_dirs: Mapping[int, Path] | None = None,
+    existing_novel_id: int | None = None,
 ) -> NovelDraft | None:
     """Fetch a novel from Pixiv and persist its text + assets.
 
@@ -73,6 +74,8 @@ async def fetch_novel_and_assets(
         return None
 
     data = build_from_webview(resp, file_storage.download_dir)
+    if existing_novel_id is not None:
+        data = replace(data, id=existing_novel_id)
     if anchor := file_storage.adopt_anchor(stored_path):
         data = replace(data, path=anchor)
     elif (
@@ -84,7 +87,7 @@ async def fetch_novel_and_assets(
             data,
             path=str(
                 file_storage.novel_text_path(
-                    data.id,
+                    int(data.id if data.id is not None else novel_id),
                     data.title,
                     source=data.source,
                     series_id=data.series_id,
@@ -107,11 +110,12 @@ async def fetch_novel_and_assets(
     # Note the write below passes ``force=True``: ``save_novel_text``'s own
     # "file exists → skip" heuristic is exactly what the comparison just
     # overruled, so it must not be allowed to veto the write a second time.
+    resolved_id = int(data.id if data.id is not None else novel_id)
     content = data.content
     unchanged = False
     if content:
         local = file_storage.read_novel_text(
-            data.id,
+            resolved_id,
             data.title,
             anchor=data.path,
         )
@@ -120,7 +124,7 @@ async def fetch_novel_and_assets(
     rewrote = bool(content) and not unchanged
     if rewrote and content is not None:
         file_storage.save_novel_text(
-            data.id,
+            resolved_id,
             data.title,
             content,
             # ``data.path`` is the anchor: the stored path for a known row,
@@ -129,12 +133,12 @@ async def fetch_novel_and_assets(
             anchor=data.path,
         )
     elif content:
-        logger.info(f"下载: #{data.id} 正文未变，保留本地副本")
+        logger.info(f"下载: #{resolved_id} 正文未变，保留本地副本")
 
     if rewrote:
-        data = replace(data, rewrote_body=True)
+        data = replace(data, rewrote_body=True, has_epub=False, file_missing=False)
     elif stored_path is not None:
-        data = replace(data, has_epub=None)
+        data = replace(data, has_epub=None, file_missing=False)
 
     # Download assets in background.  Still called when the body is unchanged
     # — that path also heals a missing/corrupt EPUB — but without force, so an

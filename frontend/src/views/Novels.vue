@@ -259,7 +259,7 @@ const applyNovelStateChange = (payload: NovelStateChange, authorId?: number) => 
 }
 
 const handleDownloadNovel = (novel: Novel) => {
-  const fmt = novel.has_epub === 2 ? 'epub' : 'txt'
+  const fmt = novel.has_epub ? 'epub' : 'txt'
   if (novel.is_series && novel.series_id != null) {
     downloadUrl(novelApi.seriesDownloadUrl(novel.series_id, fmt))
     return

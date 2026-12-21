@@ -9,7 +9,23 @@ from collections.abc import Sequence
 
 from alembic import op
 
-from copixiv.db.pg_objects import AUTHOR_EXT_ID_SEQUENCE_SQL, SERIES_EXT_ID_SEQUENCE_SQL
+_AUTHOR_EXT_ID_SEQUENCE_SQL = """
+CREATE SEQUENCE IF NOT EXISTS author_ext_id_seq
+    AS bigint
+    START WITH 1
+    INCREMENT BY 1
+    MINVALUE 1
+    NO CYCLE
+"""
+
+_SERIES_EXT_ID_SEQUENCE_SQL = """
+CREATE SEQUENCE IF NOT EXISTS series_ext_id_seq
+    AS bigint
+    START WITH 1
+    INCREMENT BY 1
+    MINVALUE 1
+    NO CYCLE
+"""
 
 revision: str = "0007_multi_source_foundation"
 down_revision: str | Sequence[str] | None = "0006_drop_tag_table"
@@ -23,8 +39,8 @@ _ENTITY_TABLES: tuple[tuple[str, str], ...] = (
 
 
 def upgrade() -> None:
-    op.execute(AUTHOR_EXT_ID_SEQUENCE_SQL)
-    op.execute(SERIES_EXT_ID_SEQUENCE_SQL)
+    op.execute(_AUTHOR_EXT_ID_SEQUENCE_SQL)
+    op.execute(_SERIES_EXT_ID_SEQUENCE_SQL)
 
     for table, pk_col in _ENTITY_TABLES:
         op.execute(f"ALTER TABLE {table} ADD COLUMN source TEXT NOT NULL DEFAULT 'pixiv'::text")

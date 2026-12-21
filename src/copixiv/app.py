@@ -158,8 +158,8 @@ def create_app(
     run_background_tasks: bool = True,
 ):
     """Build the FastAPI app; DB/HTTP/Rust singletons start inside lifespan."""
-    setup_logging(log_dir)
     resolved_config = resolve_config(config)
+    setup_logging(log_dir or resolved_config.log_dir)
 
     from fastapi import FastAPI
     from fastapi.middleware.cors import CORSMiddleware

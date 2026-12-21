@@ -12,7 +12,6 @@ from sqlalchemy import select
 from tests.factories import make_local_novel
 
 from copixiv.core.exceptions import NotFoundError, ValidationError
-from copixiv.core.models import EpubStatus
 from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.novels.field_policy import editable_fields
@@ -127,8 +126,8 @@ async def test_ingest_persists_new_updates_existing_metadata_and_records_failure
     with committed_session_factory() as session:
         n101 = session.get(models.Novel, 101)
         assert n101 is not None
-        assert n101.author_name == "AuthorTen"
-        assert n101.has_epub == EpubStatus.NO_IMAGES
+        assert n101.has_epub is False
+        assert n101.file_missing is False
         assert Path(n101.path).is_file()
         author10 = session.get(models.Author, 10)
         assert author10 is not None
@@ -142,8 +141,8 @@ async def test_ingest_persists_new_updates_existing_metadata_and_records_failure
         assert failed102 is not None
         assert failed102.novel_id == 102
 
-        # Mark 101 DONE manually; a metadata-only ingest via novelInfo must preserve DONE
-        n101.has_epub = EpubStatus.DONE
+        # Mark 101 has_epub=True manually; a metadata-only ingest via novelInfo must preserve True
+        n101.has_epub = True
         session.commit()
 
     info101 = _fake_novel_info(101, title="Novel 101 Updated")
@@ -159,7 +158,7 @@ async def test_ingest_persists_new_updates_existing_metadata_and_records_failure
         n101_after = session.get(models.Novel, 101)
         assert n101_after is not None
         assert n101_after.title == "Novel 101 Updated"
-        assert n101_after.has_epub == EpubStatus.DONE
+        assert n101_after.has_epub is True
 
 
 @pytest.mark.asyncio
@@ -180,33 +179,33 @@ async def test_update_novel_metadata_policy_and_unlink_semantics(
                 id=501,
                 title="PixivBook",
                 author_id=77,
-                author_name="LocalAuth",
                 path=str(tmp_path / "501.txt"),
                 source="pixiv",
                 source_key="501",
-                has_epub=EpubStatus.NO_IMAGES,
+                has_epub=False,
+                file_missing=False,
+                create_time=datetime.now(UTC),
             )
         )
         uow.session.add(
             make_local_novel(
-                -501,
+                502,
                 title="LocalOrig",
                 author_id=77,
-                author_name="LocalAuth",
-                path=str(tmp_path / "-501.txt"),
+                path=str(tmp_path / "502.txt"),
             )
         )
 
     with pytest.raises(ValidationError, match="没有要更新的字段"):
-        await update_novel_metadata(-501, {}, uow=uow, client=fake_pixiv_client)
+        await update_novel_metadata(502, {}, uow=uow, client=fake_pixiv_client)
     with pytest.raises(ValidationError, match="章节号必须是正整数"):
         await update_novel_metadata(501, {"series_index": 0}, uow=uow, client=fake_pixiv_client)
     with pytest.raises(ValidationError, match="仅本地书可编辑"):
         await update_novel_metadata(501, {"title": "CannotChange"}, uow=uow, client=fake_pixiv_client)
 
-    # Local novel can attach author/series, then unlink them with asymmetric semantics
+    # Local novel can attach author/series, then unlink them
     updated = await update_novel_metadata(
-        -501,
+        502,
         {
             "title": "LocalRenamed",
             "author_id": 77,
@@ -222,7 +221,6 @@ async def test_update_novel_metadata_policy_and_unlink_semantics(
 
     assert isinstance(updated, StoredNovel)
     assert not hasattr(updated, "caption")
-    assert not hasattr(updated, "source_key")
     assert updated.title == "LocalRenamed"
     assert updated.series_name == "LocalSeries"
     assert updated.series_index == 3
@@ -231,14 +229,14 @@ async def test_update_novel_metadata_policy_and_unlink_semantics(
     assert updated.create_time.astimezone(UTC) == datetime(2026, 10, 19, 0, 0, tzinfo=UTC)
 
     unlinked = await update_novel_metadata(
-        -501,
+        502,
         {"author_id": None, "series_id": None},
         uow=uow,
         client=fake_pixiv_client,
     )
-    # Unlinking author preserves display name; unlinking series clears id, name, and index
+    # In v3 display names come strictly from JOIN author/series
     assert unlinked.author_id is None
-    assert unlinked.author_name == "LocalAuth"
+    assert unlinked.author_name is None
     assert unlinked.series_id is None
     assert unlinked.series_name is None
     assert unlinked.series_index is None
@@ -249,12 +247,15 @@ async def test_batch_tag_delete_and_download_by_ids(
     committed_session_factory,
     tmp_path: Path,
 ):
-    storage = FileStorage(str(tmp_path))
-    p1 = tmp_path / "b1.txt"
-    p2 = tmp_path / "b2.txt"
+    storage = FileStorage(str(tmp_path / "download"))
+    exports_dir = tmp_path / "exports"
+    p1 = tmp_path / "download" / "b1.txt"
+    p2 = tmp_path / "download" / "b2.txt"
+    p1.parent.mkdir(parents=True, exist_ok=True)
     p1.write_text("body 1", encoding="utf-8")
     p2.write_text("body 2", encoding="utf-8")
 
+    now = datetime.now(UTC)
     uow = SqlUnitOfWork(committed_session_factory)
     with uow.begin():
         uow.session.add(models.Author(author_id=10, author_name="Auth10", source_key="10"))
@@ -264,12 +265,13 @@ async def test_batch_tag_delete_and_download_by_ids(
                     id=1001,
                     title="B1",
                     author_id=10,
-                    author_name="Auth10",
                     path=str(p1),
-                    text=6,
-                    like=5,
-                    view=20,
-                    has_epub=EpubStatus.NO_IMAGES,
+                    char_count=6,
+                    likes=5,
+                    views=20,
+                    has_epub=False,
+                    file_missing=False,
+                    create_time=now,
                     tags=["old"],
                     source="pixiv",
                     source_key="1001",
@@ -278,12 +280,13 @@ async def test_batch_tag_delete_and_download_by_ids(
                     id=1002,
                     title="B2",
                     author_id=10,
-                    author_name="Auth10",
                     path=str(p2),
-                    text=6,
-                    like=5,
-                    view=20,
-                    has_epub=EpubStatus.NO_IMAGES,
+                    char_count=6,
+                    likes=5,
+                    views=20,
+                    has_epub=False,
+                    file_missing=False,
+                    create_time=now,
                     tags=[],
                     source="pixiv",
                     source_key="1002",
@@ -322,6 +325,7 @@ async def test_batch_tag_delete_and_download_by_ids(
         uow=uow,
         session_factory=committed_session_factory,
         file_storage=storage,
+        exports_dir=str(exports_dir),
         task_id=exp_task_id,
     )
     export_res = await batch_export(
@@ -329,7 +333,7 @@ async def test_batch_tag_delete_and_download_by_ids(
         ctx,
     )
     assert "批量导出完成：共 2/3 篇" in export_res.summary
-    zip_path = tmp_path / f"batch_export_{exp_task_id}.zip"
+    zip_path = exports_dir / f"batch_export_{exp_task_id}.zip"
     assert zip_path.is_file()
     with zipfile.ZipFile(zip_path) as zf:
         assert len(zf.namelist()) == 2
@@ -359,7 +363,7 @@ async def test_sync_novel_preserves_author_name_on_fetch_failure_and_clears_seri
 
     uow = SqlUnitOfWork(committed_session_factory)
     with uow.begin():
-        uow.session.add(models.Author(author_id=20, author_name=None, source_key="20"))
+        uow.session.add(models.Author(author_id=20, author_name="KeepMe", source_key="20"))
         uow.session.add(models.Series(series_id=300, series_name="OldSeries", author_id=20, source_key="300"))
         uow.session.flush()
         uow.session.add(
@@ -367,13 +371,12 @@ async def test_sync_novel_preserves_author_name_on_fetch_failure_and_clears_seri
                 id=2001,
                 title="OldTitle",
                 author_id=20,
-                author_name="KeepMe",
                 series_id=300,
-                series_name="OldSeries",
                 series_index=5,
                 path=str(tmp_path / "2001.txt"),
                 source="pixiv",
                 source_key="2001",
+                create_time=datetime.now(UTC),
             )
         )
 
@@ -416,10 +419,10 @@ def test_delete_novel_single_lookup_and_oserror_resilience(
                 id=3001,
                 title="ToDel",
                 author_id=30,
-                author_name="Auth30",
                 path=str(file_path),
                 source="pixiv",
                 source_key="3001",
+                create_time=datetime.now(UTC),
             )
         )
 
@@ -492,7 +495,8 @@ async def test_ingest_merges_done_ids_and_skips_get_skip_ids_on_redownload(
     with committed_session_factory() as session:
         n4001 = session.get(models.Novel, 4001)
         assert n4001 is not None
-        assert n4001.has_epub == EpubStatus.DONE
+        assert n4001.has_epub is True
+        assert n4001.file_missing is False
 
 
 @pytest.mark.asyncio
@@ -509,16 +513,18 @@ async def test_ingest_existing_meta_resolves_missing_series_index_and_skips_reti
         session.add_all(
             [
                 models.Series(series_id=500, series_name="S500", author_id=50, source_key="500"),
-                models.Series(series_id=501, series_name="S501", author_id=50, source_key="501"),
-                models.SeriesDeadLetter(
+                models.Series(
                     series_id=501,
-                    consecutive_failures=3,
-                    last_error="roster_absent",
-                    retired_at=datetime.now(UTC),
+                    series_name="S501",
+                    author_id=50,
+                    source_key="501",
+                    index_sync_failures=3,
+                    index_sync_retired_at=datetime.now(UTC),
                 ),
             ]
         )
         session.flush()
+        now = datetime.now(UTC)
         session.add_all(
             [
                 # Standalone novel later added to series 500 -> must resolve index
@@ -526,30 +532,28 @@ async def test_ingest_existing_meta_resolves_missing_series_index_and_skips_reti
                     id=5001,
                     title="Standalone->Series",
                     author_id=50,
-                    author_name="Auth50",
                     source_key="5001",
+                    create_time=now,
                 ),
                 # Already indexed in series 500 -> must NOT trigger roster fetch on its own
                 models.Novel(
                     id=5002,
                     title="AlreadyIndexed",
                     author_id=50,
-                    author_name="Auth50",
                     series_id=500,
-                    series_name="S500",
                     series_index=1,
                     source_key="5002",
+                    create_time=now,
                 ),
                 # Missing index in retired series 501 -> must NOT poll roster every round
                 models.Novel(
                     id=5003,
                     title="RetiredSeries",
                     author_id=50,
-                    author_name="Auth50",
                     series_id=501,
-                    series_name="S501",
                     series_index=None,
                     source_key="5003",
+                    create_time=now,
                 ),
             ]
         )
@@ -635,13 +639,12 @@ async def test_sync_novel_resolves_series_index_when_added_to_or_moved_between_s
                 id=6001,
                 title="Moved",
                 author_id=60,
-                author_name="Auth60",
                 series_id=600,
-                series_name="OldS",
                 series_index=5,
                 path=str(tmp_path / "6001.txt"),
                 source="pixiv",
                 source_key="6001",
+                create_time=datetime.now(UTC),
             )
         )
 
@@ -679,23 +682,26 @@ async def test_ingest_retries_existing_novel_with_retryable_failure_and_stops_at
     with committed_session_factory() as session:
         session.add(models.Author(author_id=70, author_name="Auth70", source_key="70"))
         session.flush()
+        now = datetime.now(UTC)
         session.add_all(
             [
                 models.Novel(
                     id=7001,
                     title="RetryableAsset",
                     author_id=70,
-                    author_name="Auth70",
-                    has_epub=EpubStatus.PENDING,
+                    has_epub=False,
+                    file_missing=False,
                     source_key="7001",
+                    create_time=now,
                 ),
                 models.Novel(
                     id=7002,
                     title="ExhaustedAsset",
                     author_id=70,
-                    author_name="Auth70",
-                    has_epub=EpubStatus.PENDING,
+                    has_epub=False,
+                    file_missing=False,
                     source_key="7002",
+                    create_time=now,
                 ),
             ]
         )

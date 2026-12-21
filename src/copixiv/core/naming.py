@@ -98,33 +98,27 @@ _safe_source_subdir = source_subdir
 def build_path(
     novel_id: int | str,
     title: str,
-    download_dir: str = "download",
+    download_dir: str = "./runtime/download",
     *,
     kind: str = TEXT,
     source: str | None = None,
     series_id: int | None = None,
     series_name: str | None = None,
-    series_key: str | None = None,
     series_index: int | None = None,
     series_dir: str | Path | None = None,
 ) -> str:
-    """Generate a bounded path under *download_dir* matching the multi-source layout.
+    """Generate a bounded path under *download_dir* matching the v3 unified layout.
 
     - Series works (``series_id is not None``):
-      ``{download_dir}/{source}/{safe_series_name}_{series_key}/{0001}_{safe_title}_{novel_id}{ext}``
+      ``{download_dir}/{source}/{safe_series_name}_{series_id}/{0001}_{safe_title}_{novel_id}{ext}``
       (omitting the ``{0001}_`` prefix when ``series_index`` is missing/<=0; reusing
       *series_dir* directly when provided).
-    - Standalone Pixiv works (``source == "pixiv"`` and ``series_id is None``):
-      ``{download_dir}/pixiv/{4_digit_shard}/{safe_title}_{novel_id}{ext}``.
-    - Standalone non-Pixiv works (``local``, etc.):
-      ``{download_dir}/{safe_source}/{safe_title}_{novel_id}{ext}``.
+    - Standalone works (all sources, ``series_id is None``):
+      ``{download_dir}/{source}/{id // 10_000:04d}/{safe_title}_{novel_id}{ext}``.
     """
     id_int = int(novel_id)
     normalized_source = source.strip() if source is not None else ""
-    if normalized_source:
-        effective_source = source_subdir(normalized_source)
-    else:
-        effective_source = LOCAL_SUBDIR if id_int < 0 else SOURCE_PIXIV
+    effective_source = source_subdir(normalized_source) if normalized_source else SOURCE_PIXIV
 
     index_prefix = (
         f"{series_index:04d}_"
@@ -135,18 +129,13 @@ def build_path(
     if series_dir is not None:
         parent = Path(series_dir)
     elif series_id is not None:
-        raw_key = str(series_key).strip() if series_key else str(series_id)
-        key_str = source_subdir(raw_key)
-        dir_suffix = f"_{key_str}"
+        dir_suffix = f"_{series_id}"
         max_series_bytes = max(1, 240 - len(dir_suffix.encode("utf-8")))
         folder_name = f"{safe_filename(series_name or title, max_length=max_series_bytes)}{dir_suffix}"
         parent = Path(download_dir) / effective_source / folder_name
-    elif effective_source == SOURCE_PIXIV:
-        abs_id = abs(id_int)
-        shard = "0000" if abs_id < 10_000_000 else str(abs_id).zfill(8)[:4]
-        parent = Path(download_dir) / SOURCE_PIXIV / shard
     else:
-        parent = Path(download_dir) / effective_source
+        shard = f"{id_int // 10_000:04d}"
+        parent = Path(download_dir) / effective_source / shard
 
     reserved = len(f"{index_prefix}_{id_int}{SUFFIXES[EPUB]}".encode()) + 1
     filename = (
@@ -318,20 +307,25 @@ class NovelNamingTemplate:
         if "{source}" in self._template:
             yield "source", str(getattr(novel, "source", "") or "")
 
-        for key in (
-            "title",
-            "author_name",
-            "author_id",
-            "like",
-            "view",
-            "text",
-            "series_name",
-            "series_index",
+        for key, fallback in (
+            ("title", None),
+            ("author_name", None),
+            ("author_id", None),
+            ("likes", "like"),
+            ("like", "likes"),
+            ("views", "view"),
+            ("view", "views"),
+            ("char_count", "text"),
+            ("text", "char_count"),
+            ("series_name", None),
+            ("series_index", None),
         ):
             placeholder = "{" + key + "}"
             if placeholder not in self._template:
                 continue
             value = getattr(novel, key, None)
+            if value is None and fallback is not None:
+                value = getattr(novel, fallback, None)
             if key == "author_name" and not value:
                 yield key, UNKNOWN_AUTHOR
             elif key == "series_index" and value == 0 or value is None:

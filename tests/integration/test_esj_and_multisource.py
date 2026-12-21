@@ -21,7 +21,7 @@ from tests.factories import make_local_novel, make_test_app
 
 from copixiv.core.draft import build_novel
 from copixiv.core.exceptions import ValidationError
-from copixiv.core.models import SOURCE_ESJ, SOURCE_LOCAL, SOURCE_PIXIV, EpubStatus
+from copixiv.core.models import SOURCE_ESJ, SOURCE_LOCAL, SOURCE_PIXIV
 from copixiv.core.naming import NovelNamingTemplate
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
@@ -29,6 +29,7 @@ from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.failures.repo import MAX_RETRIES, FailedNovelRepository
 from copixiv.features.novels.ingest import BookChapterIngestor, BookIngestOutcome, persist_novels
 from copixiv.features.novels.ingest.asset_pipeline import NovelAssetPipeline
+from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.novels.use_cases.batch_edit_metadata import batch_edit_metadata
 from copixiv.features.novels.use_cases.delete_novel import delete_novel
 from copixiv.features.novels.use_cases.discovery import retry_failed_novels
@@ -359,14 +360,14 @@ async def test_book_chapter_ingestor_ingest_book_end_to_end_and_idempotent_refre
             author = session.execute(
                 select(models.Author).where(models.Author.source == SOURCE_ESJ)
             ).scalar_one()
-            assert author.author_id < 0
+            assert author.author_id > 0
             assert author.source_key == "uid:77"
             assert author.author_name == "原創作者甲"
 
             series = session.execute(
                 select(models.Series).where(models.Series.source == SOURCE_ESJ)
             ).scalar_one()
-            assert series.series_id < 0
+            assert series.series_id > 0
             assert series.source_key == "100"
             assert series.series_name == "異世界冒險錄"
             assert series.author_id == author.author_id
@@ -380,21 +381,21 @@ async def test_book_chapter_ingestor_ingest_book_end_to_end_and_idempotent_refre
             assert set(novels) == {"100/1001", "100/1002", "100/1003"}
 
             n1, n2, n3 = novels["100/1001"], novels["100/1002"], novels["100/1003"]
-            assert n1.id < 0
-            assert n2.id < 0
-            assert n3.id < 0
+            assert n1.id > 0
+            assert n2.id > 0
+            assert n3.id > 0
             assert n1.author_id == author.author_id
             assert n1.series_id == series.series_id
             assert (n1.series_index, n2.series_index, n3.series_index) == (1, 2, 3)
-            assert n1.like == 1234
-            assert n1.view == 12500
+            assert n1.likes == 1234
+            assert n1.views == 12500
             assert n1.tags == ["冒險", "奇幻", "異世界"]
-            assert n1.has_epub == EpubStatus.DONE
-            assert n2.has_epub == EpubStatus.DONE
-            assert n3.has_epub == EpubStatus.NO_IMAGES
+            assert n1.has_epub is True
+            assert n2.has_epub is True
+            assert n3.has_epub is False
 
             esj_dir = Path(storage.download_dir) / "esj"
-            book_dir = esj_dir / "異世界冒險錄_100"
+            book_dir = esj_dir / f"異世界冒險錄_{series.series_id}"
             for row in (n1, n2, n3):
                 assert row.path is not None
                 txt_path = Path(row.path)
@@ -485,12 +486,12 @@ async def test_book_chapter_ingestor_ingest_book_end_to_end_and_idempotent_refre
             assert u2 is not None
             assert u3 is not None
             assert (u1.series_index, u3.series_index, u2.series_index) == (1, 3, 4)
-            assert (u1.like, u1.view) == (8888, 99999)
-            assert (u2.like, u2.view) == (8888, 99999)
-            assert (u3.like, u3.view) == (8888, 99999)
-            assert u1.has_epub == EpubStatus.DONE
-            assert u2.has_epub == EpubStatus.DONE
-            assert u3.has_epub == EpubStatus.NO_IMAGES
+            assert (u1.likes, u1.views) == (8888, 99999)
+            assert (u2.likes, u2.views) == (8888, 99999)
+            assert (u3.likes, u3.views) == (8888, 99999)
+            assert u1.has_epub is True
+            assert u2.has_epub is True
+            assert u3.has_epub is False
             assert set(u1.tags) == {"冒險", "奇幻", "手動標籤", "熱血", "異世界"}
             assert set(u2.tags) == {"冒險", "奇幻", "熱血", "異世界"}
     finally:
@@ -576,7 +577,7 @@ def test_esj_single_chapter_sync_and_retry_failed_novels(
             ).scalar_one()
             n1_id = int(n1.id)
             original_path = str(n1.path)
-            assert n1.has_epub == EpubStatus.DONE
+            assert n1.has_epub is True
 
         # 1) POST /api/novels/{id}/sync updates text & book metadata while preserving path and has_epub
         outline_sync = _book_outline_html(
@@ -615,7 +616,7 @@ def test_esj_single_chapter_sync_and_retry_failed_novels(
         assert sync_body["like"] == 777
         assert sync_body["view"] == 5000
         assert sync_body["text"] == len(updated_body)
-        assert sync_body["has_epub"] == int(EpubStatus.DONE)
+        assert sync_body["has_epub"] is True
         assert set(sync_body["tags"]) == {"奇幻", "修訂版"}
         assert sync_body["external_url"] == "https://www.esjzone.cc/forum/100/1001.html"
         assert sync_body["can_sync"] is True
@@ -624,7 +625,7 @@ def test_esj_single_chapter_sync_and_retry_failed_novels(
             n1_after = session.get(models.Novel, n1_id)
             assert n1_after is not None
             assert n1_after.path == original_path
-            assert n1_after.has_epub == EpubStatus.DONE
+            assert n1_after.has_epub is True
             assert Path(original_path).read_text(encoding="utf-8") == updated_body
 
         # 2) Remote 404 during sync returns HTTP 404
@@ -734,7 +735,7 @@ def test_esj_single_chapter_sync_and_retry_failed_novels(
             n_unlocked = session.execute(
                 select(models.Novel).where(models.Novel.source_key == "100/1004")
             ).scalar_one()
-            assert n_unlocked.id < 0
+            assert n_unlocked.id > 0
             assert n_unlocked.series_index == 2
             assert n_unlocked.path is not None
             assert Path(n_unlocked.path).read_text(encoding="utf-8") == "密碼解鎖後的正文內容"
@@ -913,9 +914,9 @@ def test_sources_fetch_api_validation_and_source_fetch_task(
             ).scalar_one_or_none()
             pixiv_9001 = session.get(models.Novel, 9001)
 
-            assert esj_201.id < 0
+            assert esj_201.id > 0
             assert esj_201.source == SOURCE_ESJ
-            assert esj_202.id < 0
+            assert esj_202.id > 0
             assert esj_202.source == SOURCE_ESJ
             assert esj_202.series_index == 1
             assert esj_202_skipped is None
@@ -989,7 +990,7 @@ def test_cross_source_novel_hydration_and_dynamic_esj_base_url(
                     title="Pixiv跨源測試",
                     author_id=50020,
                     author_name="Pixiv作者",
-                    has_epub=EpubStatus.NO_IMAGES,
+                    has_epub=False,
                     download_dir=str(download_dir),
                 ),
             ],
@@ -1000,30 +1001,28 @@ def test_cross_source_novel_hydration_and_dynamic_esj_base_url(
                     id=esj_nid,
                     title="ESJ跨源測試章",
                     author_id=esj_aid,
-                    author_name="ESJ作者",
                     series_id=esj_sid,
-                    series_name="ESJ書名",
                     series_index=1,
                     path=str(download_dir / "esj" / f"ESJ跨源測試章_{esj_nid}.txt"),
-                    like=10,
-                    view=100,
-                    text=50,
-                    has_epub=EpubStatus.NO_IMAGES,
+                    likes=10,
+                    views=100,
+                    char_count=50,
+                    has_epub=False,
+                    file_missing=False,
                     tags=["奇幻"],
                     source=SOURCE_ESJ,
                     source_key="500/5001",
                 ),
                 make_local_novel(
-                    -200,
+                    200,
                     title="Local跨源測試",
                     author_id=None,
-                    author_name="本地作者",
-                    path=str(download_dir / "local" / "Local跨源測試_-200.txt"),
+                    path=str(download_dir / "local" / "0000" / "Local跨源測試_200.txt"),
                 ),
             ]
         )
         uow.session.flush()
-        engine_delta.record_novel_upserts(uow.session, [esj_nid, -200])
+        engine_delta.record_novel_upserts(uow.session, [esj_nid, 200])
 
     app = make_test_app(committed_session_factory, tmp_path)
     with TestClient(app, base_url="http://localhost") as client:
@@ -1035,9 +1034,9 @@ def test_cross_source_novel_hydration_and_dynamic_esj_base_url(
             list_res = client.get("/api/novels", params={"order_by": "id", "per_page": 20})
             assert list_res.status_code == 200
             by_id_list = {item["id"]: item for item in list_res.json()["novels"]}
-            assert set(by_id_list) >= {esj_nid, 5002, -200}
+            assert set(by_id_list) >= {esj_nid, 5002, 200}
 
-            by_ids_res = client.post("/api/novels/by-ids", json={"novel_ids": [esj_nid, 5002, -200]})
+            by_ids_res = client.post("/api/novels/by-ids", json={"novel_ids": [esj_nid, 5002, 200]})
             assert by_ids_res.status_code == 200
             by_id_cards = {item["id"]: item for item in by_ids_res.json()["novels"]}
 
@@ -1053,7 +1052,7 @@ def test_cross_source_novel_hydration_and_dynamic_esj_base_url(
                 assert pixiv_item["external_url"] == "https://www.pixiv.net/novel/show.php?id=5002"
                 assert pixiv_item["can_sync"] is True
 
-                local_item = mapping[-200]
+                local_item = mapping[200]
                 assert local_item["source"] == SOURCE_LOCAL
                 assert local_item["external_url"] is None
                 assert local_item["can_sync"] is False
@@ -1146,10 +1145,10 @@ def test_author_and_series_search_routes_and_filters(
         uow.session.add_all(
             [
                 models.Author(
-                    author_id=-10, author_name="山田太郎_ESJ", source=SOURCE_ESJ, source_key="uid:10"
+                    author_id=10, author_name="山田太郎_ESJ", source=SOURCE_ESJ, source_key="uid:10"
                 ),
-                models.Author(author_id=-11, author_name="無書作者", source=SOURCE_ESJ, source_key="uid:11"),
-                models.Author(author_id=-12, author_name="本地山田", source=SOURCE_LOCAL, source_key="-12"),
+                models.Author(author_id=11, author_name="無書作者", source=SOURCE_ESJ, source_key="uid:11"),
+                models.Author(author_id=12, author_name="本地山田", source=SOURCE_LOCAL, source_key="12"),
                 models.Author(author_id=200, author_name="山田Pixiv", source=SOURCE_PIXIV, source_key="200"),
             ]
         )
@@ -1157,16 +1156,16 @@ def test_author_and_series_search_routes_and_filters(
         uow.session.add_all(
             [
                 models.Series(
-                    series_id=-10,
+                    series_id=10,
                     series_name="異世界冒險_ESJ",
-                    author_id=-10,
+                    author_id=10,
                     source=SOURCE_ESJ,
                     source_key="10",
                 ),
                 models.Series(
-                    series_id=-11,
+                    series_id=11,
                     series_name="空系列_ESJ",
-                    author_id=-10,
+                    author_id=10,
                     source=SOURCE_ESJ,
                     source_key="11",
                 ),
@@ -1183,44 +1182,37 @@ def test_author_and_series_search_routes_and_filters(
         uow.session.add_all(
             [
                 models.Novel(
-                    id=-1001,
+                    id=1001,
                     title="ESJ章1",
-                    author_id=-10,
-                    author_name="山田太郎_ESJ",
-                    series_id=-10,
-                    series_name="異世界冒險_ESJ",
+                    author_id=10,
+                    series_id=10,
                     series_index=1,
-                    path=str(tmp_path / "download" / "esj" / "ESJ章1_-1001.txt"),
+                    path=str(tmp_path / "download" / "esj" / "ESJ章1_1001.txt"),
                     source=SOURCE_ESJ,
                     source_key="10/1001",
                 ),
                 models.Novel(
-                    id=-1002,
+                    id=1002,
                     title="ESJ章2",
-                    author_id=-10,
-                    author_name="山田太郎_ESJ",
-                    series_id=-10,
-                    series_name="異世界冒險_ESJ",
+                    author_id=10,
+                    series_id=10,
                     series_index=2,
-                    path=str(tmp_path / "download" / "esj" / "ESJ章2_-1002.txt"),
+                    path=str(tmp_path / "download" / "esj" / "ESJ章2_1002.txt"),
                     source=SOURCE_ESJ,
                     source_key="10/1002",
                 ),
                 make_local_novel(
-                    -1003,
+                    1003,
                     title="本地書",
-                    author_id=-12,
-                    author_name="本地山田",
+                    author_id=12,
                 ),
                 models.Novel(
                     id=2001,
                     title="Pixiv章1",
                     author_id=200,
-                    author_name="山田Pixiv",
                     series_id=300,
-                    series_name="異世界冒險_Pixiv",
                     series_index=1,
-                    path=str(tmp_path / "download" / "0000" / "Pixiv章1_2001.txt"),
+                    path=str(tmp_path / "download" / "pixiv" / "0000" / "Pixiv章1_2001.txt"),
                     source=SOURCE_PIXIV,
                     source_key="2001",
                 ),
@@ -1233,31 +1225,31 @@ def test_author_and_series_search_routes_and_filters(
         all_authors = client.get("/api/novels/author/search")
         assert all_authors.status_code == 200
         assert [(a["author_id"], a["novel_count"]) for a in all_authors.json()] == [
-            (-10, 2),
-            (-12, 1),
+            (10, 2),
+            (12, 1),
             (200, 1),
-            (-11, 0),
+            (11, 0),
         ]
 
         # Substring + source filter
         sub_authors = client.get("/api/novels/author/search", params={"q": "山田"})
-        assert {a["author_id"] for a in sub_authors.json()} == {-10, -12, 200}
+        assert {a["author_id"] for a in sub_authors.json()} == {10, 12, 200}
 
         esj_authors = client.get("/api/novels/author/search", params={"q": "山田", "source": SOURCE_ESJ})
         assert esj_authors.json() == [
             {
-                "author_id": -10,
+                "author_id": 10,
                 "author_name": "山田太郎_ESJ",
                 "source": SOURCE_ESJ,
                 "novel_count": 2,
             }
         ]
 
-        # Exact negative & positive numeric ID match
-        neg_author = client.get("/api/novels/author/search", params={"q": "-10"})
-        assert neg_author.status_code == 200
-        assert neg_author.json()[0]["author_id"] == -10
-        assert neg_author.json()[0]["novel_count"] == 2
+        # Exact numeric ID match
+        esj_author_id = client.get("/api/novels/author/search", params={"q": "10"})
+        assert esj_author_id.status_code == 200
+        assert esj_author_id.json()[0]["author_id"] == 10
+        assert esj_author_id.json()[0]["novel_count"] == 2
 
         pos_author = client.get("/api/novels/author/search", params={"q": "200"})
         assert pos_author.status_code == 200
@@ -1270,11 +1262,11 @@ def test_author_and_series_search_routes_and_filters(
             }
         ]
 
-        # Negative /{author_id} lookup also works cleanly
-        lookup_neg_author = client.get("/api/novels/author/-10")
-        assert lookup_neg_author.status_code == 200
-        assert lookup_neg_author.json() == {
-            "author_id": -10,
+        # /{author_id} lookup works cleanly for external source authors
+        lookup_esj_author = client.get("/api/novels/author/10")
+        assert lookup_esj_author.status_code == 200
+        assert lookup_esj_author.json() == {
+            "author_id": 10,
             "author_name": "山田太郎_ESJ",
             "source": "local",
             "novel_count": 2,
@@ -1284,13 +1276,13 @@ def test_author_and_series_search_routes_and_filters(
         all_series = client.get("/api/novels/series/search")
         assert all_series.status_code == 200
         assert [(s["series_id"], s["novel_count"]) for s in all_series.json()] == [
-            (-10, 2),
+            (10, 2),
             (300, 1),
-            (-11, 0),
+            (11, 0),
         ]
 
         sub_series = client.get("/api/novels/series/search", params={"q": "異世界冒險"})
-        assert {s["series_id"] for s in sub_series.json()} == {-10, 300}
+        assert {s["series_id"] for s in sub_series.json()} == {10, 300}
 
         pixiv_series = client.get(
             "/api/novels/series/search",
@@ -1306,14 +1298,14 @@ def test_author_and_series_search_routes_and_filters(
             }
         ]
 
-        neg_series = client.get("/api/novels/series/search", params={"q": "-10"})
-        assert neg_series.status_code == 200
-        assert neg_series.json() == [
+        esj_series_id = client.get("/api/novels/series/search", params={"q": "10"})
+        assert esj_series_id.status_code == 200
+        assert esj_series_id.json() == [
             {
-                "series_id": -10,
+                "series_id": 10,
                 "series_name": "異世界冒險_ESJ",
                 "source": SOURCE_ESJ,
-                "author_id": -10,
+                "author_id": 10,
                 "novel_count": 2,
             }
         ]
@@ -1322,10 +1314,10 @@ def test_author_and_series_search_routes_and_filters(
         assert pos_series.status_code == 200
         assert pos_series.json()[0]["series_id"] == 300
 
-        lookup_neg_series = client.get("/api/novels/series/-10")
-        assert lookup_neg_series.status_code == 200
-        assert lookup_neg_series.json() == {
-            "series_id": -10,
+        lookup_esj_series = client.get("/api/novels/series/10")
+        assert lookup_esj_series.status_code == 200
+        assert lookup_esj_series.json() == {
+            "series_id": 10,
             "series_name": "異世界冒險_ESJ",
             "source": "local",
             "novel_count": 2,
@@ -1341,12 +1333,12 @@ def test_attach_local_novels_to_esj_author_series_and_pixiv_series_repair_isolat
     committed_session_factory,
     tmp_path: Path,
 ):
-    """Local novels attach to negative ESJ author/series; ESJ series stay isolated from Pixiv repair."""
+    """Local novels attach to ESJ author/series; ESJ series stay isolated from Pixiv repair."""
     uow = SqlUnitOfWork(committed_session_factory)
     with uow.begin():
         uow.session.add_all(
             [
-                models.Author(author_id=-1, author_name="ESJ名師", source=SOURCE_ESJ, source_key="uid:1"),
+                models.Author(author_id=1, author_name="ESJ名師", source=SOURCE_ESJ, source_key="uid:1"),
                 models.Author(author_id=800, author_name="Pixiv作者", source=SOURCE_PIXIV, source_key="800"),
             ]
         )
@@ -1354,16 +1346,16 @@ def test_attach_local_novels_to_esj_author_series_and_pixiv_series_repair_isolat
         uow.session.add_all(
             [
                 models.Series(
-                    series_id=-1,
+                    series_id=1,
                     series_name="ESJ單章無號系列",
-                    author_id=-1,
+                    author_id=1,
                     source=SOURCE_ESJ,
                     source_key="101",
                 ),
                 models.Series(
-                    series_id=-2,
+                    series_id=2,
                     series_name="ESJ多章無號系列",
-                    author_id=-1,
+                    author_id=1,
                     source=SOURCE_ESJ,
                     source_key="102",
                 ),
@@ -1380,38 +1372,32 @@ def test_attach_local_novels_to_esj_author_series_and_pixiv_series_repair_isolat
         uow.session.add_all(
             [
                 models.Novel(
-                    id=-1,
+                    id=1,
                     title="ESJ單章無號",
-                    author_id=-1,
-                    author_name="ESJ名師",
-                    series_id=-1,
-                    series_name="ESJ單章無號系列",
+                    author_id=1,
+                    series_id=1,
                     series_index=None,
-                    path=str(tmp_path / "download" / "esj" / "ESJ單章無號_-1.txt"),
+                    path=str(tmp_path / "download" / "esj" / "ESJ單章無號_1.txt"),
                     source=SOURCE_ESJ,
                     source_key="101/1",
                 ),
                 models.Novel(
-                    id=-2,
+                    id=2,
                     title="ESJ多章無號A",
-                    author_id=-1,
-                    author_name="ESJ名師",
-                    series_id=-2,
-                    series_name="ESJ多章無號系列",
+                    author_id=1,
+                    series_id=2,
                     series_index=None,
-                    path=str(tmp_path / "download" / "esj" / "ESJ多章無號A_-2.txt"),
+                    path=str(tmp_path / "download" / "esj" / "ESJ多章無號A_2.txt"),
                     source=SOURCE_ESJ,
                     source_key="102/1",
                 ),
                 models.Novel(
-                    id=-3,
+                    id=3,
                     title="ESJ多章無號B",
-                    author_id=-1,
-                    author_name="ESJ名師",
-                    series_id=-2,
-                    series_name="ESJ多章無號系列",
+                    author_id=1,
+                    series_id=2,
                     series_index=None,
-                    path=str(tmp_path / "download" / "esj" / "ESJ多章無號B_-3.txt"),
+                    path=str(tmp_path / "download" / "esj" / "ESJ多章無號B_3.txt"),
                     source=SOURCE_ESJ,
                     source_key="102/2",
                 ),
@@ -1419,62 +1405,60 @@ def test_attach_local_novels_to_esj_author_series_and_pixiv_series_repair_isolat
                     id=8001,
                     title="Pixiv缺號書",
                     author_id=800,
-                    author_name="Pixiv作者",
                     series_id=900,
-                    series_name="Pixiv單章無號系列",
                     series_index=None,
-                    path=str(tmp_path / "download" / "0000" / "Pixiv缺號書_8001.txt"),
+                    path=str(tmp_path / "download" / "pixiv" / "0000" / "Pixiv缺號書_8001.txt"),
                     source=SOURCE_PIXIV,
                     source_key="8001",
                 ),
-                make_local_novel(-10, title="本地番外1", author_id=None, author_name="未知作者"),
-                make_local_novel(-11, title="本地番外2", author_id=None, author_name="未知作者"),
-                make_local_novel(-12, title="本地番外3", author_id=None, author_name="未知作者"),
+                make_local_novel(10, title="本地番外1", author_id=None),
+                make_local_novel(11, title="本地番外2", author_id=None),
+                make_local_novel(12, title="本地番外3", author_id=None),
             ]
         )
 
     app = make_test_app(committed_session_factory, tmp_path)
     with TestClient(app, base_url="http://localhost") as client:
-        # 1) Single-novel PATCH attaches local novel to negative-ID ESJ author/series
+        # 1) Single-novel PATCH attaches local novel to ESJ author/series
         attach_ok = client.patch(
-            "/api/novels/-10",
-            json={"author_id": -1, "series_id": -1, "series_index": 2},
+            "/api/novels/10",
+            json={"author_id": 1, "series_id": 1, "series_index": 2},
         )
         assert attach_ok.status_code == 200, attach_ok.text
         attached_body = attach_ok.json()
-        assert attached_body["author_id"] == -1
+        assert attached_body["author_id"] == 1
         assert attached_body["author_name"] == "ESJ名師"
-        assert attached_body["series_id"] == -1
+        assert attached_body["series_id"] == 1
         assert attached_body["series_name"] == "ESJ單章無號系列"
         assert attached_body["series_index"] == 2
 
-        # Non-existent negative author/series rejected with 400
-        bad_author = client.patch("/api/novels/-10", json={"author_id": -999999})
+        # Non-existent author/series rejected with 400
+        bad_author = client.patch("/api/novels/10", json={"author_id": 999999})
         assert bad_author.status_code == 400
         assert "不存在" in bad_author.json()["detail"]
 
-        bad_series = client.patch("/api/novels/-10", json={"series_id": -999999})
+        bad_series = client.patch("/api/novels/10", json={"series_id": 999999})
         assert bad_series.status_code == 400
         assert "不存在" in bad_series.json()["detail"]
 
         # ESJ novels cannot edit title/author_id/series_id via PATCH (400)
-        assert client.patch("/api/novels/-1", json={"title": "不允許改名"}).status_code == 400
-        assert client.patch("/api/novels/-1", json={"author_id": -1}).status_code == 400
+        assert client.patch("/api/novels/1", json={"title": "不允許改名"}).status_code == 400
+        assert client.patch("/api/novels/1", json={"author_id": 1}).status_code == 400
 
         # 2) batch_edit_metadata attaches multiple local novels while skipping ESJ & Pixiv rows
         batch_preview = client.post(
             "/api/novels/batch-metadata",
-            json={"scope": {"novel_ids": [-11, -12, -1, 8001]}, "author_id": -1, "series_id": -1},
+            json={"scope": {"novel_ids": [11, 12, 1, 8001]}, "author_id": 1, "series_id": 1},
         )
         assert batch_preview.status_code == 200
         assert batch_preview.json() == {"matched": 4, "applicable": 2, "skipped": 2, "affected": 0}
 
         counts = asyncio.run(
             batch_edit_metadata(
-                [-11, -12, -1, 8001],
+                [11, 12, 1, 8001],
                 uow=uow,
-                author_id=-1,
-                series_id=-1,
+                author_id=1,
+                series_id=1,
                 apply=True,
                 source_registry=app.state.source_registry,
             )
@@ -1482,21 +1466,19 @@ def test_attach_local_novels_to_esj_author_series_and_pixiv_series_repair_isolat
         assert counts == {"matched": 4, "applicable": 2, "skipped": 2, "affected": 2}
 
         with committed_session_factory() as session:
-            for lid in (-11, -12):
+            for lid in (11, 12):
                 row = session.get(models.Novel, lid)
                 assert row is not None
-                assert row.author_id == -1
-                assert row.author_name == "ESJ名師"
-                assert row.series_id == -1
-                assert row.series_name == "ESJ單章無號系列"
+                assert row.author_id == 1
+                assert row.series_id == 1
 
-        # Non-existent negative author/series rejected cleanly in batch_edit_metadata
+        # Non-existent author/series rejected cleanly in batch_edit_metadata
         with pytest.raises(ValidationError, match="不存在"):
             asyncio.run(
                 batch_edit_metadata(
-                    [-11, -12],
+                    [11, 12],
                     uow=uow,
-                    author_id=-999999,
+                    author_id=999999,
                     apply=True,
                     source_registry=app.state.source_registry,
                 )
@@ -1504,7 +1486,7 @@ def test_attach_local_novels_to_esj_author_series_and_pixiv_series_repair_isolat
         assert (
             client.post(
                 "/api/novels/batch-metadata",
-                json={"scope": {"novel_ids": [-11]}, "series_id": -999999, "apply": True},
+                json={"scope": {"novel_ids": [11]}, "series_id": 999999, "apply": True},
             ).status_code
             == 400
         )
@@ -1537,7 +1519,7 @@ def test_attach_local_novels_to_esj_author_series_and_pixiv_series_repair_isolat
 
     with committed_session_factory() as session:
         assert session.get(models.Novel, 8001).series_index == 1  # type: ignore[union-attr]
-        for esj_nid in (-1, -2, -3):
+        for esj_nid in (1, 2, 3):
             assert session.get(models.Novel, esj_nid).series_index is None  # type: ignore[union-attr]
 
 
@@ -1545,31 +1527,25 @@ def test_delete_esj_and_local_files_and_source_naming_template_batch_export(
     committed_session_factory,
     tmp_path: Path,
 ):
-    """``delete_novel`` / ``delete_novel_files`` clean negative-ID files & assets; ``{source}`` works in export."""
+    """``delete_novel`` / ``delete_novel_files`` clean .txt/.epub files; ``{source}`` works in export."""
     download_dir = tmp_path / "download"
     storage = FileStorage(str(download_dir))
 
-    esj_txt = download_dir / "esj" / "ESJ導出章_-101.txt"
+    esj_txt = download_dir / "esj" / "ESJ導出章_101.txt"
     esj_epub = esj_txt.with_suffix(".epub")
-    esj_cover = download_dir / "esj" / "-101_c_cover.jpg"
-    esj_img = download_dir / "esj" / "-101_u_1.png"
-    local_txt = download_dir / "local" / "本地導出書_-102.txt"
-    local_img = download_dir / "local" / "-102_u_1.png"
-    pixiv_txt = download_dir / "0000" / "Pixiv導出書_103.txt"
+    local_txt = download_dir / "local" / "0000" / "本地導出書_102.txt"
+    pixiv_txt = download_dir / "pixiv" / "0000" / "Pixiv導出書_103.txt"
 
     for p in (esj_txt, local_txt, pixiv_txt):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(f"正文:{p.stem}", encoding="utf-8")
     esj_epub.write_bytes(b"PK\x03\x04dummy-epub")
-    esj_cover.write_bytes(_make_jpeg_bytes())
-    esj_img.write_bytes(_make_png_bytes())
-    local_img.write_bytes(_make_png_bytes())
 
     uow = SqlUnitOfWork(committed_session_factory)
     with uow.begin():
         uow.session.add_all(
             [
-                models.Author(author_id=-101, author_name="ESJ作者", source=SOURCE_ESJ, source_key="uid:101"),
+                models.Author(author_id=101, author_name="ESJ作者", source=SOURCE_ESJ, source_key="uid:101"),
                 models.Author(
                     author_id=1030, author_name="Pixiv作者", source=SOURCE_PIXIV, source_key="1030"
                 ),
@@ -1578,9 +1554,9 @@ def test_delete_esj_and_local_files_and_source_naming_template_batch_export(
         uow.session.flush()
         uow.session.add(
             models.Series(
-                series_id=-101,
+                series_id=101,
                 series_name="ESJ系列",
-                author_id=-101,
+                author_id=101,
                 source=SOURCE_ESJ,
                 source_key="101",
             )
@@ -1589,46 +1565,44 @@ def test_delete_esj_and_local_files_and_source_naming_template_batch_export(
         uow.session.add_all(
             [
                 models.Novel(
-                    id=-101,
+                    id=101,
                     title="ESJ導出章",
-                    author_id=-101,
-                    author_name="ESJ作者",
-                    series_id=-101,
-                    series_name="ESJ系列",
+                    author_id=101,
+                    series_id=101,
                     series_index=1,
                     path=str(esj_txt),
-                    has_epub=EpubStatus.DONE,
+                    has_epub=True,
+                    file_missing=False,
                     source=SOURCE_ESJ,
                     source_key="101/1",
                 ),
                 make_local_novel(
-                    -102,
+                    102,
                     title="本地導出書",
                     author_id=None,
-                    author_name="本地作者",
                     path=str(local_txt),
                 ),
                 models.Novel(
                     id=103,
                     title="Pixiv導出書",
                     author_id=1030,
-                    author_name="Pixiv作者",
                     path=str(pixiv_txt),
-                    has_epub=EpubStatus.NO_IMAGES,
+                    has_epub=False,
+                    file_missing=False,
                     source=SOURCE_PIXIV,
                     source_key="103",
                 ),
             ]
         )
         uow.session.flush()
-        engine_delta.record_novel_upserts(uow.session, [-101, -102, 103])
+        engine_delta.record_novel_upserts(uow.session, [101, 102, 103])
 
     # Unit check on NovelNamingTemplate with {source}
     tmpl = NovelNamingTemplate("{source}/{author_name}/{title}_{id}")
     with uow.begin(read_only=True):
-        esj_row = uow.session.get(models.Novel, -101)
-        assert esj_row is not None
-        assert tmpl.resolve(esj_row) == "esj/ESJ作者/ESJ導出章_-101"
+        esj_card = SQLAlchemyNovelRepository(uow.session).get_by_id(101)
+        assert esj_card is not None
+        assert tmpl.resolve(esj_card) == "esj/ESJ作者/ESJ導出章_101"
 
     app = make_test_app(committed_session_factory, tmp_path)
     with TestClient(app, base_url="http://localhost") as client:
@@ -1636,18 +1610,18 @@ def test_delete_esj_and_local_files_and_source_naming_template_batch_export(
         preview = client.post(
             "/api/novels/batch-export/preview",
             json={
-                "novel_ids": [-101],
+                "novel_ids": [101],
                 "format_mode": "prefer_epub",
                 "naming_template": "{source}/{author_name}/{title}_{id}",
             },
         )
         assert preview.status_code == 200
-        assert preview.json()["path"] == "esj/ESJ作者/ESJ導出章_-101.epub"
+        assert preview.json()["path"] == "esj/ESJ作者/ESJ導出章_101.epub"
 
         export_req = client.post(
             "/api/novels/batch-export",
             json={
-                "novel_ids": [-101, -102, 103],
+                "novel_ids": [101, 102, 103],
                 "format_mode": "prefer_epub",
                 "naming_template": "{source}/{author_name}/{title}_{id}",
             },
@@ -1658,12 +1632,13 @@ def test_delete_esj_and_local_files_and_source_naming_template_batch_export(
         ctx = TaskContext(
             uow=uow,
             file_storage=app.state.file_storage,
+            exports_dir=str(app.state.config.exports_dir),
             task_id=task_id,
         )
         export_res = asyncio.run(
             batch_export(
                 BatchExportArgs(
-                    novel_ids=[-101, -102, 103],
+                    novel_ids=[101, 102, 103],
                     format_mode="prefer_epub",
                     naming_template="{source}/{author_name}/{title}_{id}",
                 ),
@@ -1676,28 +1651,25 @@ def test_delete_esj_and_local_files_and_source_naming_template_batch_export(
         assert zip_dl.status_code == 200
         with zipfile.ZipFile(io.BytesIO(zip_dl.content)) as zf:
             assert set(zf.namelist()) == {
-                "esj/ESJ作者/ESJ導出章_-101.epub",
-                "local/本地作者/本地導出書_-102.txt",
+                "esj/ESJ作者/ESJ導出章_101.epub",
+                "local/未知作者/本地導出書_102.txt",
                 "pixiv/Pixiv作者/Pixiv導出書_103.txt",
             }
 
-    # delete_novel removes ESJ DB row + .txt + .epub + assets cleanly
-    delete_novel(-101, uow=uow, file_storage=storage)
+    # delete_novel removes ESJ DB row + .txt + .epub cleanly
+    delete_novel(101, uow=uow, file_storage=storage)
     assert not esj_txt.exists()
     assert not esj_epub.exists()
-    assert not esj_cover.exists()
-    assert not esj_img.exists()
     assert not (download_dir / "esj").exists()
 
-    # FileStorage.delete_novel_files cleans negative-ID local files + assets cleanly
+    # FileStorage.delete_novel_files cleans local .txt cleanly
     storage.delete_novel_files(str(local_txt))
     assert not local_txt.exists()
-    assert not local_img.exists()
     assert not (download_dir / "local").exists()
     assert pixiv_txt.is_file()
 
     with committed_session_factory() as session:
-        assert session.get(models.Novel, -101) is None
+        assert session.get(models.Novel, 101) is None
         assert session.get(models.Novel, 103) is not None
 
 

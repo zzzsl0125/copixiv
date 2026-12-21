@@ -119,10 +119,12 @@ def test_get_system_config_returns_defaults_and_runtime_info(
         assert body["failed_max_retries"] == 3
         assert body["author_update_cooldown_hours"] == 23
         assert body["default_task_timeout_sec"] == 1800
-        assert body["epub_stale_days"] == 7
+        assert "epub_stale_days" not in body
 
         runtime = body["runtime_info"]
+        assert runtime["data_dir"] == str(tmp_path)
         assert runtime["download_dir"] == str(tmp_path / "download")
+        assert runtime["exports_dir"] == str(tmp_path / "exports")
         assert runtime["backup_dir"] == str(tmp_path / "backups")
         assert runtime["cron_timezone"] == timezone_display_name(resolve_local_timezone())
         assert runtime["api_key_enabled"] is False
@@ -482,8 +484,8 @@ def test_batch_download_naming_validation_and_export_integration(
                     path=str(novel_txt),
                     author_id=7,
                     author_name="Auth7",
-                    like=100,
-                    text=500,
+                    likes=100,
+                    char_count=500,
                     tags=["tagA"],
                 )
             ]
@@ -531,6 +533,7 @@ def test_batch_download_naming_validation_and_export_integration(
                 TaskContext(
                     uow=SqlUnitOfWork(committed_session_factory),
                     file_storage=app.state.file_storage,
+                    exports_dir=str(app.state.config.exports_dir),
                     task_id=task_id,
                 ),
             )
@@ -621,7 +624,6 @@ def test_system_settings_persist_across_restart_overriding_yaml(
                 "failed_max_retries": 5,
                 "author_update_cooldown_hours": 12,
                 "default_task_timeout_sec": 3600,
-                "epub_stale_days": 14,
             },
         )
         assert upd.status_code == 200
@@ -652,7 +654,7 @@ def test_system_settings_persist_across_restart_overriding_yaml(
         assert body["failed_max_retries"] == 5
         assert body["author_update_cooldown_hours"] == 12
         assert body["default_task_timeout_sec"] == 3600
-        assert body["epub_stale_days"] == 14
+        assert "epub_stale_days" not in body
 
 
 def test_filter_tiers_update_cascade_and_validation(

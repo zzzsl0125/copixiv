@@ -186,26 +186,28 @@ class SQLAlchemyAuthorRepository:
         )
 
     def update_author_name(self, author_id: int, name: str) -> None:
-        """Write *name* to the author row **and** normalise its novel rows.
-
-        Only touch novel rows whose name actually changed, keeping the
-        write batch short (no no-op row updates).
-        """
-        changed_ids = list(
-            self.session.execute(
-                _update(models.Novel)
-                .where(
-                    models.Novel.author_id == author_id,
-                    models.Novel.author_name.is_distinct_from(name),
-                )
-                .values(author_name=name)
-                .returning(models.Novel.id)
+        """Write *name* to the author row and mark linked novels/series dirty."""
+        updated = self.session.execute(
+            _update(models.Author)
+            .where(
+                models.Author.author_id == author_id,
+                models.Author.author_name.is_distinct_from(name),
+            )
+            .values(author_name=name)
+            .returning(models.Author.author_id)
+        ).scalar_one_or_none()
+        if updated is None:
+            return
+        novel_ids = [
+            int(nid)
+            for nid in self.session.execute(
+                _select(models.Novel.id).where(models.Novel.author_id == author_id)
             )
             .scalars()
             .all()
-        )
-        if changed_ids:
-            engine_delta.record_novel_upserts(self.session, changed_ids)
+        ]
+        if novel_ids:
+            engine_delta.record_novel_upserts(self.session, novel_ids)
         owned_series_ids = [
             int(sid)
             for sid in self.session.execute(
@@ -216,14 +218,6 @@ class SQLAlchemyAuthorRepository:
         ]
         if owned_series_ids:
             engine_delta.record_series_dirty(self.session, owned_series_ids)
-        self.session.execute(
-            _update(models.Author)
-            .where(
-                models.Author.author_id == author_id,
-                models.Author.author_name.is_distinct_from(name),
-            )
-            .values(author_name=name)
-        )
 
     def update_last_update(self, author_id: int) -> None:
         self.session.execute(

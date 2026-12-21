@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from sqlalchemy import case, func, or_, update
@@ -31,16 +31,12 @@ def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _retired_series_subquery():
-    """Series IDs retired from pixiv — excluded from repair candidates."""
-    return _select(models.SeriesDeadLetter.series_id).where(models.SeriesDeadLetter.retired_at.isnot(None))
-
-
 class SQLAlchemySeriesRepository:
     """Repository for series CRUD and statistics."""
 
     DRAFT_COLUMNS = (
         "id",
+        "source_key",
         "author_id",
         "series_index",
     )
@@ -55,17 +51,22 @@ class SQLAlchemySeriesRepository:
         return model_to_dict(series)
 
     def get_name_fallback(self, series_id: int) -> str | None:
-        """Look up series name from the ``series`` row or any novel carrying ``series_id``."""
+        """Look up series name from the ``series`` row."""
         row = self.get_by_id(series_id)
         name = (row or {}).get("series_name")
-        if name:
-            return str(name)
-        return self.session.execute(
-            _select(func.max(models.Novel.series_name)).where(
-                models.Novel.series_id == series_id,
-                models.Novel.series_name.isnot(None),
+        return str(name) if name else None
+
+    def get_source_keys_by_ids(self, series_ids: Iterable[int]) -> dict[int, str]:
+        """Return ``{series_id: source_key}`` for existing series in *series_ids*."""
+        unique = sorted({int(sid) for sid in series_ids})
+        if not unique:
+            return {}
+        rows = self.session.execute(
+            _select(models.Series.series_id, models.Series.source_key).where(
+                models.Series.series_id.in_(unique)
             )
-        ).scalar()
+        ).all()
+        return {int(sid): str(skey) for sid, skey in rows if skey}
 
     def update_series_name(self, series_id: int, name: str) -> None:
         """Write ``series.series_name`` if distinct from the current value."""
@@ -79,6 +80,16 @@ class SQLAlchemySeriesRepository:
             .returning(models.Series.series_id)
         ).scalar_one_or_none()
         if updated is not None:
+            novel_ids = [
+                int(nid)
+                for nid in self.session.execute(
+                    _select(models.Novel.id).where(models.Novel.series_id == series_id)
+                )
+                .scalars()
+                .all()
+            ]
+            if novel_ids:
+                engine_delta.record_novel_upserts(self.session, novel_ids)
             engine_delta.record_series_dirty(self.session, [series_id])
 
     def update_series_indices(self, updates: Mapping[int, int | None]) -> None:
@@ -110,7 +121,7 @@ class SQLAlchemySeriesRepository:
                     models.Series.source == SOURCE_PIXIV,
                     models.Novel.series_id.isnot(None),
                     models.Novel.series_index.is_(None),
-                    ~models.Novel.series_id.in_(_retired_series_subquery()),
+                    models.Series.index_sync_retired_at.is_(None),
                     ~models.Novel.series_id.in_(
                         _select(models.Novel.series_id)
                         .where(models.Novel.series_id.isnot(None), models.Novel.source == SOURCE_PIXIV)
@@ -135,7 +146,7 @@ class SQLAlchemySeriesRepository:
                     models.Series.source == SOURCE_PIXIV,
                     models.Novel.series_id.isnot(None),
                     models.Novel.series_index.is_(None),
-                    ~models.Novel.series_id.in_(_retired_series_subquery()),
+                    models.Series.index_sync_retired_at.is_(None),
                 )
                 .distinct()
             )

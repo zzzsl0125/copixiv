@@ -35,8 +35,8 @@ const { getBadge } = useSources()
 
 const showMobileActions = computed(() => props.isActive)
 const isSeriesCard = computed(() => Boolean(props.novel.is_series && props.novel.series_id != null))
-const hasEpubReady = computed(() => props.novel.has_epub === 2)
-const isMissingSource = computed(() => props.novel.has_epub === 4)
+const hasEpubReady = computed(() => Boolean(props.novel.has_epub))
+const isMissingSource = computed(() => Boolean(props.novel.file_missing))
 const sourceBadge = computed(() => getBadge(props.novel.source))
 
 const badges = computed(() => {
@@ -70,7 +70,7 @@ const badges = computed(() => {
       key: 'missing',
       label: '缺文件',
       class: 'bg-red-100 text-red-800',
-      title: '本地正文文件已丢失（has_epub=4），需重新下载',
+      title: '本地正文文件已丢失，需重新下载',
     })
   }
   return list

@@ -8,7 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from copixiv.core.sources import (
     CredentialFieldType,
-    EpubPolicy,
     IntakeAction,
     SettingFieldType,
 )
@@ -92,7 +91,6 @@ class SourceManifestSchema(BaseModel):
     badge_class: str = ""
     capabilities: list[str] = Field(default_factory=list)
     editable_fields: list[str] = Field(default_factory=list)
-    epub_policy: EpubPolicy = EpubPolicy.CONTAINER_ONLY
     settings_schema: list[SettingFieldSpecSchema] = Field(default_factory=list)
     credential_kinds: list[CredentialKindSpecSchema] = Field(default_factory=list)
     shelf: SourceShelfDefSchema | None = None

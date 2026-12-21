@@ -13,7 +13,36 @@ from collections.abc import Sequence
 
 from alembic import op
 
-from copixiv.db.pg_objects import install_pg_objects, uninstall_pg_objects
+_LOCAL_COORD_SEQUENCE_SQL = """
+CREATE SEQUENCE IF NOT EXISTS novel_local_coord_seq
+    AS bigint
+    START WITH 1
+    INCREMENT BY 1
+    MINVALUE 1
+    NO CYCLE
+"""
+
+_AUTHOR_EXT_ID_SEQUENCE_SQL = """
+CREATE SEQUENCE IF NOT EXISTS author_ext_id_seq
+    AS bigint
+    START WITH 1
+    INCREMENT BY 1
+    MINVALUE 1
+    NO CYCLE
+"""
+
+_SERIES_EXT_ID_SEQUENCE_SQL = """
+CREATE SEQUENCE IF NOT EXISTS series_ext_id_seq
+    AS bigint
+    START WITH 1
+    INCREMENT BY 1
+    MINVALUE 1
+    NO CYCLE
+"""
+
+_TABLE_ANALYZE_TUNING_SQL = (
+    "ALTER TABLE novel SET (autovacuum_analyze_scale_factor = 0.02, autovacuum_analyze_threshold = 500)"
+)
 
 revision: str = "0001_baseline"
 down_revision: str | Sequence[str] | None = None
@@ -351,7 +380,13 @@ _TAG_TRIGGER_STATEMENTS: tuple[str, ...] = (
 def upgrade() -> None:
     for stmt in _DDL_STATEMENTS:
         op.execute(stmt)
-    install_pg_objects(op.get_bind())
+    for stmt in (
+        _LOCAL_COORD_SEQUENCE_SQL,
+        _AUTHOR_EXT_ID_SEQUENCE_SQL,
+        _SERIES_EXT_ID_SEQUENCE_SQL,
+        _TABLE_ANALYZE_TUNING_SQL,
+    ):
+        op.execute(stmt)
     for stmt in _TAG_TRIGGER_STATEMENTS:
         op.execute(stmt)
 
@@ -364,6 +399,7 @@ def downgrade() -> None:
     ):
         op.execute(f"DROP TRIGGER IF EXISTS {trg} ON novel")
     op.execute("DROP FUNCTION IF EXISTS sync_tag_refs_batch()")
-    uninstall_pg_objects(op.get_bind())
+    for seq in ("novel_local_coord_seq", "author_ext_id_seq", "series_ext_id_seq"):
+        op.execute(f"DROP SEQUENCE IF EXISTS {seq}")
     for table in _DROP_TABLE_ORDER:
         op.execute(f"DROP TABLE IF EXISTS {table} CASCADE")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.library.ingest import ingest_uploads
 from copixiv.features.novels.ingest import persist_novels
+from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.novels.use_cases.batch_edit_metadata import (
     batch_edit_metadata,
 )
@@ -35,9 +37,9 @@ async def test_parent_name_sync_across_write_paths(uow: SqlUnitOfWork, tmp_path:
                     title="P1",
                     author_id=10,
                     author_name="Author10",
-                    like=50,
-                    view=500,
-                    text=1000,
+                    likes=50,
+                    views=500,
+                    char_count=1000,
                     series_id=100,
                     series_name="S100",
                     download_dir=str(tmp_path),
@@ -67,13 +69,17 @@ async def test_parent_name_sync_across_write_paths(uow: SqlUnitOfWork, tmp_path:
         assert a20 is not None
         assert a20.author_name == "Author20"
 
-    # 3. update_novel_metadata: syncs author/series display names
+    # 3. update_novel_metadata: links author/series and returns joined display names
     await update_novel_metadata(local_ids[0], {"author_id": 10, "series_id": 100}, uow=uow)
     with uow.begin():
         novel = uow.session.get(models.Novel, local_ids[0])
         assert novel is not None
-        assert novel.author_name == "Author10"
-        assert novel.series_name == "S100"
+        assert novel.author_id == 10
+        assert novel.series_id == 100
+        card = SQLAlchemyNovelRepository(uow.session).get_by_id(local_ids[0])
+        assert card is not None
+        assert card.author_name == "Author10"
+        assert card.series_name == "S100"
 
     # 4. batch_edit_metadata: mixed [local_ids[0], local_ids[1], 1001 (pixiv)] -> Author 20 / Series 100
     counts = await batch_edit_metadata(
@@ -92,7 +98,13 @@ def test_passive_upsert_skips_view_and_small_like_churn(uow: SqlUnitOfWork):
             uow,
             [
                 build_novel(
-                    id=7001, title="Quiet", author_id=1, author_name="A", like=100, view=500, text=1000
+                    id=7001,
+                    title="Quiet",
+                    author_id=1,
+                    author_name="A",
+                    likes=100,
+                    views=500,
+                    char_count=1000,
                 )
             ],
         )
@@ -103,14 +115,20 @@ def test_passive_upsert_skips_view_and_small_like_churn(uow: SqlUnitOfWork):
             uow,
             [
                 build_novel(
-                    id=7001, title="Quiet", author_id=1, author_name="A", like=103, view=950, text=1000
+                    id=7001,
+                    title="Quiet",
+                    author_id=1,
+                    author_name="A",
+                    likes=103,
+                    views=950,
+                    char_count=1000,
                 )
             ],
         )
         row = uow.session.get(models.Novel, 7001)
         assert row is not None
-        assert row.like == 100
-        assert row.view == 500
+        assert row.likes == 100
+        assert row.views == 500
 
     # Like delta >= 5 -> triggers update (refreshing both like and view)
     with uow.begin():
@@ -118,14 +136,20 @@ def test_passive_upsert_skips_view_and_small_like_churn(uow: SqlUnitOfWork):
             uow,
             [
                 build_novel(
-                    id=7001, title="Quiet", author_id=1, author_name="A", like=106, view=980, text=1000
+                    id=7001,
+                    title="Quiet",
+                    author_id=1,
+                    author_name="A",
+                    likes=106,
+                    views=980,
+                    char_count=1000,
                 )
             ],
         )
         row = uow.session.get(models.Novel, 7001)
         assert row is not None
-        assert row.like == 106
-        assert row.view == 980
+        assert row.likes == 106
+        assert row.views == 980
 
     # Explicit force_update -> always applies even for tiny deltas
     with uow.begin():
@@ -133,15 +157,21 @@ def test_passive_upsert_skips_view_and_small_like_churn(uow: SqlUnitOfWork):
             uow,
             [
                 build_novel(
-                    id=7001, title="Quiet", author_id=1, author_name="A", like=107, view=999, text=1000
+                    id=7001,
+                    title="Quiet",
+                    author_id=1,
+                    author_name="A",
+                    likes=107,
+                    views=999,
+                    char_count=1000,
                 )
             ],
             force_update=["author_id"],
         )
         row = uow.session.get(models.Novel, 7001)
         assert row is not None
-        assert row.like == 107
-        assert row.view == 999
+        assert row.likes == 107
+        assert row.views == 999
 
 
 @pytest.mark.asyncio
@@ -149,10 +179,17 @@ async def test_batch_edit_metadata_dry_run_with_empty_fields(uow: SqlUnitOfWork)
     with uow.begin():
         uow.session.add(models.Author(author_id=1, author_name="Author", source_key="1"))
         uow.session.flush()
-        local_novel = make_local_novel(-1, title="LocalBook", author_id=1, source_key="dryrun1")
+        local_novel = make_local_novel(1, title="LocalBook", author_id=1, source_key="dryrun1")
         uow.session.add(local_novel)
         uow.session.add(
-            models.Novel(id=8001, title="PixivBook", source="pixiv", source_key="8001", path="p/8001.txt")
+            models.Novel(
+                id=8001,
+                title="PixivBook",
+                source="pixiv",
+                source_key="8001",
+                path="p/8001.txt",
+                create_time=datetime.now(UTC),
+            )
         )
         local_id = local_novel.id
 

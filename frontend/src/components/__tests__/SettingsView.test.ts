@@ -70,10 +70,11 @@ function makeConfig(overrides: Partial<SystemConfig> = {}): SystemConfig {
     failed_max_retries: 3,
     author_update_cooldown_hours: 23,
     default_task_timeout_sec: 1800,
-    epub_stale_days: 7,
     runtime_info: {
-      download_dir: 'download',
-      backup_dir: 'backups',
+      data_dir: './runtime',
+      download_dir: './runtime/download',
+      backup_dir: './runtime/backups',
+      exports_dir: './runtime/exports',
       cron_timezone: 'Asia/Shanghai',
       api_key_enabled: false,
       inheriting_proxy_sources: ['Pixiv'],
@@ -121,8 +122,10 @@ describe('Settings view (compact auto-save + tooltips)', () => {
     const { wrapper } = await mountSettings(
       makeConfig({
         runtime_info: {
+          data_dir: '/data',
           download_dir: '/data/novels',
           backup_dir: '/data/backups',
+          exports_dir: '/data/exports',
           cron_timezone: 'Asia/Tokyo',
           api_key_enabled: true,
           inheriting_proxy_sources: ['Pixiv', 'ESJZone'],

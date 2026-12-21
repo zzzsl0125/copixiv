@@ -7,7 +7,6 @@ from collections.abc import Iterable
 from typing import Literal
 
 from copixiv.core.sources import (
-    EpubPolicy,
     FallbackSourcePolicy,
     ParsedSourceRef,
     SourceCapability,
@@ -54,10 +53,6 @@ class SourceRegistry:
     def editable_fields(self, source: str) -> tuple[str, ...]:
         """Return the editable metadata fields owned by *source*."""
         return self.get_manifest_or_fallback(source).editable_fields
-
-    def epub_policy(self, source: str) -> EpubPolicy:
-        """Return the EPUB reconciliation policy for *source*."""
-        return self.get_manifest_or_fallback(source).epub_policy
 
     def has_capability(self, source: str, cap: SourceCapability) -> bool:
         """Return whether *source* is registered and declares capability *cap*."""

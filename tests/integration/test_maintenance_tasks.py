@@ -12,7 +12,6 @@ import pytest
 from tests.factories import make_local_novel, write_epub_zip
 
 from copixiv.core.draft import build_novel
-from copixiv.core.models import EpubStatus
 from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.novels.ingest import persist_novels
@@ -26,12 +25,12 @@ from copixiv.tasks.maintenance.series import FixSeriesIndexArgs, fix_series_inde
 
 
 @pytest.mark.asyncio
-async def test_check_epub_covers_positive_and_negative_ids(uow: SqlUnitOfWork, tmp_path: Path):
-    # 1. Positive ID: PENDING with plain text -> NO_IMAGES(3)
+async def test_check_epub_covers_valid_raw_and_missing_files(uow: SqlUnitOfWork, tmp_path: Path):
+    # 1. Plain text -> has_epub=False, file_missing=False
     txt_noimg = tmp_path / "plain_101.txt"
     txt_noimg.write_text("纯文本无图", encoding="utf-8")
 
-    # 2. Positive ID: DONE with EPUB carrying raw marker -> reverted to PENDING(1)
+    # 2. has_epub=True with EPUB carrying raw marker -> reverted to has_epub=False
     txt_raw = tmp_path / "raw_102.txt"
     txt_raw.write_text("正文 [pixivimage:999]", encoding="utf-8")
     write_epub_zip(
@@ -40,7 +39,7 @@ async def test_check_epub_covers_positive_and_negative_ids(uow: SqlUnitOfWork, t
         with_image=True,
     )
 
-    # 3. Positive ID: PENDING with complete EPUB -> DONE(2)
+    # 3. has_epub=False with complete EPUB -> promoted to has_epub=True
     txt_ready = tmp_path / "ready_103.txt"
     txt_ready.write_text("正文 [uploadedimage:1]", encoding="utf-8")
     write_epub_zip(
@@ -49,16 +48,16 @@ async def test_check_epub_covers_positive_and_negative_ids(uow: SqlUnitOfWork, t
         with_image=True,
     )
 
-    # 4. Negative local ID: missing source txt -> MISSING_SOURCE(4)
-    neg_missing = tmp_path / "local_missing_-50.txt"
+    # 4. Local novel with missing source txt -> file_missing=True
+    local_missing = tmp_path / "local_missing_50.txt"
 
     with uow.begin():
         persist_novels(
             uow,
             [
-                build_novel(id=101, title="P101", author_id=1, author_name="A", has_epub=EpubStatus.PENDING),
-                build_novel(id=102, title="P102", author_id=1, author_name="A", has_epub=EpubStatus.DONE),
-                build_novel(id=103, title="P103", author_id=1, author_name="A", has_epub=EpubStatus.PENDING),
+                build_novel(id=101, title="P101", author_id=1, author_name="A", has_epub=False),
+                build_novel(id=102, title="P102", author_id=1, author_name="A", has_epub=True),
+                build_novel(id=103, title="P103", author_id=1, author_name="A", has_epub=False),
             ],
         )
         uow.session.get(models.Novel, 101).path = str(txt_noimg)
@@ -66,13 +65,13 @@ async def test_check_epub_covers_positive_and_negative_ids(uow: SqlUnitOfWork, t
         uow.session.get(models.Novel, 103).path = str(txt_ready)
         uow.session.add(
             make_local_novel(
-                -50,
+                50,
                 title="LocalMissing",
                 author_id=1,
-                author_name="A",
-                path=str(neg_missing),
-                text=10,
-                has_epub=EpubStatus.NO_IMAGES,
+                path=str(local_missing),
+                char_count=10,
+                has_epub=False,
+                file_missing=False,
                 source_key="sha_missing_local",
             )
         )
@@ -115,11 +114,15 @@ async def test_check_epub_covers_positive_and_negative_ids(uow: SqlUnitOfWork, t
         ).scalar_one_or_none()
 
     with uow.begin():
-        assert uow.session.get(models.Novel, 101).has_epub == EpubStatus.NO_IMAGES
-        assert uow.session.get(models.Novel, 102).has_epub == EpubStatus.PENDING
-        assert uow.session.get(models.Novel, 103).has_epub == EpubStatus.DONE
-        assert uow.session.get(models.Novel, -50).has_epub == EpubStatus.MISSING_SOURCE
-        assert _get_failed(uow.session, 101) is None
+        assert uow.session.get(models.Novel, 101).has_epub is False
+        assert uow.session.get(models.Novel, 101).file_missing is False
+        assert uow.session.get(models.Novel, 102).has_epub is False
+        assert uow.session.get(models.Novel, 102).file_missing is False
+        assert uow.session.get(models.Novel, 103).has_epub is True
+        assert uow.session.get(models.Novel, 103).file_missing is False
+        assert uow.session.get(models.Novel, 50).has_epub is False
+        assert uow.session.get(models.Novel, 50).file_missing is True
+        assert _get_failed(uow.session, 101) is not None
         assert _get_failed(uow.session, 102) is not None
         assert _get_failed(uow.session, 103) is None
 
@@ -190,19 +193,19 @@ async def test_fix_series_index_single_multi_and_dead_letter(
         assert uow.session.get(models.Novel, 1).series_index == 1
         assert uow.session.get(models.Novel, 202).series_index == 1
         assert uow.session.get(models.Novel, 201).series_index == 2
-        ledger = uow.session.get(models.SeriesDeadLetter, 40)
-        assert ledger is not None
-        assert ledger.consecutive_failures == 1
-        assert ledger.retired_at is None
+        series_40 = uow.session.get(models.Series, 40)
+        assert series_40 is not None
+        assert series_40.index_sync_failures == 1
+        assert series_40.index_sync_retired_at is None
 
     # Rounds 2 and 3 retire series 40
     await fix_series_index(FixSeriesIndexArgs(), ctx)
     await fix_series_index(FixSeriesIndexArgs(), ctx)
     with uow.begin():
-        ledger = uow.session.get(models.SeriesDeadLetter, 40)
-        assert ledger is not None
-        assert ledger.consecutive_failures == 3
-        assert ledger.retired_at is not None
+        series_40 = uow.session.get(models.Series, 40)
+        assert series_40 is not None
+        assert series_40.index_sync_failures == 3
+        assert series_40.index_sync_retired_at is not None
 
     # Round 4 must NOT request series 40 again
     fake_pixiv_client.calls.clear()
@@ -215,13 +218,16 @@ async def test_prune_orphan_files_respects_db_exports_age_and_dry_run(
     uow: SqlUnitOfWork,
     tmp_path: Path,
 ):
-    dl = tmp_path / "0000"
+    download_dir = tmp_path / "download"
+    exports_dir = tmp_path / "exports"
+    dl = download_dir / "0000"
     dl.mkdir(parents=True)
+    exports_dir.mkdir(parents=True)
     kept_db = dl / "keep_10.txt"
     kept_db.write_text("in db", encoding="utf-8")
-    expired_export = tmp_path / "batch_export_99.zip"
+    expired_export = exports_dir / "batch_export_99.zip"
     expired_export.write_bytes(b"zip")
-    fresh_export = tmp_path / "batch_export_100.zip"
+    fresh_export = exports_dir / "batch_export_100.zip"
     fresh_export.write_bytes(b"zip-new")
     kept_fresh = dl / "fresh_999.txt"
     kept_fresh.write_text("too new", encoding="utf-8")
@@ -240,7 +246,11 @@ async def test_prune_orphan_files_respects_db_exports_age_and_dry_run(
         persist_novels(uow, [build_novel(id=10, title="Keep", author_id=1, author_name="A")])
         uow.session.get(models.Novel, 10).path = str(kept_db)
 
-    ctx = TaskContext(uow=uow, file_storage=FileStorage(str(tmp_path)))
+    ctx = TaskContext(
+        uow=uow,
+        file_storage=FileStorage(str(download_dir)),
+        exports_dir=str(exports_dir),
+    )
 
     # Dry-run keeps old_orphan and expired_export
     await prune_orphan_files(PruneOrphanFilesArgs(apply=False, min_age_days=7), ctx)
@@ -248,26 +258,24 @@ async def test_prune_orphan_files_respects_db_exports_age_and_dry_run(
     assert expired_export.exists()
     assert stale_renamed.exists()
 
-    # Apply deletes orphans + stale unreferenced copy of known id, keeps DB/fresh/unmanaged files
+    # Apply deletes unreferenced files (pure PG set difference) + expired exports, keeps DB/fresh files
     await prune_orphan_files(PruneOrphanFilesArgs(apply=True, min_age_days=7), ctx)
     assert not old_orphan.exists()
     assert not expired_export.exists()
     assert not stale_renamed.exists()
+    assert not unmanaged.exists()
     assert kept_db.exists()
     assert fresh_export.exists()
     assert kept_fresh.exists()
-    assert unmanaged.exists()
 
 
 @pytest.mark.asyncio
-async def test_prune_orphan_files_protects_legacy_paths_and_handles_negative_local_ids(
+async def test_prune_orphan_files_protects_db_paths_and_removes_unreferenced_files(
     uow: SqlUnitOfWork,
     tmp_path: Path,
 ):
     dl = tmp_path / "0000"
-    local_dir = tmp_path / "local"
     dl.mkdir(parents=True)
-    local_dir.mkdir(parents=True)
 
     # Legacy-named novel (id=36, filename ends with '_1' which is not in DB) + sibling .epub
     legacy_txt = dl / "36.凤羽的夏天_1.txt"
@@ -275,14 +283,14 @@ async def test_prune_orphan_files_protects_legacy_paths_and_handles_negative_loc
     legacy_epub = dl / "36.凤羽的夏天_1.epub"
     legacy_epub.write_bytes(b"legacy epub")
 
-    # Negative local ID in DB + sibling .epub
-    local_kept_txt = local_dir / "本地小说_-50.txt"
+    # Local positive ID in DB + sibling .epub
+    local_kept_txt = dl / "本地小说_50.txt"
     local_kept_txt.write_text("local kept", encoding="utf-8")
-    local_kept_epub = local_dir / "本地小说_-50.epub"
+    local_kept_epub = dl / "本地小说_50.epub"
     local_kept_epub.write_bytes(b"local epub")
 
-    # Orphan negative local ID not in DB
-    local_orphan = local_dir / "orphan_local_-999.txt"
+    # Orphan local file not in DB
+    local_orphan = dl / "orphan_local_999.txt"
     local_orphan.write_text("local orphan", encoding="utf-8")
 
     old_ts = time.time() - 10 * 86400
@@ -294,17 +302,20 @@ async def test_prune_orphan_files_protects_legacy_paths_and_handles_negative_loc
         uow.session.get(models.Novel, 36).path = str(legacy_txt)
         uow.session.add(
             make_local_novel(
-                -50,
+                50,
                 title="本地小说",
                 author_id=1,
-                author_name="A",
                 path=str(local_kept_txt),
-                text=10,
+                char_count=10,
                 source_key="sha_local_kept",
             )
         )
 
-    ctx = TaskContext(uow=uow, file_storage=FileStorage(str(tmp_path)))
+    ctx = TaskContext(
+        uow=uow,
+        file_storage=FileStorage(str(tmp_path)),
+        exports_dir=str(tmp_path / "exports"),
+    )
     await prune_orphan_files(PruneOrphanFilesArgs(apply=True, min_age_days=7), ctx)
 
     assert legacy_txt.exists()
@@ -324,6 +335,7 @@ async def test_prune_orphan_files_cleans_empty_dirs_while_protecting_sources_and
 
     pixiv_dir = tmp_path / "pixiv"
     pixiv_old_series = pixiv_dir / "old_series_1"
+    pixiv_kept_dir = pixiv_dir / "0000"
     esj_dir = tmp_path / "esj"
     esj_old_empty = esj_dir / "old_empty_book"
     esj_fresh_empty = esj_dir / "fresh_empty_book"
@@ -334,6 +346,7 @@ async def test_prune_orphan_files_cleans_empty_dirs_while_protecting_sources_and
 
     for d in (
         pixiv_old_series,
+        pixiv_kept_dir,
         esj_old_empty,
         esj_fresh_empty,
         local_dir,
@@ -346,25 +359,33 @@ async def test_prune_orphan_files_cleans_empty_dirs_while_protecting_sources_and
     old_orphan_1.write_text("orphan 1", encoding="utf-8")
     old_orphan_2 = legacy_orphan_sub / "orphan_200.txt"
     old_orphan_2.write_text("orphan 2", encoding="utf-8")
-    unmanaged = legacy_kept_sub / "notes.txt"
-    unmanaged.write_text("keep", encoding="utf-8")
+    kept_in_db = pixiv_kept_dir / "kept_1.txt"
+    kept_in_db.write_text("kept", encoding="utf-8")
+    fresh_file = legacy_kept_sub / "notes.txt"
+    fresh_file.write_text("keep fresh", encoding="utf-8")
 
     old_ts = time.time() - 10 * 86400
     for p in (
         old_orphan_1,
         old_orphan_2,
-        unmanaged,
+        kept_in_db,
         pixiv_old_series,
+        pixiv_kept_dir,
         esj_old_empty,
         local_dir,
         legacy_orphan_sub,
     ):
         os.utime(p, (old_ts, old_ts))
 
+    with uow.begin():
+        persist_novels(uow, [build_novel(id=1, title="Kept", author_id=1, author_name="A")])
+        uow.session.get(models.Novel, 1).path = str(kept_in_db)
+
     registry = SourceRegistry([PixivSourcePlugin(), LocalSourcePlugin(), EsjSourcePlugin()])
     ctx = TaskContext(
         uow=uow,
         file_storage=FileStorage(str(tmp_path)),
+        exports_dir=str(tmp_path / "exports"),
         source_registry=registry,
     )
 
@@ -383,14 +404,16 @@ async def test_prune_orphan_files_cleans_empty_dirs_while_protecting_sources_and
     assert not esj_old_empty.exists()
     assert not legacy_orphan_sub.exists()
 
-    # Top-level source dirs, fresh empty dirs, and dirs with unmanaged files survive
+    # Top-level source dirs, fresh empty dirs, DB-referenced dirs, and dirs with fresh files survive
     assert pixiv_dir.is_dir()
+    assert pixiv_kept_dir.is_dir()
+    assert kept_in_db.is_file()
     assert esj_dir.is_dir()
     assert esj_fresh_empty.is_dir()
     assert local_dir.is_dir()
     assert legacy_dir.is_dir()
     assert legacy_kept_sub.is_dir()
-    assert unmanaged.is_file()
+    assert fresh_file.is_file()
 
 
 @pytest.mark.asyncio

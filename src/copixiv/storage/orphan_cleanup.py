@@ -1,4 +1,4 @@
-"""Filesystem orphan-file detection and reclamation (storage-level utilities)."""
+"""Filesystem orphan-file detection and reclamation (pure PG set difference)."""
 
 from __future__ import annotations
 
@@ -9,25 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from copixiv.log import logger
-from copixiv.storage import assets
 from copixiv.storage.atomic import resolve_within_root
 
 EXPORT_FILE_PREFIX = "batch_export_"
-
-
-def extract_managed_novel_id(name_stem: str) -> int | None:
-    """Extract the owning novel ID from a managed download filename stem."""
-    if name_stem.startswith(EXPORT_FILE_PREFIX):
-        return None
-    asset_novel_id = assets.novel_id_of(name_stem)
-    if asset_novel_id is not None:
-        return asset_novel_id
-
-    tokens = name_stem.split("_")
-    last = tokens[-1]
-    if assets.is_novel_id_str(last):
-        return int(last)
-    return None
 
 
 def collect_orphan_files(
@@ -36,11 +20,9 @@ def collect_orphan_files(
     min_age_days: int,
     now: float | None = None,
 ) -> list[tuple[Path, int]]:
-    """Walk *root* and return ``[(path, size_bytes), ...]`` of reclaimable files.
+    """Walk *root* and return ``[(path, size_bytes), ...]`` not present in *known_paths*.
 
-    Files are kept if they match *known_paths* (a DB novel's text path or its
-    sibling ``.epub``) or if their stem does not follow copixiv's managed
-    naming convention.
+    Skips ``.tmp`` in-flight atomic-write files and files younger than *min_age_days*.
     """
     resolved_root = root.resolve()
     normalized_known_paths = {p.resolve() for p in known_paths}
@@ -76,15 +58,10 @@ def collect_orphan_files(
             except OSError:
                 continue
 
-            name = entry.name
             if entry_path.suffix == ".tmp":
                 continue
 
-            if entry_path in normalized_known_paths:
-                continue
-
-            is_export = name.startswith(EXPORT_FILE_PREFIX) and entry_path.suffix == ".zip"
-            if not is_export and extract_managed_novel_id(entry_path.stem) is None:
+            if entry_path.resolve() in normalized_known_paths:
                 continue
 
             try:
@@ -131,13 +108,7 @@ def collect_empty_dirs(
     now: float | None = None,
     assumed_deleted: Iterable[Path] = (),
 ) -> list[Path]:
-    """Return removable empty directories under *root* ordered deepest-first.
-
-    Directories containing files in *assumed_deleted* (or removable child subdirs)
-    become eligible immediately; already-empty directories must be at least
-    *min_age_days* old. *root* itself and top-level dirs in *protected_top_dirs*
-    are never returned.
-    """
+    """Return removable empty directories under *root* ordered deepest-first."""
     resolved_root = root.resolve()
     if not resolved_root.is_dir():
         return []
@@ -254,7 +225,6 @@ __all__ = [
     "EXPORT_FILE_PREFIX",
     "collect_empty_dirs",
     "collect_orphan_files",
-    "extract_managed_novel_id",
     "remove_empty_dirs",
     "unlink_files",
 ]

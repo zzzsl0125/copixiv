@@ -10,7 +10,6 @@ from copixiv.core.models import SOURCE_ESJ
 from copixiv.core.sources import (
     CredentialFieldSpec,
     CredentialKindSpec,
-    EpubPolicy,
     ExternalAuthor,
     ExternalBookOutline,
     ExternalChapter,
@@ -85,7 +84,6 @@ class EsjSourcePlugin(BaseSourcePlugin):
                 }
             ),
             editable_fields=("series_index", "tags", "create_time"),
-            epub_policy=EpubPolicy.BEST_EFFORT_EXTERNAL,
             allow_proxy_config=True,
             shelf=SourceShelfDef(
                 section_id="esj",

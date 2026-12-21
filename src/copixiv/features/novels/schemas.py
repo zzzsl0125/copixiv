@@ -18,7 +18,7 @@ from pydantic import (
     field_validator,
 )
 
-from copixiv.core.models import SOURCE_PIXIV, EpubStatus
+from copixiv.core.models import SOURCE_PIXIV
 from copixiv.core.naming import FormatMode
 from copixiv.core.search import OrderBy, OrderDirection, SortableOrderBy
 from copixiv.features.novels import field_policy
@@ -46,7 +46,8 @@ class NovelBase(BaseModel):
     view: int = 0
     text: int = 0
     create_time: datetime | None = None
-    has_epub: EpubStatus = EpubStatus.NO
+    has_epub: bool = False
+    file_missing: bool = False
     tags: list[str] = []
     is_favourite: bool = False
     is_special_follow: bool = False
@@ -61,11 +62,6 @@ class NovelBase(BaseModel):
     is_series: bool = False
     chapter_count: int = 1
     model_config = ConfigDict(from_attributes=True)
-
-    # Coerce int columns from DB into proper types
-    _coerce_has_epub = field_validator("has_epub", mode="before")(
-        lambda v: EpubStatus(v) if v is not None else EpubStatus.NO
-    )
 
     @computed_field  # type: ignore[prop-decorator]
     @property

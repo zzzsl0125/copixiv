@@ -1,4 +1,4 @@
-"""Novel asset pipeline — coordinates cover/illustration downloads and EPUB builds."""
+"""Novel asset pipeline — downloads images into a temp dir and builds EPUB3."""
 
 from __future__ import annotations
 
@@ -6,20 +6,30 @@ import asyncio
 import contextlib
 import copy
 import os
+import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from copixiv.core import naming as formats
 from copixiv.core.draft import NovelDraft
 from copixiv.core.models import SOURCE_PIXIV
-from copixiv.core.sources import EpubPolicy
 from copixiv.log import logger
 from copixiv.pixiv.http import pick_image_url
-from copixiv.storage import assets
 from copixiv.storage.epub import state
 from copixiv.storage.epub.builder import EpubBuildResult
 from copixiv.storage.image_downloader import ImageDownloader
+
+_COVER_KIND = "cover"
+_IMAGE_KIND = "image"
+
+
+def _image_suffix(url: str) -> str:
+    ext = Path(urlparse(url).path).suffix.lower()
+    if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
+        return ext
+    return ".jpg"
 
 
 def _existing_epub_finished(epub_path: Path, needs_epub: bool | None) -> bool:
@@ -32,10 +42,9 @@ def _existing_epub_finished(epub_path: Path, needs_epub: bool | None) -> bool:
     return True
 
 
-def _remove_downloaded_files(paths: Iterable[Path]) -> None:
-    for path in paths:
-        with contextlib.suppress(OSError):
-            os.remove(path)
+def _remove_file(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        os.remove(path)
 
 
 def _extract_uploaded_image_url(img_info: Any) -> str | None:
@@ -110,7 +119,7 @@ class AssetBatch:
 
 
 class NovelAssetPipeline:
-    """Coordinates novel image downloads and EPUB generation across sources."""
+    """Coordinates temporary image downloads and EPUB3 generation across sources."""
 
     def __init__(
         self,
@@ -144,12 +153,15 @@ class NovelAssetPipeline:
         if batch is None:
             raise ValueError("AssetBatch is required")
 
+        if novel.id is None:
+            raise ValueError("NovelDraft.id must be assigned before asset processing")
+
+        novel_id = int(novel.id)
         path_str = novel.path
         if not path_str:
-            batch.record_outcome(novel.id, "skipped")
+            batch.record_outcome(novel_id, "skipped")
             return
 
-        novel_id = novel.id
         needs_epub = state.needs_epub(novel.content)
         epub_path = formats.sibling_path(Path(path_str), formats.EPUB)
 
@@ -202,20 +214,17 @@ class NovelAssetPipeline:
         novel: NovelDraft,
         needs_epub: bool | None,
     ) -> tuple[str | None, str | None]:
-        base_dir = Path(novel.path or "").parent
         novel_id = str(novel.id)
-        downloaded: list[Path] = []
         try:
-            downloaded = await self._download_all_images(novel, base_dir)
-            return await self._build_epub(novel, downloaded, needs_epub)
+            with tempfile.TemporaryDirectory(prefix=f"copixiv-assets-{novel_id}-") as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                cover_path, image_map = await self._download_all_images(novel, tmp_root)
+                return await self._build_epub(novel, cover_path, image_map, needs_epub)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception(f"Error processing assets for novel {novel_id}")
             return "failed", f"资产处理异常: novel {novel_id}"
-        finally:
-            if downloaded:
-                await asyncio.to_thread(_remove_downloaded_files, downloaded)
 
     def _select_downloader(self, source: str) -> ImageDownloader | None:
         if self._http_manager is not None:
@@ -230,16 +239,16 @@ class NovelAssetPipeline:
     async def _download_all_images(
         self,
         novel: NovelDraft,
-        base_dir: Path,
-    ) -> list[Path]:
+        tmp_dir: Path,
+    ) -> tuple[Path | None, dict[str, Path]]:
         novel_id = novel.id
-        jobs: list[tuple[str, str | int, str]] = []
+        jobs: list[tuple[str, str, str]] = []
         if novel.cover_url:
-            jobs.append((assets.COVER, "", novel.cover_url))
+            jobs.append((_COVER_KIND, "cover", novel.cover_url))
         for img_id, img_info in (novel.images or {}).items():
             url = _extract_uploaded_image_url(img_info)
             if url:
-                jobs.append((assets.UPLOADED, img_id, url))
+                jobs.append((_IMAGE_KIND, str(img_id), url))
         for illust_id, wrapper in (novel.illusts or {}).items():
             illust_data = wrapper.get("illust") if isinstance(wrapper, dict) else wrapper
             if isinstance(illust_data, dict):
@@ -248,25 +257,19 @@ class NovelAssetPipeline:
                     order=("original", "medium", "small"),
                 )
                 if url:
-                    jobs.append((assets.ILLUSTRATION, illust_id, url))
+                    jobs.append((_IMAGE_KIND, str(illust_id), url))
 
         if not jobs:
-            return []
+            return None, {}
 
         downloader = self._select_downloader(novel.source)
         if downloader is None:
-            return []
+            return None, {}
         headers = self._image_headers if novel.source == SOURCE_PIXIV else None
 
         paths = [
-            assets.asset_path(
-                base_dir,
-                novel_id,
-                kind,
-                asset_id,
-                assets.asset_suffix(url),
-            )
-            for kind, asset_id, url in jobs
+            tmp_dir / f"{idx:04d}_{asset_id}{_image_suffix(url)}"
+            for idx, (_kind, asset_id, url) in enumerate(jobs)
         ]
         results = await asyncio.gather(
             *[
@@ -274,80 +277,71 @@ class NovelAssetPipeline:
                     url,
                     path,
                     headers=headers,
-                    root=self._download_root,
+                    root=tmp_dir,
                 )
                 for (_kind, _aid, url), path in zip(jobs, paths, strict=True)
             ]
         )
 
-        downloaded: list[Path] = []
-        for (kind, _aid, url), path, ok in zip(jobs, paths, results, strict=True):
+        cover_path: Path | None = None
+        image_map: dict[str, Path] = {}
+        for (kind, asset_id, url), path, ok in zip(jobs, paths, results, strict=True):
             if ok:
-                downloaded.append(path)
-            elif kind == assets.COVER:
+                if kind == _COVER_KIND:
+                    cover_path = path
+                else:
+                    image_map.setdefault(asset_id, path)
+            elif kind == _COVER_KIND:
                 logger.debug(f"下载: #{novel_id} 封面失败 → {url}")
-        return downloaded
+        return cover_path, image_map
 
     async def _build_epub(
         self,
         novel: NovelDraft,
-        downloaded: list[Path],
+        cover_path: Path | None,
+        image_map: dict[str, Path],
         needs_epub: bool | None,
     ) -> tuple[str | None, str | None]:
         novel_id = novel.id
         if self._epub_builder is None:
             return "skipped", None
 
-        build_kwargs: dict[str, Any] = {"needs_epub": needs_epub}
-        if downloaded:
-            build_kwargs["asset_paths"] = downloaded
         result: EpubBuildResult = await asyncio.to_thread(
             self._epub_builder.create_epub,
             novel,
-            **build_kwargs,
+            needs_epub=needs_epub,
+            cover_path=cover_path,
+            image_map=image_map,
         )
 
-        policy = (
-            self._source_registry.epub_policy(novel.source)
-            if self._source_registry is not None
-            else (EpubPolicy.CONTAINER_ONLY if int(novel.id) < 0 else EpubPolicy.STRICT_PLACEHOLDERS)
-        )
-
-        if policy == EpubPolicy.BEST_EFFORT_EXTERNAL:
+        if novel.source != SOURCE_PIXIV:
             if needs_epub is False:
                 return "skipped", None
             if result.is_complete:
-                logger.info(
-                    f"下载: #{novel_id} EPUB 完成 (已清理 {len(downloaded)} 张临时图片)",
-                )
+                logger.info(f"下载: #{novel_id} EPUB 完成")
                 return "done", None
             if result.written and result.output_path is not None:
-                await asyncio.to_thread(_remove_downloaded_files, [result.output_path])
-            if result.embedded_images == 0 and (not result.ok or not result.is_complete):
-                logger.warning(
-                    f"下载: #{novel_id} 外部来源图片未能嵌入（缺失 {result.missing_images} 张），降级为无图",
-                )
-            else:
-                logger.warning(f"下载: #{novel_id} 外部来源 EPUB 不完整，降级为无图")
+                await asyncio.to_thread(_remove_file, result.output_path)
+            logger.warning(
+                f"下载: #{novel_id} 外部来源图片未能嵌入（缺失 {result.missing_images} 张），降级为无图"
+            )
             return "no_images", None
 
         has_source_images = bool(novel.images or novel.illusts)
 
         if not result.ok:
             if result.written and result.output_path is not None:
-                await asyncio.to_thread(_remove_downloaded_files, [result.output_path])
+                await asyncio.to_thread(_remove_file, result.output_path)
             return "failed", f"EPUB 生成失败: novel {novel_id}"
         if needs_epub is False or not result.written:
             return "skipped", None
         if result.is_complete:
-            logger.info(
-                f"下载: #{novel_id} EPUB 完成 (已清理 {len(downloaded)} 张临时图片)",
-            )
+            logger.info(f"下载: #{novel_id} EPUB 完成")
             return "done", None
         if has_source_images:
             logger.warning(f"下载: #{novel_id} EPUB 未完成（图片下载失败）")
             if result.output_path is not None:
-                await asyncio.to_thread(_remove_downloaded_files, [result.output_path])
+                await asyncio.to_thread(_remove_file, result.output_path)
             return "failed", f"EPUB 不完整: novel {novel_id}"
 
         logger.warning(f"下载: #{novel_id} 正文有图片占位符但来源未给图片，交给检查任务判定")

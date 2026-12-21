@@ -124,7 +124,7 @@ def create_lifespan(
 
             field_policy.set_source_registry(source_registry)
 
-            file_storage = FileStorage(config.path.download or "download")
+            file_storage = FileStorage(config.download_dir)
             epub_builder = EpubBuilder()
             raw_image_downloader = http_manager.get_image_downloader(SOURCE_PIXIV)
             image_downloader = NovelAssetPipeline(

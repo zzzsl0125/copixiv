@@ -10,7 +10,7 @@ from copixiv.core.draft import (
     build_from_webview,
     guess_series_order,
 )
-from copixiv.core.models import EpubStatus, NovelSource, TaskResult
+from copixiv.core.models import NovelSource, TaskResult
 from copixiv.core.text import (
     body_unchanged,
     filter_chinese,
@@ -66,11 +66,12 @@ def test_build_from_webview_and_novel_info():
     draft = build_from_webview(webview_payload, download_dir="dl")
     assert draft.id == 1001
     assert draft.author_id == 88
-    assert draft.like == 120
-    assert draft.view == 3400
+    assert draft.likes == 120
+    assert draft.views == 3400
     assert draft.series_id == 500
     assert draft.series_index == 3
-    assert draft.has_epub == EpubStatus.PENDING
+    assert draft.has_epub is False
+    assert draft.file_missing is False
     assert draft.images is None
     assert draft.illusts == {"ill1": {"url": "https://img/1.jpg"}}
     assert draft.tags == ["原创", "中文"]

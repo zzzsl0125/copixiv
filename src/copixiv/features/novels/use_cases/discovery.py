@@ -18,12 +18,12 @@ from copixiv.core.models import SOURCE_ESJ, SOURCE_PIXIV, TaskResult
 from copixiv.core.sources import SourceCapability, SourceCredentialRecord, SourceRuntimeConfig
 from copixiv.core.text import filter_chinese
 from copixiv.core.time import month_ranges
-from copixiv.db.base import ensure_parent_rows
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.failures.repo import FailedNovelRepository
 from copixiv.features.novels.ingest import BookChapterIngestor, BookIngestOutcome, ingest
+from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.features.system.service import resolve_author_cooldown_hours, resolve_failed_max_retries
 from copixiv.log import logger
 from copixiv.pixiv.client import PixivClient
@@ -154,7 +154,7 @@ async def fetch_author_novels(
     )
 
     def _finish_author_update(uw: SqlUnitOfWork) -> None:
-        ensure_parent_rows(uw.session, author_ids={author_id})
+        EntityResolver(uw.session).ensure_author_id(author_id, source=SOURCE_PIXIV)
         repo = SQLAlchemyAuthorRepository(uw.session)
         repo.update_last_update(author_id)
         if name and (author is None or author.get("author_name") != name):

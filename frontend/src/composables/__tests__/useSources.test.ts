@@ -62,7 +62,6 @@ function makeSource(source: string, overrides: Partial<SourceItem> = {}): Source
       badge_class: '',
       allow_proxy_config: true,
       enabled_by_default: true,
-      epub_policy: 'container_only',
       capabilities: [],
       editable_fields: [],
       settings_schema: [],

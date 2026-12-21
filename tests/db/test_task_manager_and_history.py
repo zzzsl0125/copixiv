@@ -10,7 +10,7 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from copixiv.core.models import EpubStatus, TaskResult
+from copixiv.core.models import TaskResult
 from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.storage.file_storage import FileStorage
@@ -138,8 +138,9 @@ async def test_batch_export_progress(
 ):
     now = datetime.now(UTC)
 
-    storage = FileStorage(str(tmp_path))
-    p_ok = tmp_path / "0000" / "OK4_4.txt"
+    storage = FileStorage(str(tmp_path / "download"))
+    exports_dir = tmp_path / "exports"
+    p_ok = tmp_path / "download" / "0000" / "OK4_4.txt"
     p_ok.parent.mkdir(parents=True, exist_ok=True)
     p_ok.write_text("hello export", encoding="utf-8")
     with committed_session_factory() as session:
@@ -148,9 +149,11 @@ async def test_batch_export_progress(
                 id=4,
                 title="OK4",
                 path=str(p_ok),
-                has_epub=EpubStatus.NO_IMAGES,
+                has_epub=False,
+                file_missing=False,
                 source="pixiv",
                 source_key="4",
+                create_time=now,
             )
         )
         th_export = models.TaskHistory(name="exp", task_func="batch_export", status="running", start_time=now)
@@ -162,11 +165,12 @@ async def test_batch_export_progress(
         uow=SqlUnitOfWork(committed_session_factory),
         session_factory=committed_session_factory,
         file_storage=storage,
+        exports_dir=str(exports_dir),
         task_id=exp_id,
     )
     res_exp = await batch_export(BatchExportArgs(novel_ids=[4], zip_name="top.zip"), ctx_exp)
     assert "批量导出完成" in res_exp.summary
-    assert (tmp_path / f"batch_export_{exp_id}.zip").is_file()
+    assert (exports_dir / f"batch_export_{exp_id}.zip").is_file()
     with committed_session_factory() as session:
         assert session.get(models.TaskHistory, exp_id).progress is not None
 
@@ -186,11 +190,12 @@ async def test_batch_export_progress(
         uow=SqlUnitOfWork(committed_session_factory),
         session_factory=committed_session_factory,
         file_storage=storage,
+        exports_dir=str(exports_dir),
         task_id=empty_id,
     )
     with pytest.raises(NotFoundError, match="未找到可下载的有效文件"):
         await batch_export(BatchExportArgs(novel_ids=[4], zip_name="empty.zip"), ctx_empty)
-    assert not (tmp_path / f"batch_export_{empty_id}.zip").exists()
+    assert not (exports_dir / f"batch_export_{empty_id}.zip").exists()
 
 
 @pytest.mark.asyncio

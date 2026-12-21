@@ -32,7 +32,6 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from sqlalchemy.sql.elements import quoted_name
 
 
 class Base(DeclarativeBase):
@@ -50,15 +49,6 @@ class TagPreferenceORM(enum.StrEnum):
     blocked = "blocked"
 
 
-# Reserved-word column names: SQLAlchemy auto-quotes ``like`` but ``view`` /
-# ``text`` are non-reserved in PG and would be emitted bare.  Quote all three
-# explicitly so column names always exactly match the design DDL and never
-# collide with a SQL keyword.
-LIKE_COL = quoted_name("like", True)
-VIEW_COL = quoted_name("view", True)
-TEXT_COL = quoted_name("text", True)
-
-
 # ---------------------------------------------------------------------------
 # ORM Models
 # ---------------------------------------------------------------------------
@@ -67,7 +57,7 @@ TEXT_COL = quoted_name("text", True)
 class Author(Base):
     __tablename__ = "author"
 
-    author_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    author_id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     author_name: Mapped[str | None] = mapped_column(Text)
     last_update: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_special_follow: Mapped[bool] = mapped_column(
@@ -98,7 +88,7 @@ class Author(Base):
 class Series(Base):
     __tablename__ = "series"
 
-    series_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    series_id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     series_name: Mapped[str | None] = mapped_column(Text)
     author_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("author.author_id", ondelete="SET NULL")
@@ -110,11 +100,20 @@ class Series(Base):
         server_default=sa_text("'pixiv'::text"),
     )
     source_key: Mapped[str] = mapped_column(Text, nullable=False)
+    index_sync_failures: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=sa_text("0"), nullable=False
+    )
+    index_sync_retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         Index("ix_series_author_id", "author_id"),
         Index("ux_series_source_key", "source", "source_key", unique=True),
         Index("ix_series_source", "source"),
+        Index(
+            "ix_series_index_sync_retired_at",
+            "index_sync_retired_at",
+            postgresql_where=sa_text("index_sync_retired_at IS NOT NULL"),
+        ),
     )
 
     def __repr__(self) -> str:
@@ -124,36 +123,33 @@ class Series(Base):
 class Novel(Base):
     __tablename__ = "novel"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     title: Mapped[str] = mapped_column(Text, nullable=False)
-    author_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("author.author_id"))
-    author_name: Mapped[str | None] = mapped_column(Text)
+    author_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("author.author_id", ondelete="SET NULL")
+    )
     path: Mapped[str | None] = mapped_column(Text, unique=True)
-    like: Mapped[int] = mapped_column(
-        LIKE_COL, Integer, default=0, server_default=sa_text("0"), nullable=False
-    )
-    view: Mapped[int] = mapped_column(
-        VIEW_COL, Integer, default=0, server_default=sa_text("0"), nullable=False
-    )
-    text: Mapped[int] = mapped_column(
-        TEXT_COL, Integer, default=0, server_default=sa_text("0"), nullable=False
-    )
-    caption: Mapped[str | None] = mapped_column(Text)
+    likes: Mapped[int] = mapped_column(Integer, default=0, server_default=sa_text("0"), nullable=False)
+    views: Mapped[int] = mapped_column(Integer, default=0, server_default=sa_text("0"), nullable=False)
+    char_count: Mapped[int] = mapped_column(Integer, default=0, server_default=sa_text("0"), nullable=False)
     series_id: Mapped[int | None] = mapped_column(
         BigInteger,
         ForeignKey("series.series_id", ondelete="SET NULL"),
         nullable=True,
     )
-    series_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     series_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    create_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # 0 = 未分类（列默认值，迁移遗留，对账时会归类）
-    # 1 = 待处理（正文有图片占位符，EPUB 还没成）  2 = 已完成
-    # 3 = 确认无图（终态，无需 EPUB）
-    # 归属：**产出该 EPUB 的路径**置位（抓取流水线、上传路径写出成品后），
-    # 对账任务（check_epub）负责降级；元数据刷新**永不**写它。
-    # （2026-09 追溯：元数据刷新曾无条件写 0，把 22 万行"已完成"冲掉。）
-    has_epub: Mapped[int] = mapped_column(Integer, default=0, server_default=sa_text("0"), nullable=False)
+    create_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa_text("now()")
+    )
+    ingested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=sa_text("now()")
+    )
+    has_epub: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=sa_text("false"), nullable=False
+    )
+    file_missing: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=sa_text("false"), nullable=False
+    )
     tags: Mapped[list[str]] = mapped_column(
         ARRAY(Text), nullable=False, server_default=sa_text("'{}'::text[]")
     )
@@ -173,9 +169,9 @@ class Novel(Base):
         Index("ix_novel_series_id", "series_id", "id"),
         Index("ux_novel_source_key", "source", "source_key", unique=True),
         Index(
-            "ix_novel_missing_source",
+            "ix_novel_file_missing",
             "id",
-            postgresql_where=sa_text("has_epub = 4 AND source = 'pixiv' AND id > 0"),
+            postgresql_where=sa_text("file_missing"),
         ),
         Index(
             "ix_novel_series_missing_index",
@@ -351,45 +347,6 @@ class FailedNovel(Base):
             postgresql_where=sa_text("novel_id IS NOT NULL"),
         ),
     )
-
-
-class SeriesDeadLetter(Base):
-    """Verdicts about series pixiv no longer serves.
-
-    The ``fix_series_index`` candidate set is "``series_id`` set,
-    ``series_index`` NULL", and that predicate cannot tell "could not fetch
-    this round" from "will never fetch".  A series deleted on pixiv keeps
-    matching forever, so it is re-requested every night and can never
-    succeed: 183 of 200 candidates in one measured run were such series,
-    which is why a 30-minute task filled 0–47 chapter numbers per run.
-
-    This is deliberately **not** a column on ``series``.  ``series`` is an
-    entity that ``update_summary`` aggregates into and that the author page /
-    series preview / batch edit all read; adding an operational "this row is
-    not really there" flag would force every reader to consult it.  A ledger
-    row is a verdict, like ``failed_novel`` — separate table, separate owner,
-    invisible to business reads.
-
-    ``consecutive_failures`` guards against a single 404: pixiv can answer
-    404 transiently, so a series is retired only after
-    :data:`copixiv.features.series.service.RETIRE_AFTER_FAILURES`
-    consecutive *definitive* 404s.  Any success resets the count and clears
-    ``retired_at``, so a mis-retired series comes back on its own.
-    """
-
-    __tablename__ = "series_dead_letter"
-
-    # Same shape as ``failed_novel``: the business key, no ForeignKey (a
-    # verdict may exist before/without a ``series`` row, and deleting a
-    # ``series`` row must not silently resurrect the fetch attempts).
-    series_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
-    consecutive_failures: Mapped[int] = mapped_column(
-        Integer, default=0, server_default=sa_text("0"), nullable=False
-    )
-    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    last_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # NULL = still worth trying; set = excluded from the candidate query.
-    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class SearchHistory(Base):

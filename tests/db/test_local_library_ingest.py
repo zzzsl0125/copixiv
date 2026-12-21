@@ -10,7 +10,6 @@ import pytest
 from tests.factories import make_simple_epub
 
 from copixiv.core import naming as formats
-from copixiv.core.models import EpubStatus
 from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.library.ingest import (
@@ -19,12 +18,12 @@ from copixiv.features.library.ingest import (
     STATUS_FAILED,
     ingest_uploads,
 )
-from copixiv.features.library.repo import next_local_id
+from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.features.system.repo import SQLAlchemySettingRepository
 from copixiv.storage.file_storage import FileStorage
 
 
-def test_local_ingest_utf8_gb18030_epub_and_monotonic_negative_ids(
+def test_local_ingest_utf8_gb18030_epub_and_monotonic_positive_ids(
     uow: SqlUnitOfWork,
     tmp_path: Path,
 ):
@@ -50,21 +49,25 @@ def test_local_ingest_utf8_gb18030_epub_and_monotonic_negative_ids(
             STATUS_FAILED,
         ]
         created_ids = [r.novel_id for r in results[:3]]
-        assert all(nid is not None and nid < 0 for nid in created_ids)
-        # Negative coordinates strictly decrease (abs(id) monotonically increases)
-        assert created_ids[0] > created_ids[1] > created_ids[2]
+        assert all(nid is not None and nid > 0 for nid in created_ids)
+        # Positive IDENTITY coordinates strictly increase
+        assert created_ids[0] < created_ids[1] < created_ids[2]
 
         n_txt = uow.session.get(models.Novel, created_ids[0])
         n_epub = uow.session.get(models.Novel, created_ids[2])
         assert n_txt is not None
         assert n_txt.source == "local"
-        assert n_txt.has_epub == EpubStatus.NO_IMAGES
+        assert n_txt.has_epub is False
+        assert n_txt.file_missing is False
         assert Path(n_txt.path).is_file()
 
         assert n_epub is not None
         assert n_epub.title == "EPUB标题"
-        assert n_epub.author_name == "EPUB作者"
-        assert n_epub.has_epub == EpubStatus.DONE
+        epub_author = uow.session.get(models.Author, n_epub.author_id)
+        assert epub_author is not None
+        assert epub_author.author_name == "EPUB作者"
+        assert n_epub.has_epub is True
+        assert n_epub.file_missing is False
         assert formats.sibling_path(Path(n_epub.path), formats.EPUB).is_file()
 
 
@@ -102,8 +105,8 @@ def test_local_ingest_dedup_attaches_epub_and_updates_preset_author(
         novel = uow.session.get(models.Novel, nid)
         assert novel is not None
         assert novel.author_id == 900
-        assert novel.author_name == "预设作者"
-        assert novel.has_epub == EpubStatus.DONE
+        assert novel.has_epub is True
+        assert novel.file_missing is False
         assert formats.sibling_path(Path(novel.path), formats.EPUB).is_file()
 
         author = uow.session.get(models.Author, 900)
@@ -128,19 +131,19 @@ def test_setting_get_bool_respects_default_and_concurrent_next_local_id(
         assert repo.get_bool("k_false", default=True) is False
         assert repo.get_bool("k_true", default=False) is True
 
-    # Concurrent next_local_id calls advancing the sequence must return strictly distinct negative IDs
+    # Concurrent next_novel_id calls advancing the IDENTITY sequence must return strictly distinct positive IDs
     barrier = threading.Barrier(4)
 
     def _allocate() -> int:
         barrier.wait(timeout=5)
         with committed_session_factory() as session:
-            nid = next_local_id(session)
+            nid = EntityResolver(session).next_novel_id()
             session.commit()
             return nid
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         ids = list(pool.map(lambda _: _allocate(), range(4)))
-    assert all(nid < 0 for nid in ids)
+    assert all(nid > 0 for nid in ids)
     assert len(set(ids)) == 4
 
 
@@ -164,7 +167,8 @@ async def test_epub_reconcile_does_not_downgrade_local_epub(
     with uow.begin():
         novel = uow.session.get(models.Novel, local_id)
         assert novel is not None
-        assert novel.has_epub == EpubStatus.DONE
+        assert novel.has_epub is True
+        assert novel.file_missing is False
 
 
 def test_local_ingest_rollback_discards_created_files(
@@ -202,20 +206,19 @@ async def test_batch_export_packages_local_and_pixiv_novels(
     import zipfile
     from datetime import UTC, datetime
 
-    from copixiv.db.base import ensure_parent_rows
     from copixiv.features.novels.repo import SQLAlchemyNovelRepository
     from copixiv.tasks.batch import BatchExportArgs, batch_export
     from copixiv.tasks.executor import TaskContext
 
-    storage = FileStorage(str(tmp_path))
+    storage = FileStorage(str(tmp_path / "download"))
+    exports_dir = tmp_path / "exports"
     uow = SqlUnitOfWork(committed_session_factory)
     with uow.begin():
-        ensure_parent_rows(uow.session, author_ids={1})
+        uow.session.add(models.Author(author_id=1, author_name="A", source="pixiv", source_key="1"))
+        uow.session.flush()
         p1 = storage.save_novel_text(10_000_000, "PixivOld", "old body")
         p2 = storage.save_novel_text(25_000_000, "PixivNew", "new body")
-        p3 = storage.local_novel_path(-30_000_000, "LocalLatest")
-        p3.parent.mkdir(parents=True, exist_ok=True)
-        p3.write_text("local body", encoding="utf-8")
+        p3 = storage.save_novel_text(30_000_000, "LocalLatest", "local body", source="local")
 
         now = datetime.now(UTC)
         uow.session.add_all(
@@ -224,13 +227,13 @@ async def test_batch_export_packages_local_and_pixiv_novels(
                     id=10_000_000,
                     title="PixivOld",
                     author_id=1,
-                    author_name="A",
                     path=str(p1),
-                    like=0,
-                    view=0,
-                    text=8,
+                    likes=0,
+                    views=0,
+                    char_count=8,
                     create_time=now,
-                    has_epub=EpubStatus.NO_IMAGES,
+                    has_epub=False,
+                    file_missing=False,
                     tags=[],
                     is_favourite=False,
                     source="pixiv",
@@ -240,29 +243,29 @@ async def test_batch_export_packages_local_and_pixiv_novels(
                     id=25_000_000,
                     title="PixivNew",
                     author_id=1,
-                    author_name="A",
                     path=str(p2),
-                    like=0,
-                    view=0,
-                    text=8,
+                    likes=0,
+                    views=0,
+                    char_count=8,
                     create_time=now,
-                    has_epub=EpubStatus.NO_IMAGES,
+                    has_epub=False,
+                    file_missing=False,
                     tags=[],
                     is_favourite=False,
                     source="pixiv",
                     source_key="25000000",
                 ),
                 models.Novel(
-                    id=-30_000_000,
+                    id=30_000_000,
                     title="LocalLatest",
                     author_id=None,
-                    author_name="本地",
                     path=str(p3),
-                    like=0,
-                    view=0,
-                    text=10,
+                    likes=0,
+                    views=0,
+                    char_count=10,
                     create_time=now,
-                    has_epub=EpubStatus.NO_IMAGES,
+                    has_epub=False,
+                    file_missing=False,
                     tags=[],
                     is_favourite=False,
                     source="local",
@@ -282,26 +285,27 @@ async def test_batch_export_packages_local_and_pixiv_novels(
 
     with uow.begin(read_only=True):
         latest = SQLAlchemyNovelRepository(uow.session).get_latest_novel_by_ids(
-            [10_000_000, 25_000_000, -30_000_000]
+            [10_000_000, 25_000_000, 30_000_000]
         )
         assert latest is not None
-        assert latest.id == 25_000_000
+        assert latest.id == 30_000_000
 
     ctx = TaskContext(
         uow=uow,
         session_factory=committed_session_factory,
         file_storage=storage,
+        exports_dir=str(exports_dir),
         task_id=task_id,
     )
     res = await batch_export(
-        BatchExportArgs(novel_ids=[10_000_000, 25_000_000, -30_000_000]),
+        BatchExportArgs(novel_ids=[10_000_000, 25_000_000, 30_000_000]),
         ctx,
     )
     assert "共 3 篇" in res.summary
-    zip_path = tmp_path / f"batch_export_{task_id}.zip"
+    zip_path = exports_dir / f"batch_export_{task_id}.zip"
     assert zip_path.is_file()
     with zipfile.ZipFile(zip_path) as zf:
         names = "\n".join(zf.namelist())
-    assert "-30000000" in names
+    assert "30000000" in names
     assert "25000000" in names
     assert "10000000" in names

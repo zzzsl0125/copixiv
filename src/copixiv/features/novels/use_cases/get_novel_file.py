@@ -4,7 +4,6 @@ from pathlib import Path
 
 from copixiv.core import naming as formats
 from copixiv.core.exceptions import NotFoundError
-from copixiv.core.models import EpubStatus
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 
 
@@ -13,7 +12,7 @@ def get_novel_file(
     fmt: str = "txt",
     *,
     novel_repo: SQLAlchemyNovelRepository,
-    download_root: str = "download",
+    download_root: str = "./runtime/download",
 ) -> tuple[Path, str]:
     """Return ``(file_path, media_type)`` for the given novel.
 
@@ -37,7 +36,7 @@ def get_novel_file(
         raise NotFoundError(f"Novel {novel_id} has no file path")
 
     actual_fmt = (
-        formats.preferred_format(fmt, epub_ready=(novel.has_epub == EpubStatus.DONE))
+        formats.preferred_format(fmt, epub_ready=bool(novel.has_epub))
         if fmt == formats.FormatMode.PREFER_EPUB
         else fmt
     )

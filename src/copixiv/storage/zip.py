@@ -12,11 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from copixiv.core import naming as formats
-from copixiv.core.models import EpubStatus
 from copixiv.core.naming import DEFAULT_NAMING_TEMPLATE, NovelNamingTemplate
 from copixiv.log import logger
 from copixiv.storage.atomic import atomic_write, resolve_within_root
-from copixiv.storage.epub.series_builder import SeriesBookSpec, write_series_epub, write_series_txt
+from copixiv.storage.epub.builder import SeriesBookSpec, write_series_epub, write_series_txt
 
 # Progress callback fires every N processed files.
 _PROGRESS_EVERY = 500
@@ -35,7 +34,7 @@ class SeriesExportEntry:
     view: int = 0
     text: int = 0
     create_time: datetime | None = None
-    has_epub: EpubStatus = EpubStatus.NO
+    has_epub: bool = False
     source: str = "pixiv"
     # Intentionally cleared for NovelNamingTemplate so default templates yield
     # ``{author_name}/{title}_{id}.ext`` rather than nested ``{series}/{title}``.
@@ -77,7 +76,7 @@ def zip_entry_path(
     )
     actual_fmt = formats.preferred_format(
         format_mode,
-        epub_ready=novel.has_epub == EpubStatus.DONE,
+        epub_ready=bool(novel.has_epub),
     )
     return _format_arcname(novel, actual_fmt, template)
 
@@ -99,7 +98,7 @@ def _write_zip_entries(
         for index, item in enumerate(novels, start=1):
             actual_fmt = formats.preferred_format(
                 format_mode,
-                epub_ready=item.has_epub == EpubStatus.DONE,
+                epub_ready=bool(item.has_epub),
             )
 
             if isinstance(item, SeriesExportEntry):

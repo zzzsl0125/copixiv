@@ -1,22 +1,24 @@
-"""EPUB3 builder — standard-library ``zipfile`` packaging with structured results."""
+"""Unified streaming EPUB3 and merged TXT builder — standard-library ``zipfile`` packaging."""
 
 from __future__ import annotations
 
 import html
 import io
 import re
+import threading
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Self
 
 from copixiv.core import naming as formats
 from copixiv.core.draft import NovelDraft
+from copixiv.core.models import UNKNOWN_AUTHOR
 from copixiv.core.text import IMAGE_PLACEHOLDER_PATTERN
 from copixiv.log import logger
-from copixiv.storage import assets
-from copixiv.storage.atomic import atomic_write
+from copixiv.storage.atomic import atomic_write, resolve_within_root, write_text_atomic
 
 CSS_STYLE = """
 body { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; margin: 5%; text-align: justify; }
@@ -44,14 +46,23 @@ _CONTAINER_XML = (
     b"</container>\n"
 )
 
+_CHAPTER_HEADING_RE = re.compile(
+    r"^\s*(?:"
+    r"第\s*[零一二三四五六七八九十百千万兩两\d]+\s*[章话話回卷节節部幕]"
+    r"|序章|序言|序(?:\s|$|[：:·、])|楔子|引子|终章|終章|尾声|尾聲|番外|后记|後記"
+    r"|(?:chapter|ch\.?|episode|ep\.?)\s*\d+\b"
+    r"|(?:prologue|epilogue)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_MAX_IMAGE_MEMBER_BYTES = 16 * 1024 * 1024
+_IMAGE_MEMBER_EXTS = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp"})
+
 
 @dataclass(frozen=True)
 class EpubBuildResult:
-    """Structured outcome from :meth:`EpubBuilder.create_epub`.
-
-    Carrying image embedding and raw-marker counts here spares callers from
-    re-opening the written ZIP just to verify completeness.
-    """
+    """Structured outcome from :meth:`EpubBuilder.create_epub`."""
 
     ok: bool
     written: bool = False
@@ -70,34 +81,318 @@ class EpubBuildResult:
         return self.ok
 
 
+@dataclass(frozen=True, slots=True)
+class SeriesChapterSource:
+    """Single chapter file reference used during on-demand series synthesis."""
+
+    novel_id: int
+    title: str
+    series_index: int | None
+    text_path: Path
+    epub_path: Path | None = None
+    has_epub: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SeriesBookSpec:
+    """Series metadata and ordered chapters for on-demand TXT / EPUB3 merging."""
+
+    series_id: int
+    title: str
+    author_name: str | None
+    source: str
+    chapters: Sequence[SeriesChapterSource]
+
+
 def _xml_text(text: str) -> str:
     """Strip invalid XML 1.0 control characters and escape XML entities."""
     return html.escape(_INVALID_XML_CHARS_RE.sub("", text), quote=True)
 
 
+def _compress_image_bytes(raw_bytes: bytes, quality: int = 75) -> bytes:
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw_bytes)) as opened:
+        img: Image.Image = opened
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            img = background
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, optimize=True)
+        return buf.getvalue()
+
+
+def _compress_image_file(image_path: Path, quality: int = 75) -> tuple[bytes, str, str]:
+    from PIL import Image
+
+    with Image.open(image_path) as opened:
+        img: Image.Image = opened
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            img = background
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+
+        buffer = io.BytesIO()
+        img.save(buffer, format="JPEG", quality=quality, optimize=True)
+        return buffer.getvalue(), "image/jpeg", ".jpg"
+
+
+def _build_cover_xhtml() -> bytes:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        "<!DOCTYPE html>\n"
+        '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh" lang="zh">\n'
+        "<head>\n"
+        '  <meta charset="utf-8" />\n'
+        "  <title>封面</title>\n"
+        '  <link rel="stylesheet" type="text/css" href="style/nav.css" />\n'
+        "</head>\n"
+        "<body>\n"
+        '  <div class="cover-container">\n'
+        '    <img src="cover.jpg" alt="Cover" class="cover-image" />\n'
+        "  </div>\n"
+        "</body>\n"
+        "</html>\n"
+    ).encode()
+
+
+def _build_chapter_xhtml(heading: str, processed_body: str, *, author_name: str | None = None) -> bytes:
+    html_body = processed_body.replace("\n", "<br />")
+    author_line = f'  <p class="author">Author: {_xml_text(author_name)}</p>\n' if author_name else ""
+    xhtml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        "<!DOCTYPE html>\n"
+        '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh" lang="zh">\n'
+        "<head>\n"
+        '  <meta charset="utf-8" />\n'
+        f"  <title>{_xml_text(heading)}</title>\n"
+        '  <link rel="stylesheet" type="text/css" href="style/nav.css" />\n'
+        "</head>\n"
+        "<body>\n"
+        f"  <h1>{_xml_text(heading)}</h1>\n"
+        f"{author_line}"
+        "  <hr />\n"
+        f"  <div>{html_body}</div>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+    return xhtml.encode("utf-8")
+
+
+def _missing_image_note(img_id: str) -> str:
+    """Visible placeholder for an image that could not be embedded."""
+    return (
+        '<div class="illust-container">'
+        f'<div class="illust-missing">（图片缺失 {_xml_text(img_id)}）</div>'
+        "</div>"
+    )
+
+
+class _Epub3StreamWriter:
+    """Streams EPUB3 chapters and images directly to a ZIP archive with OCF headers."""
+
+    def __init__(self, tmp_path: Path, *, identifier: str, title: str, author_name: str) -> None:
+        self._tmp_path = tmp_path
+        self._identifier = identifier
+        self._title = title
+        self._author_name = author_name
+        self._zf: zipfile.ZipFile | None = None
+        self._has_cover = False
+        self._chapters: list[tuple[str, str, str]] = []  # (item_id, href, toc_label)
+        self._image_ids: list[str] = []
+
+    def __enter__(self) -> Self:
+        self._zf = zipfile.ZipFile(self._tmp_path, "w")
+        # OCF spec requires ``mimetype`` as the first, uncompressed entry.
+        self._zf.writestr(
+            zipfile.ZipInfo("mimetype"),
+            b"application/epub+zip",
+            compress_type=zipfile.ZIP_STORED,
+        )
+        self._zf.writestr("META-INF/container.xml", _CONTAINER_XML, compress_type=zipfile.ZIP_DEFLATED)
+        self._zf.writestr(
+            "EPUB/style/nav.css",
+            CSS_STYLE.encode("utf-8"),
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        zf = self._zf
+        self._zf = None
+        if zf is None:
+            return
+        try:
+            if exc_type is None:
+                zf.writestr("EPUB/content.opf", self._build_opf(), compress_type=zipfile.ZIP_DEFLATED)
+                zf.writestr("EPUB/nav.xhtml", self._build_nav(), compress_type=zipfile.ZIP_DEFLATED)
+                zf.writestr("EPUB/toc.ncx", self._build_ncx(), compress_type=zipfile.ZIP_DEFLATED)
+        finally:
+            zf.close()
+
+    def write_cover(self, cover_bytes: bytes) -> None:
+        assert self._zf is not None
+        if self._has_cover:
+            return
+        self._zf.writestr("EPUB/cover.jpg", cover_bytes, compress_type=zipfile.ZIP_STORED)
+        self._zf.writestr("EPUB/cover_page.xhtml", _build_cover_xhtml(), compress_type=zipfile.ZIP_DEFLATED)
+        self._has_cover = True
+
+    def write_image(self, image_id: str, image_bytes: bytes) -> None:
+        assert self._zf is not None
+        self._zf.writestr(
+            f"EPUB/images/{image_id}.jpg",
+            image_bytes,
+            compress_type=zipfile.ZIP_STORED,
+        )
+        self._image_ids.append(image_id)
+
+    def write_chapter(self, item_id: str, href: str, toc_label: str, xhtml_bytes: bytes) -> None:
+        assert self._zf is not None
+        self._zf.writestr(f"EPUB/{href}", xhtml_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        self._chapters.append((item_id, href, toc_label))
+
+    def _build_opf(self) -> bytes:
+        modified = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        manifest_items = [
+            '    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml" />',
+            '    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav" />',
+            '    <item id="style_nav" href="style/nav.css" media-type="text/css" />',
+        ]
+        spine_items: list[str] = []
+        cover_meta = ""
+        if self._has_cover:
+            cover_meta = '    <meta name="cover" content="cover-img" />\n'
+            manifest_items.append(
+                '    <item id="cover-img" href="cover.jpg" '
+                'media-type="image/jpeg" properties="cover-image" />'
+            )
+            manifest_items.append(
+                '    <item id="cover-page" href="cover_page.xhtml" '
+                'media-type="application/xhtml+xml" properties="cover" />'
+            )
+            spine_items.append('    <itemref idref="cover-page" />')
+
+        for item_id, href, _label in self._chapters:
+            manifest_items.append(
+                f'    <item id="{item_id}" href="{href}" media-type="application/xhtml+xml" />'
+            )
+            spine_items.append(f'    <itemref idref="{item_id}" />')
+
+        for idx, img_id in enumerate(self._image_ids):
+            safe_id = _XML_ID_SAFE_RE.sub("_", img_id)
+            manifest_items.append(
+                f'    <item id="img_{idx}_{safe_id}" href="images/{_xml_text(img_id)}.jpg" '
+                'media-type="image/jpeg" />'
+            )
+
+        opf = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<package xmlns="http://www.idpf.org/2007/opf" '
+            'unique-identifier="bookid" version="3.0">\n'
+            '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
+            f'    <dc:identifier id="bookid">{_xml_text(self._identifier)}</dc:identifier>\n'
+            f"    <dc:title>{_xml_text(self._title)}</dc:title>\n"
+            f"    <dc:creator>{_xml_text(self._author_name)}</dc:creator>\n"
+            "    <dc:language>zh</dc:language>\n"
+            f'    <meta property="dcterms:modified">{modified}</meta>\n'
+            f"{cover_meta}"
+            "  </metadata>\n"
+            "  <manifest>\n"
+            f"{chr(10).join(manifest_items)}\n"
+            "  </manifest>\n"
+            '  <spine toc="ncx">\n'
+            f"{chr(10).join(spine_items)}\n"
+            "  </spine>\n"
+            "</package>\n"
+        )
+        return opf.encode("utf-8")
+
+    def _build_nav(self) -> bytes:
+        entries: list[str] = []
+        if self._has_cover:
+            entries.append('      <li><a href="cover_page.xhtml">封面</a></li>')
+        for _item_id, href, label in self._chapters:
+            entries.append(f'      <li><a href="{href}">{_xml_text(label)}</a></li>')
+        nav = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            "<!DOCTYPE html>\n"
+            '<html xmlns="http://www.w3.org/1999/xhtml" '
+            'xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh" lang="zh">\n'
+            "<head>\n"
+            '  <meta charset="utf-8" />\n'
+            f"  <title>{_xml_text(self._title)}</title>\n"
+            '  <link rel="stylesheet" type="text/css" href="style/nav.css" />\n'
+            "</head>\n"
+            "<body>\n"
+            '  <nav epub:type="toc" id="toc">\n'
+            "    <h1>目录</h1>\n"
+            "    <ol>\n"
+            f"{chr(10).join(entries)}\n"
+            "    </ol>\n"
+            "  </nav>\n"
+            "</body>\n"
+            "</html>\n"
+        )
+        return nav.encode("utf-8")
+
+    def _build_ncx(self) -> bytes:
+        nav_points: list[str] = []
+        order = 1
+        if self._has_cover:
+            nav_points.append(
+                f'    <navPoint id="navPoint-{order}" playOrder="{order}">\n'
+                "      <navLabel><text>封面</text></navLabel>\n"
+                '      <content src="cover_page.xhtml" />\n'
+                "    </navPoint>"
+            )
+            order += 1
+        for _item_id, href, label in self._chapters:
+            nav_points.append(
+                f'    <navPoint id="navPoint-{order}" playOrder="{order}">\n'
+                f"      <navLabel><text>{_xml_text(label)}</text></navLabel>\n"
+                f'      <content src="{href}" />\n'
+                "    </navPoint>"
+            )
+            order += 1
+        ncx = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">\n'
+            "  <head>\n"
+            f'    <meta name="dtb:uid" content="{_xml_text(self._identifier)}" />\n'
+            '    <meta name="dtb:depth" content="1" />\n'
+            '    <meta name="dtb:totalPageCount" content="0" />\n'
+            '    <meta name="dtb:maxPageNumber" content="0" />\n'
+            "  </head>\n"
+            f"  <docTitle><text>{_xml_text(self._title)}</text></docTitle>\n"
+            "  <navMap>\n"
+            f"{chr(10).join(nav_points)}\n"
+            "  </navMap>\n"
+            "</ncx>\n"
+        )
+        return ncx.encode("utf-8")
+
+
 class EpubBuilder:
-    """Creates EPUB3 files from downloaded novel text and images."""
+    """Creates single-novel EPUB3 files from novel text and explicit image paths."""
 
     def create_epub(
         self,
         novel: NovelDraft,
         compress_quality: int = 75,
         needs_epub: bool | None = None,
-        asset_paths: Sequence[Path] | None = None,
+        cover_path: Path | None = None,
+        image_map: Mapping[str, Path] | None = None,
         allow_missing_images: bool = False,
     ) -> EpubBuildResult:
-        """Build an EPUB3 archive from *novel*.
-
-        When *needs_epub* is ``False``, skips writing and returns
-        ``EpubBuildResult(ok=True, written=False)``.
-
-        By default (``allow_missing_images=False``), if the novel expects
-        illustrations yet zero body images could be embedded, writing is
-        skipped so an existing EPUB is not overwritten (preserving
-        ``STRICT_PLACEHOLDERS`` semantics). Callers handling
-        ``BEST_EFFORT_EXTERNAL`` sources may pass ``allow_missing_images=True``
-        to still emit a cover-only or placeholder-marked EPUB.
-        """
+        """Build an EPUB3 archive from *novel* using explicit *cover_path* and *image_map*."""
         if needs_epub is False:
             return EpubBuildResult(ok=True, written=False)
 
@@ -113,7 +408,7 @@ class EpubBuilder:
 
         title = novel.title or "Untitled"
         author_name = novel.author_name or str(novel.author_id or "Unknown Author")
-        novel_id = str(novel.id)
+        novel_id = str(novel.id if novel.id is not None else (novel.source_key or "0"))
         parent_dir = novel_path.parent
 
         try:
@@ -126,14 +421,10 @@ class EpubBuilder:
             logger.warning(f"Empty content for {novel_path}, skipping EPUB.")
             return EpubBuildResult(ok=False)
 
-        if asset_paths is not None:
-            cover_path, image_map = self._resolve_passed_assets(novel_id, asset_paths)
-        else:
-            cover_path = self._find_cover(parent_dir, novel_id)
-            image_map = self._build_image_map(parent_dir, novel_id, novel)
         cover_bytes = self._prepare_cover(cover_path, compress_quality)
+        resolved_map = image_map or {}
         processed_content, embedded_images, missing_images = self._replace_image_placeholders(
-            content, image_map, compress_quality
+            content, resolved_map, compress_quality
         )
 
         output_path = formats.sibling_path(novel_path, formats.EPUB)
@@ -152,74 +443,24 @@ class EpubBuilder:
             )
 
         has_cover = cover_bytes is not None
-        opf_bytes = self._build_opf(
-            novel_id=novel_id,
-            title=title,
-            author_name=author_name,
-            has_cover=has_cover,
-            image_ids=list(embedded_images),
-        )
-        nav_bytes = self._build_nav(title, has_cover=has_cover)
-        ncx_bytes = self._build_ncx(novel_id, title, has_cover=has_cover)
-        content_bytes = self._build_main_xhtml(title, author_name, processed_content)
-        cover_page_bytes = self._build_cover_xhtml() if has_cover else None
+        content_bytes = _build_chapter_xhtml(title, processed_content, author_name=author_name)
 
         try:
-            with atomic_write(output_path, root=parent_dir) as tmp_path, zipfile.ZipFile(tmp_path, "w") as zf:
-                # OCF spec requires ``mimetype`` as the first, uncompressed entry.
-                zf.writestr(
-                    zipfile.ZipInfo("mimetype"),
-                    b"application/epub+zip",
-                    compress_type=zipfile.ZIP_STORED,
-                )
-                zf.writestr(
-                    "META-INF/container.xml",
-                    _CONTAINER_XML,
-                    compress_type=zipfile.ZIP_DEFLATED,
-                )
-                zf.writestr(
-                    "EPUB/content.opf",
-                    opf_bytes,
-                    compress_type=zipfile.ZIP_DEFLATED,
-                )
-                zf.writestr(
-                    "EPUB/nav.xhtml",
-                    nav_bytes,
-                    compress_type=zipfile.ZIP_DEFLATED,
-                )
-                zf.writestr(
-                    "EPUB/toc.ncx",
-                    ncx_bytes,
-                    compress_type=zipfile.ZIP_DEFLATED,
-                )
-                zf.writestr(
-                    "EPUB/style/nav.css",
-                    CSS_STYLE.encode("utf-8"),
-                    compress_type=zipfile.ZIP_DEFLATED,
-                )
-                if cover_bytes is not None and cover_page_bytes is not None:
-                    zf.writestr(
-                        "EPUB/cover.jpg",
-                        cover_bytes,
-                        compress_type=zipfile.ZIP_STORED,
-                    )
-                    zf.writestr(
-                        "EPUB/cover_page.xhtml",
-                        cover_page_bytes,
-                        compress_type=zipfile.ZIP_DEFLATED,
-                    )
+            with (
+                atomic_write(output_path, root=parent_dir) as tmp_path,
+                _Epub3StreamWriter(
+                    tmp_path,
+                    identifier=f"copixiv-{novel_id}",
+                    title=title,
+                    author_name=author_name,
+                ) as writer,
+            ):
+                if cover_bytes is not None:
+                    writer.write_cover(cover_bytes)
                 for img_id, img_bytes in embedded_images.items():
-                    zf.writestr(
-                        f"EPUB/images/{img_id}.jpg",
-                        img_bytes,
-                        compress_type=zipfile.ZIP_STORED,
-                    )
-                zf.writestr(
-                    "EPUB/content.xhtml",
-                    content_bytes,
-                    compress_type=zipfile.ZIP_DEFLATED,
-                )
-            logger.info(f"Made Epub: ({novel.id}){novel.title}")
+                    writer.write_image(img_id, img_bytes)
+                writer.write_chapter("content", "content.xhtml", "正文", content_bytes)
+            logger.info(f"Made Epub: ({novel_id}){novel.title}")
             return EpubBuildResult(
                 ok=True,
                 written=True,
@@ -233,34 +474,16 @@ class EpubBuilder:
             logger.exception(f"Failed to write EPUB: {output_path}")
             return EpubBuildResult(ok=False)
 
-    # ------------------------------------------------------------------
-    # Image helpers
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _compress_image(image_path: Path, quality: int = 75) -> tuple[bytes, str, str]:
-        from PIL import Image
-
-        with Image.open(image_path) as opened:
-            img: Image.Image = opened
-            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-                rgba = img.convert("RGBA")
-                background = Image.new("RGB", rgba.size, (255, 255, 255))
-                background.paste(rgba, mask=rgba.getchannel("A"))
-                img = background
-            elif img.mode != "RGB":
-                img = img.convert("RGB")
-
-            buffer = io.BytesIO()
-            img.save(buffer, format="JPEG", quality=quality, optimize=True)
-            return buffer.getvalue(), "image/jpeg", ".jpg"
+        return _compress_image_file(image_path, quality)
 
     @staticmethod
     def _prepare_cover(cover_path: Path | None, quality: int = 75) -> bytes | None:
         if not cover_path or not cover_path.exists():
             return None
         try:
-            data, _media_type, _ext = EpubBuilder._compress_image(cover_path, quality)
+            data, _media_type, _ext = _compress_image_file(cover_path, quality)
             return data
         except Exception:
             logger.exception(f"Failed to set cover: {cover_path}")
@@ -269,7 +492,7 @@ class EpubBuilder:
     @staticmethod
     def _replace_image_placeholders(
         content: str,
-        image_map: dict[str, Path],
+        image_map: Mapping[str, Path],
         quality: int = 75,
     ) -> tuple[str, dict[str, bytes], int]:
         """Replace ``[uploadedimage:id]`` / ``[pixivimage:id]`` markers with XHTML."""
@@ -289,7 +512,7 @@ class EpubBuilder:
                 )
             if (img_path := image_map.get(img_id)) and img_path.exists():
                 try:
-                    data, _media, _ext = EpubBuilder._compress_image(img_path, quality)
+                    data, _media, _ext = _compress_image_file(img_path, quality)
                     embedded[img_id] = data
                     return (
                         '<div class="illust-container">'
@@ -301,231 +524,232 @@ class EpubBuilder:
                     logger.exception(f"Failed to process image {img_path.name}")
             missing_count += 1
             logger.warning(f"EPUB 图片缺失: [{match.group(1)}:{img_id}] 未下载成功 → 渲染为缺图占位框")
-            return EpubBuilder._missing_image_note(img_id)
+            return _missing_image_note(img_id)
 
         replaced = IMAGE_PLACEHOLDER_PATTERN.sub(_replace, escaped_content)
         return replaced, embedded, missing_count
 
-    @staticmethod
-    def _missing_image_note(img_id: str) -> str:
-        """Visible placeholder for an image that could not be embedded."""
-        return (
-            '<div class="illust-container">'
-            f'<div class="illust-missing">（图片缺失 {_xml_text(img_id)}）</div>'
-            "</div>"
-        )
 
-    @staticmethod
-    def _resolve_passed_assets(
-        novel_id: str,
-        asset_paths: Sequence[Path],
-    ) -> tuple[Path | None, dict[str, Path]]:
-        """Partition pre-resolved *asset_paths* into ``(cover_path, image_map)``."""
-        cover_path: Path | None = None
-        image_map: dict[str, Path] = {}
-        prefix = f"{novel_id}_"
-        for path in asset_paths:
-            stem = path.stem
-            if not stem.startswith(prefix):
+def format_chapter_heading(title: str, series_index: int | None, position: int) -> str:
+    """Format a chapter heading without double-prefixing existing chapter markers."""
+    cleaned = (
+        title or ""
+    ).strip() or f"第{series_index if series_index and series_index > 0 else position}章"
+    if _CHAPTER_HEADING_RE.match(cleaned):
+        return cleaned
+    chapter_num = series_index if series_index is not None and series_index > 0 else position
+    return f"第{chapter_num}章 {cleaned}"
+
+
+def _resolve_chapter_text_path(path: Path, download_root: Path | None) -> Path | None:
+    if download_root is not None:
+        resolved = resolve_within_root(path, download_root)
+        if resolved is None:
+            return None
+        path = resolved
+    return path if path.is_file() else None
+
+
+def write_series_txt(
+    spec: SeriesBookSpec,
+    output_path: Path,
+    *,
+    download_root: Path | None = None,
+    cancel_event: threading.Event | None = None,
+) -> int:
+    """Synthesize a merged UTF-8 ``.txt`` file for all available chapters in *spec*."""
+    resolved_root = download_root.resolve() if download_root is not None else None
+    sections: list[str] = []
+    included = 0
+
+    for chapter in spec.chapters:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Series TXT build cancelled")
+        txt_file = _resolve_chapter_text_path(chapter.text_path, resolved_root)
+        if txt_file is None:
+            logger.warning("合并 TXT 跳过缺失章节: series={} novel={}", spec.series_id, chapter.novel_id)
+            continue
+        try:
+            body = txt_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            logger.warning("合并 TXT 读取章节失败: series={} path={}", spec.series_id, txt_file)
+            continue
+        if not body.strip():
+            continue
+
+        included += 1
+        heading = format_chapter_heading(chapter.title, chapter.series_index, included)
+        sections.append(f"{heading}\n\n{body.strip()}")
+
+    if included == 0:
+        raise FileNotFoundError(f"系列 {spec.series_id} 没有可用的本地正文文件")
+
+    author_label = (spec.author_name or "").strip() or UNKNOWN_AUTHOR
+    header = f"{spec.title or f'系列 #{spec.series_id}'}\n作者：{author_label}\n========\n\n"
+    merged_text = header + "\n\n\n".join(sections) + "\n"
+    write_text_atomic(output_path, merged_text, root=output_path.parent)
+    return included
+
+
+def _extract_epub_assets(
+    epub_path: Path | None,
+    *,
+    want_cover: bool,
+    quality: int,
+) -> tuple[bytes | None, dict[str, bytes]]:
+    """Extract embedded cover and body images from a chapter EPUB archive."""
+    if epub_path is None or not epub_path.is_file():
+        return None, {}
+
+    cover_bytes: bytes | None = None
+    images_by_id: dict[str, bytes] = {}
+    try:
+        with zipfile.ZipFile(epub_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir() or info.file_size <= 0 or info.file_size > _MAX_IMAGE_MEMBER_BYTES:
+                    continue
+                normalized = info.filename.replace("\\", "/")
+                lower = normalized.lower()
+                ext = Path(lower).suffix
+                if ext not in _IMAGE_MEMBER_EXTS:
+                    continue
+
+                stem = Path(normalized).stem
+                if want_cover and cover_bytes is None and stem.lower() == "cover":
+                    raw = zf.read(info.filename)
+                    cover_bytes = raw if ext in (".jpg", ".jpeg") else _compress_image_bytes(raw, quality)
+                    continue
+
+                if "/images/" in f"/{lower}":
+                    raw = zf.read(info.filename)
+                    images_by_id.setdefault(
+                        stem,
+                        raw if ext in (".jpg", ".jpeg") else _compress_image_bytes(raw, quality),
+                    )
+    except Exception:
+        logger.debug("读取单章 EPUB 内嵌图片失败: {}", epub_path)
+    return cover_bytes, images_by_id
+
+
+def _render_series_chapter_content(
+    content: str,
+    *,
+    chapter_pos: int,
+    epub_images: Mapping[str, bytes],
+) -> tuple[str, dict[str, bytes]]:
+    """Replace chapter image placeholders with series-namespaced ``EPUB/images/...`` tags."""
+    embedded: dict[str, bytes] = {}
+    escaped = _xml_text(content)
+
+    def _replace(match: re.Match[str]) -> str:
+        img_id = match.group(2)
+        safe_id = _XML_ID_SAFE_RE.sub("_", img_id)
+        key = f"c{chapter_pos:04d}_{safe_id}"
+        href = f"images/{key}.jpg"
+
+        if key in embedded:
+            return (
+                '<div class="illust-container">'
+                f'<img src="{href}" alt="Image {_xml_text(img_id)}" class="illust" />'
+                "</div>"
+            )
+
+        if img_id in epub_images:
+            embedded[key] = epub_images[img_id]
+            return (
+                '<div class="illust-container">'
+                f'<img src="{href}" alt="Image {_xml_text(img_id)}" class="illust" />'
+                "</div>"
+            )
+
+        return _missing_image_note(img_id)
+
+    return IMAGE_PLACEHOLDER_PATTERN.sub(_replace, escaped), embedded
+
+
+def write_series_epub(
+    spec: SeriesBookSpec,
+    output_path: Path,
+    *,
+    download_root: Path | None = None,
+    compress_quality: int = 75,
+    cancel_event: threading.Event | None = None,
+) -> int:
+    """Stream a multi-chapter EPUB3 archive for *spec* directly to *output_path*."""
+    resolved_root = download_root.resolve() if download_root is not None else None
+    book_title = (spec.title or "").strip() or f"系列 #{spec.series_id}"
+    author_name = (spec.author_name or "").strip() or UNKNOWN_AUTHOR
+    has_cover = False
+    ch_num = 0
+
+    with (
+        atomic_write(output_path, root=output_path.parent) as tmp_path,
+        _Epub3StreamWriter(
+            tmp_path,
+            identifier=f"copixiv-series-{spec.series_id}",
+            title=book_title,
+            author_name=author_name,
+        ) as writer,
+    ):
+        for chapter in spec.chapters:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Series EPUB build cancelled")
+            txt_file = _resolve_chapter_text_path(chapter.text_path, resolved_root)
+            if txt_file is None:
+                logger.warning("合并 EPUB 跳过缺失章节: series={} novel={}", spec.series_id, chapter.novel_id)
                 continue
-            rest = stem[len(prefix) :]
-            if rest.startswith(f"{assets.COVER}_") and cover_path is None:
-                cover_path = path
-            elif rest.startswith((f"{assets.UPLOADED}_", f"{assets.ILLUSTRATION}_")):
-                asset_id = rest.split("_", 1)[1]
-                image_map.setdefault(asset_id, path)
-        return cover_path, image_map
+            try:
+                body = txt_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                logger.warning("合并 EPUB 读取章节失败: series={} path={}", spec.series_id, txt_file)
+                continue
+            if not body.strip():
+                continue
 
-    @staticmethod
-    def _build_image_map(parent_dir: Path, novel_id: str, novel: NovelDraft) -> dict[str, Path]:
-        """``{占位符 id: 盘上文件}`` —— 名字约定归 :mod:`copixiv.storage.assets`."""
-        known: list[tuple[str, str]] = []
-        if isinstance(novel.images, dict):
-            known.extend((assets.UPLOADED, k) for k in novel.images)
-        if isinstance(novel.illusts, dict):
-            known.extend((assets.ILLUSTRATION, k) for k in novel.illusts)
+            sibling_epub = chapter.epub_path
+            if sibling_epub is None:
+                candidate_epub = formats.sibling_path(txt_file, formats.EPUB)
+                if candidate_epub.is_file():
+                    sibling_epub = candidate_epub
+            elif resolved_root is not None:
+                sibling_epub = resolve_within_root(sibling_epub, resolved_root)
 
-        image_map = assets.iter_assets(
-            parent_dir,
-            novel_id,
-            [(kind, aid) for kind, aid in known],
-        )
-        return image_map or assets.scan_assets(parent_dir, novel_id)
-
-    @staticmethod
-    def _find_cover(parent_dir: Path, novel_id: str) -> Path | None:
-        return assets.find_cover(parent_dir, novel_id)
-
-    # ------------------------------------------------------------------
-    # EPUB3 package & XHTML templates
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _build_opf(
-        *,
-        novel_id: str,
-        title: str,
-        author_name: str,
-        has_cover: bool,
-        image_ids: list[str],
-    ) -> bytes:
-        modified = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        manifest_items = [
-            '    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml" />',
-            '    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav" />',
-            '    <item id="style_nav" href="style/nav.css" media-type="text/css" />',
-        ]
-        spine_items: list[str] = []
-        cover_meta = ""
-        if has_cover:
-            cover_meta = '    <meta name="cover" content="cover-img" />\n'
-            manifest_items.append(
-                '    <item id="cover-img" href="cover.jpg" '
-                'media-type="image/jpeg" properties="cover-image" />'
+            ch_cover, epub_imgs = _extract_epub_assets(
+                sibling_epub,
+                want_cover=(not has_cover),
+                quality=compress_quality,
             )
-            manifest_items.append(
-                '    <item id="cover-page" href="cover_page.xhtml" '
-                'media-type="application/xhtml+xml" properties="cover" />'
+            if not has_cover and ch_cover is not None:
+                writer.write_cover(ch_cover)
+                has_cover = True
+
+            ch_num += 1
+            processed_body, chapter_imgs = _render_series_chapter_content(
+                body,
+                chapter_pos=ch_num,
+                epub_images=epub_imgs,
             )
-            spine_items.append('    <itemref idref="cover-page" />')
+            for img_key, img_bytes in chapter_imgs.items():
+                writer.write_image(img_key, img_bytes)
 
-        manifest_items.append(
-            '    <item id="content" href="content.xhtml" media-type="application/xhtml+xml" />'
-        )
-        spine_items.append('    <itemref idref="content" />')
+            heading = format_chapter_heading(chapter.title, chapter.series_index, ch_num)
+            item_id = f"ch_{ch_num:04d}"
+            href = f"{item_id}.xhtml"
+            writer.write_chapter(item_id, href, heading, _build_chapter_xhtml(heading, processed_body))
 
-        for idx, img_id in enumerate(image_ids):
-            safe_id = _XML_ID_SAFE_RE.sub("_", img_id)
-            manifest_items.append(
-                f'    <item id="img_{idx}_{safe_id}" href="images/{_xml_text(img_id)}.jpg" '
-                'media-type="image/jpeg" />'
-            )
+        if ch_num == 0:
+            raise FileNotFoundError(f"系列 {spec.series_id} 没有可用的本地正文文件")
 
-        opf = (
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<package xmlns="http://www.idpf.org/2007/opf" '
-            'unique-identifier="bookid" version="3.0">\n'
-            '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
-            f'    <dc:identifier id="bookid">copixiv-{_xml_text(novel_id)}</dc:identifier>\n'
-            f"    <dc:title>{_xml_text(title)}</dc:title>\n"
-            f"    <dc:creator>{_xml_text(author_name)}</dc:creator>\n"
-            "    <dc:language>zh</dc:language>\n"
-            f'    <meta property="dcterms:modified">{modified}</meta>\n'
-            f"{cover_meta}"
-            "  </metadata>\n"
-            "  <manifest>\n"
-            f"{chr(10).join(manifest_items)}\n"
-            "  </manifest>\n"
-            '  <spine toc="ncx">\n'
-            f"{chr(10).join(spine_items)}\n"
-            "  </spine>\n"
-            "</package>\n"
-        )
-        return opf.encode("utf-8")
-
-    @staticmethod
-    def _build_nav(title: str, *, has_cover: bool) -> bytes:
-        entries: list[str] = []
-        if has_cover:
-            entries.append('      <li><a href="cover_page.xhtml">封面</a></li>')
-        entries.append('      <li><a href="content.xhtml">正文</a></li>')
-        nav = (
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            "<!DOCTYPE html>\n"
-            '<html xmlns="http://www.w3.org/1999/xhtml" '
-            'xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh" lang="zh">\n'
-            "<head>\n"
-            '  <meta charset="utf-8" />\n'
-            f"  <title>{_xml_text(title)}</title>\n"
-            '  <link rel="stylesheet" type="text/css" href="style/nav.css" />\n'
-            "</head>\n"
-            "<body>\n"
-            '  <nav epub:type="toc" id="toc">\n'
-            "    <h1>目录</h1>\n"
-            "    <ol>\n"
-            f"{chr(10).join(entries)}\n"
-            "    </ol>\n"
-            "  </nav>\n"
-            "</body>\n"
-            "</html>\n"
-        )
-        return nav.encode("utf-8")
-
-    @staticmethod
-    def _build_ncx(novel_id: str, title: str, *, has_cover: bool) -> bytes:
-        nav_points: list[str] = []
-        order = 1
-        if has_cover:
-            nav_points.append(
-                f'    <navPoint id="navPoint-{order}" playOrder="{order}">\n'
-                "      <navLabel><text>封面</text></navLabel>\n"
-                '      <content src="cover_page.xhtml" />\n'
-                "    </navPoint>"
-            )
-            order += 1
-        nav_points.append(
-            f'    <navPoint id="navPoint-{order}" playOrder="{order}">\n'
-            "      <navLabel><text>正文</text></navLabel>\n"
-            '      <content src="content.xhtml" />\n'
-            "    </navPoint>"
-        )
-        ncx = (
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">\n'
-            "  <head>\n"
-            f'    <meta name="dtb:uid" content="copixiv-{_xml_text(novel_id)}" />\n'
-            '    <meta name="dtb:depth" content="1" />\n'
-            '    <meta name="dtb:totalPageCount" content="0" />\n'
-            '    <meta name="dtb:maxPageNumber" content="0" />\n'
-            "  </head>\n"
-            f"  <docTitle><text>{_xml_text(title)}</text></docTitle>\n"
-            "  <navMap>\n"
-            f"{chr(10).join(nav_points)}\n"
-            "  </navMap>\n"
-            "</ncx>\n"
-        )
-        return ncx.encode("utf-8")
-
-    @staticmethod
-    def _build_cover_xhtml() -> bytes:
-        return (
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            "<!DOCTYPE html>\n"
-            '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh" lang="zh">\n'
-            "<head>\n"
-            '  <meta charset="utf-8" />\n'
-            "  <title>封面</title>\n"
-            '  <link rel="stylesheet" type="text/css" href="style/nav.css" />\n'
-            "</head>\n"
-            "<body>\n"
-            '  <div class="cover-container">\n'
-            '    <img src="cover.jpg" alt="Cover" class="cover-image" />\n'
-            "  </div>\n"
-            "</body>\n"
-            "</html>\n"
-        ).encode()
-
-    @staticmethod
-    def _build_main_xhtml(title: str, author_name: str, processed_content: str) -> bytes:
-        html_body = processed_content.replace("\n", "<br />")
-        xhtml = (
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            "<!DOCTYPE html>\n"
-            '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh" lang="zh">\n'
-            "<head>\n"
-            '  <meta charset="utf-8" />\n'
-            f"  <title>{_xml_text(title)}</title>\n"
-            '  <link rel="stylesheet" type="text/css" href="style/nav.css" />\n'
-            "</head>\n"
-            "<body>\n"
-            f"  <h1>{_xml_text(title)}</h1>\n"
-            f'  <p class="author">Author: {_xml_text(author_name)}</p>\n'
-            "  <hr />\n"
-            f"  <div>{html_body}</div>\n"
-            "</body>\n"
-            "</html>\n"
-        )
-        return xhtml.encode("utf-8")
+    return ch_num
 
 
-__all__ = ["CSS_STYLE", "EpubBuildResult", "EpubBuilder"]
+__all__ = [
+    "CSS_STYLE",
+    "EpubBuildResult",
+    "EpubBuilder",
+    "SeriesBookSpec",
+    "SeriesChapterSource",
+    "format_chapter_heading",
+    "write_series_epub",
+    "write_series_txt",
+]

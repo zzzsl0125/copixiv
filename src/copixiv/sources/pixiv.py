@@ -16,7 +16,6 @@ from copixiv.core.models import SOURCE_PIXIV
 from copixiv.core.sources import (
     CredentialFieldSpec,
     CredentialKindSpec,
-    EpubPolicy,
     ParsedSourceRef,
     SettingFieldOption,
     SettingFieldSpec,
@@ -111,7 +110,6 @@ class PixivSourcePlugin(BaseSourcePlugin):
                 }
             ),
             editable_fields=("series_index", "tags", "create_time"),
-            epub_policy=EpubPolicy.STRICT_PLACEHOLDERS,
             allow_proxy_config=True,
             shelf=SourceShelfDef(
                 section_id="source_pixiv",

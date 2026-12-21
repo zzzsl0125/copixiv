@@ -26,7 +26,7 @@ LOG_ROTATION = "00:00"
 LOG_COMPRESSION = "gz"
 LOG_DIR_ENV = "COPIXIV_LOG_DIR"
 
-_TRUNCATION_NOTICE = "[日志过长，仅保留最后 {} KiB；完整日志见 log/backend.log]\n"
+_TRUNCATION_NOTICE = "[日志过长，仅保留最后 {} KiB；完整日志见 backend.log]\n"
 
 
 class _BoundedLogRingBuffer:
@@ -101,7 +101,12 @@ class InterceptHandler(logging.Handler):
 
 
 def _log_dir(log_dir: str | None) -> Path:
-    return Path(log_dir or os.environ.get(LOG_DIR_ENV) or "log")
+    if log_dir:
+        return Path(log_dir)
+    env_dir = os.environ.get(LOG_DIR_ENV)
+    if env_dir:
+        return Path(env_dir)
+    return Path(os.environ.get("COPIXIV_DATA_DIR") or "./runtime") / "log"
 
 
 def _prune_old_logs(directory: Path, pattern: str, days: int) -> None:

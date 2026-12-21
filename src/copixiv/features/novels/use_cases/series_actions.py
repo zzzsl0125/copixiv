@@ -8,12 +8,11 @@ from sqlalchemy import update
 
 from copixiv.core.draft import NovelInfoLike, safe_get
 from copixiv.core.exceptions import NotFoundError, ValidationError
-from copixiv.core.models import SOURCE_PIXIV, UNKNOWN_AUTHOR
+from copixiv.core.models import SOURCE_PIXIV
 from copixiv.core.models import author_id as _author_id
 from copixiv.core.sources import SourceCapability
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
-from copixiv.db.base import ensure_parent_rows
 from copixiv.db.tx import read_transaction, run_write_transaction, run_write_transaction_sync
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
@@ -31,6 +30,7 @@ from copixiv.features.novels.use_cases.update_metadata import (
     _text,
 )
 from copixiv.features.series.repo import SQLAlchemySeriesRepository
+from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.features.tags.resolver import TagAliasResolver
 from copixiv.pixiv.client import PixivClient
 from copixiv.storage.file_storage import FileStorage
@@ -83,35 +83,18 @@ async def update_series_metadata(
 
     author_values: dict[str, Any] = {}
     resolved_author: tuple[int, str] | None = None
-    backfill_unknown_author = False
     target_author_id: int | None = None
 
     if "author_id" in changes:
         raw_author = changes["author_id"]
         if raw_author is None:
             author_values = {"author_id": None}
-            backfill_unknown_author = True
         else:
             target_author_id = _author_id(raw_author)
-            if target_author_id < 0:
-                row = await read_transaction(
-                    uow,
-                    lambda tx: SQLAlchemyAuthorRepository(tx.session).get_by_id(target_author_id),
-                )
-                if row is None:
-                    raise ValidationError("本地或外部作者不存在，请先从搜索结果中选择")
-                author_values = {
-                    "author_id": target_author_id,
-                    "author_name": row.get("author_name"),
-                }
-            else:
-                profile = await lookup_author_profile(target_author_id, uow=uow, client=client)
-                author_values = {
-                    "author_id": target_author_id,
-                    "author_name": profile.author_name,
-                }
-                if profile.author_name:
-                    resolved_author = (target_author_id, profile.author_name)
+            profile = await lookup_author_profile(target_author_id, uow=uow, client=client)
+            author_values = {"author_id": target_author_id}
+            if profile.author_name:
+                resolved_author = (target_author_id, profile.author_name)
 
     def _commit(tx: SqlUnitOfWork) -> NovelBase:
         novel_repo = SQLAlchemyNovelRepository(tx.session)
@@ -124,14 +107,8 @@ async def update_series_metadata(
         chapter_ids = [ch.id for ch in cur_chapters]
 
         if "author_id" in changes:
-            if (
-                target_author_id is not None
-                and target_author_id < 0
-                and author_repo.get_by_id(target_author_id) is None
-            ):
-                raise ValidationError("本地或外部作者不存在，请先从搜索结果中选择")
-            if target_author_id is not None and target_author_id > 0:
-                ensure_parent_rows(tx.session, author_ids={target_author_id})
+            if target_author_id is not None:
+                EntityResolver(tx.session).ensure_author_id(target_author_id)
 
             tx.session.execute(
                 update(models.Series)
@@ -139,18 +116,11 @@ async def update_series_metadata(
                 .values(author_id=target_author_id if changes["author_id"] is not None else None)
             )
             novel_repo.update_metadata_many(chapter_ids, author_values)
-            if backfill_unknown_author:
-                novel_repo.update_metadata_many(
-                    chapter_ids,
-                    {"author_name": UNKNOWN_AUTHOR},
-                    only_where_null="author_name",
-                )
             if resolved_author is not None:
                 author_repo.update_author_name(*resolved_author)
 
         if clean_title is not None:
             series_repo.update_series_name(series_id, clean_title)
-            novel_repo.update_metadata_many(chapter_ids, {"series_name": clean_title})
 
         if norm_tags is not None:
             cur_union = {t for ch in cur_chapters for t in ch.tags}
@@ -260,8 +230,10 @@ async def sync_series(
         )
         await ingestor.ingest_book(source, str(source_key))
     else:
+        raw_key = str((series_meta or {}).get("source_key") or series_id)
+        remote_sid = int(raw_key) if raw_key.isdigit() else series_id
         result = await ingest_pixiv_series(
-            series_id,
+            remote_sid,
             session_factory=uow.session_factory,
             client=client,
             file_storage=storage,

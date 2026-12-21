@@ -37,7 +37,8 @@ class TaskContext:
     client: PixivClient | None = None
     file_storage: FileStorage | None = None
     image_downloader: NovelAssetPipeline | None = None
-    backup_dir: str = "backups"
+    backup_dir: str = "./runtime/backups"
+    exports_dir: str = "./runtime/exports"
     task_id: int | None = None
     source_registry: Any = None
     source_service: Any = None

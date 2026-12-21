@@ -13,7 +13,6 @@ from typing import Any
 from sqlalchemy import Engine, distinct, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
-from copixiv.core.models import EpubStatus
 from copixiv.core.search import EXCLUDE_BLOCKED_SETTING_KEY, resolve_exclude_blocked
 from copixiv.core.snapshot_types import SlimNovelRecord
 from copixiv.core.sources import DEFAULT_FOLD_SERIES_SOURCES, FOLD_SERIES_SETTING_KEY
@@ -28,7 +27,20 @@ __all__ = [
     "SnapshotDeltaPayload",
     "fetch_folded_sources",
     "fold_series_rows",
+    "pack_epub_flags",
+    "unpack_epub_flags",
 ]
+
+
+def pack_epub_flags(has_epub: bool, file_missing: bool) -> int:
+    """Bit-pack ``(has_epub, file_missing)`` into Rust's Step-1 slot-10 int field."""
+    return (1 if has_epub else 0) | (2 if file_missing else 0)
+
+
+def unpack_epub_flags(bits: int) -> tuple[bool, bool]:
+    """Unpack Rust's Step-1 slot-10 int field into ``(has_epub, file_missing)``."""
+    v = int(bits)
+    return bool(v & 1), bool(v & 2)
 
 
 @dataclass(frozen=True)
@@ -48,14 +60,15 @@ def _slim_novel_select():
             models.Novel.id,
             models.Novel.title,
             models.Novel.author_id,
-            models.Novel.author_name,
+            models.Author.author_name,
             models.Novel.series_id,
-            models.Novel.series_name,
+            models.Series.series_name,
             models.Novel.series_index,
-            models.Novel.text,
-            models.Novel.like,
-            models.Novel.view,
+            models.Novel.char_count,
+            models.Novel.likes,
+            models.Novel.views,
             models.Novel.has_epub,
+            models.Novel.file_missing,
             models.Novel.create_time,
             models.Novel.source,
             models.Novel.is_favourite,
@@ -67,18 +80,15 @@ def _slim_novel_select():
             models.Author,
             models.Author.author_id == models.Novel.author_id,
         )
-    )
-
-
-def _slim_novel_with_series_source_select():
-    return (
-        _slim_novel_select()
-        .add_columns(func.coalesce(models.Series.source, models.Novel.source))
         .outerjoin(
             models.Series,
             models.Series.series_id == models.Novel.series_id,
         )
     )
+
+
+def _slim_novel_with_series_source_select():
+    return _slim_novel_select().add_columns(func.coalesce(models.Series.source, models.Novel.source))
 
 
 def fetch_folded_sources(
@@ -106,14 +116,15 @@ def _series_slim_select():
             models.Novel.id,
             models.Novel.title,
             models.Novel.author_id,
-            models.Novel.author_name,
+            models.Author.author_name,
             models.Novel.series_id,
-            models.Novel.series_name,
+            models.Series.series_name,
             models.Novel.series_index,
-            models.Novel.text,
-            models.Novel.like,
-            models.Novel.view,
+            models.Novel.char_count,
+            models.Novel.likes,
+            models.Novel.views,
             models.Novel.has_epub,
+            models.Novel.file_missing,
             models.Novel.create_time,
             models.Novel.source,
             models.Novel.is_favourite,
@@ -152,12 +163,12 @@ def _row_to_tuple(row) -> SlimNovelRecord:
         int(row[7]),
         int(row[8]),
         int(row[9]),
-        int(row[10]),
-        datetime_to_us(row[11]),
-        row[12],
-        bool(row[13]),
+        pack_epub_flags(bool(row[10]), bool(row[11])),
+        datetime_to_us(row[12]),
+        row[13],
         bool(row[14]),
-        list(row[15]) if row[15] else [],
+        bool(row[15]),
+        list(row[16]) if row[16] else [],
         1,
         False,
     )
@@ -176,7 +187,7 @@ def fold_series_rows(
     if not chapters:
         raise ValueError(f"fold_series_rows requires at least one chapter (series_id={series_id})")
 
-    rep = max(chapters, key=lambda r: (abs(r[0]), r[0]))
+    rep = max(chapters, key=lambda r: r[0])
     first_ch_series_name = next((ch[5] for ch in chapters if ch[5]), None)
     book_series_name = (series_name or "").strip() or first_ch_series_name or None
     book_title = book_series_name or rep[1]
@@ -197,17 +208,9 @@ def fold_series_rows(
     max_like = max(int(ch[8]) for ch in chapters)
     max_view = max(int(ch[9]) for ch in chapters)
 
-    statuses = [int(ch[10]) for ch in chapters]
-    if EpubStatus.DONE in statuses:
-        agg_has_epub = int(EpubStatus.DONE)
-    elif all(s == EpubStatus.MISSING_SOURCE for s in statuses):
-        agg_has_epub = int(EpubStatus.MISSING_SOURCE)
-    elif EpubStatus.PENDING in statuses:
-        agg_has_epub = int(EpubStatus.PENDING)
-    elif all(s == EpubStatus.NO_IMAGES for s in statuses):
-        agg_has_epub = int(EpubStatus.NO_IMAGES)
-    else:
-        agg_has_epub = int(EpubStatus.NO)
+    unpacked = [unpack_epub_flags(int(ch[10])) for ch in chapters]
+    agg_has_epub = any(has_e for has_e, _missing in unpacked)
+    agg_file_missing = all(missing for _has_e, missing in unpacked)
 
     max_create_time_us = max((ch[11] for ch in chapters if ch[11] is not None), default=None)
     any_fav = any(bool(ch[13]) for ch in chapters)
@@ -224,7 +227,7 @@ def fold_series_rows(
         total_text,
         max_like,
         max_view,
-        agg_has_epub,
+        pack_epub_flags(agg_has_epub, agg_file_missing),
         max_create_time_us,
         rep[12],
         any_fav,
@@ -282,7 +285,7 @@ def _iter_folded_series_rows(rows: Iterable[Any]) -> Iterator[SlimNovelRecord]:
             group_rows.clear()
         if not group_rows:
             current_sid = sid
-            group_meta = (row[16], row[17], row[18], bool(row[19]))
+            group_meta = (row[17], row[18], row[19], bool(row[20]))
         group_rows.append(_row_to_tuple(row))
 
     if current_sid is not None and group_rows:
@@ -313,7 +316,6 @@ def _iter_all_novel_row_batches(
         series_source_expr = func.coalesce(models.Series.source, models.Novel.source)
         unfolded_stmt = (
             _slim_novel_select()
-            .outerjoin(models.Series, models.Series.series_id == models.Novel.series_id)
             .where(or_(models.Novel.series_id.is_(None), ~series_source_expr.in_(folded_list)))
             .order_by(models.Novel.id)
             .execution_options(stream_results=True, yield_per=batch_size)
@@ -361,7 +363,7 @@ def _fetch_novel_rows_with_series_source_by_ids(
     for i in range(0, len(novel_ids), chunk_size):
         chunk = list(novel_ids[i : i + chunk_size])
         rows = session.execute(base.where(models.Novel.id.in_(chunk))).fetchall()
-        out.extend((_row_to_tuple(row), str(row[16])) for row in rows)
+        out.extend((_row_to_tuple(row), str(row[17])) for row in rows)
     return out
 
 

@@ -1432,43 +1432,6 @@ export interface components {
             unique_meta_flags?: string[];
         };
         /**
-         * EpubPolicy
-         * @description How EPUB reconciliation validates novels belonging to a source.
-         * @enum {string}
-         */
-        EpubPolicy: "container_only" | "strict_placeholders" | "best_effort_external";
-        /**
-         * EpubStatus
-         * @description EPUB conversion status for a novel.
-         *
-         *     ``NO`` and ``NO_IMAGES`` are different facts, and conflating them cost
-         *     this project five weeks of invisible breakage (2026-09 追溯):
-         *
-         *     * ``NO`` (0) — **unclassified**.  A legacy value, and the column default.
-         *       It carries no claim: the row may or may not need an EPUB, and only the
-         *       text file can settle it.  The reconciler re-examines these rows so they
-         *       eventually reach a terminal state.
-         *     * ``NO_IMAGES`` (3) — **terminal: nothing to build**.  Means *no EPUB will
-         *       ever be produced for this row*, for either of two reasons: the body has
-         *       no image placeholder to embed, **or** the placeholders' images are gone
-         *       for good (author deleted them / the URLs are dead, confirmed by the
-         *       stale-image rule).  The reconciler never re-reads the text of a row in
-         *       this state.
-         *     * ``MISSING_SOURCE`` (4) — **terminal: no local text**.  ``novel.path`` is
-         *       set but the text file is not on disk (and no renamed copy exists).  The
-         *       row can never be *built from* anything local, so it must not sit in
-         *       ``NO``/``PENDING`` pretending work is pending.  It is recoverable only
-         *       by a re-download, which the UI must offer explicitly.
-         *
-         *     Historically ``0`` meant "no images" *and* "don't look at me" at once
-         *     (the reconciler filtered on ``has_epub > 0``), so rows demoted by the
-         *     stale-image rule — or clobbered to 0 by every metadata refresh — could
-         *     never be repaired.  Splitting the two meanings is the point; ``4`` exists
-         *     for the same reason (one more fact that must not hide behind ``0``).
-         * @enum {integer}
-         */
-        EpubStatus: 0 | 1 | 2 | 3 | 4;
-        /**
          * FailedNovelItem
          * @description One download-failure record.
          *
@@ -1613,8 +1576,16 @@ export interface components {
             readonly editable_fields: string[];
             /** External Url */
             external_url?: string | null;
-            /** @default 0 */
-            has_epub: components["schemas"]["EpubStatus"];
+            /**
+             * File Missing
+             * @default false
+             */
+            file_missing: boolean;
+            /**
+             * Has Epub
+             * @default false
+             */
+            has_epub: boolean;
             /** Id */
             id: number;
             /**
@@ -2146,8 +2117,6 @@ export interface components {
              * @default true
              */
             enabled_by_default: boolean;
-            /** @default container_only */
-            epub_policy: components["schemas"]["EpubPolicy"];
             /** Settings Schema */
             settings_schema?: components["schemas"]["SettingFieldSpecSchema"][];
             shelf?: components["schemas"]["SourceShelfDefSchema"] | null;
@@ -2269,11 +2238,6 @@ export interface components {
              */
             default_task_timeout_sec: number;
             /**
-             * Epub Stale Days
-             * @default 7
-             */
-            epub_stale_days: number;
-            /**
              * Exclude Blocked Tag Novels
              * @default true
              */
@@ -2347,8 +2311,6 @@ export interface components {
             default_page_size?: number | null;
             /** Default Task Timeout Sec */
             default_task_timeout_sec?: number | null;
-            /** Epub Stale Days */
-            epub_stale_days?: number | null;
             /** Exclude Blocked Tag Novels */
             exclude_blocked_tag_novels?: boolean | null;
             /** Export Retention Hours */
@@ -2383,10 +2345,14 @@ export interface components {
             backup_dir: string;
             /** Cron Timezone */
             cron_timezone: string;
+            /** Data Dir */
+            data_dir: string;
             /** Download Dir */
             download_dir: string;
             /** Enabled Sources */
             enabled_sources?: string[];
+            /** Exports Dir */
+            exports_dir: string;
             /** Inheriting Proxy Sources */
             inheriting_proxy_sources?: string[];
         };

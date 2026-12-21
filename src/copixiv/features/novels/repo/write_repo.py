@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
+from datetime import UTC, datetime
 from typing import Any, cast
 
 from sqlalchemy import and_, any_, func, or_, select, tuple_, update
@@ -11,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from copixiv.core.draft import NovelDraft
 from copixiv.core.exceptions import NotFoundError
-from copixiv.core.models import SOURCE_PIXIV, EpubStatus
+from copixiv.core.models import SOURCE_PIXIV
 from copixiv.core.time import parse_pixiv_time
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
@@ -22,20 +23,16 @@ from copixiv.log import logger
 
 from .read_repo import SQLAlchemyNovelReadRepository
 
-# Passive metadata-only refreshes skip UPDATE when nothing meaningful changed
-# (pure view-count bumps or <5 like jitter with identical core fields/tags),
-# preserving PG HOT updates and avoiding GIN index / trigger write amplification.
+# Passive metadata-only refreshes skip UPDATE when nothing meaningful changed.
 _MIN_PASSIVE_LIKE_DELTA = 5
-_NOISE_ONLY_FIELDS = frozenset({"view", "like"})
+_NOISE_ONLY_FIELDS = frozenset({"views", "likes"})
 _VALID_NOVEL_FIELDS = frozenset(c.name for c in models.Novel.__table__.c)
 
 # ``update_metadata_many`` allowed columns (author + series metadata edit).
 BATCH_METADATA_COLUMNS = frozenset(
     {
         "author_id",
-        "author_name",
         "series_id",
-        "series_name",
         "series_index",
     }
 )
@@ -48,97 +45,183 @@ class SQLAlchemyNovelWriteRepository:
         self.session = session
 
     def upsert_novels(self, novels: list[NovelDraft], force_update: list[str] | None = None) -> int:
-        """Insert or update novels and sync their tags."""
+        """Insert or update novels by ``(source, source_key)`` (or explicit ``id``) and sync tags."""
         if not novels:
             return 0
 
         novel_dicts: list[dict[str, Any]] = [dict(n.__dict__) for n in novels]
-        force_update = force_update or []
+        force_update = list(force_update or [])
 
-        self._ensure_parent_rows(novel_dicts)
-        novel_tags_map = self._resolve_tag_aliases(novel_dicts)
-        existing_map = self._fetch_existing_novels(novel_dicts)
+        self._resolve_parents(novel_dicts)
+        novel_tags_list = self._resolve_tag_aliases(novel_dicts)
+        existing_by_id, existing_by_key = self._fetch_existing_novels(novel_dicts)
         new_ids = self._upsert_rows(
             novel_dicts,
-            existing_map,
+            existing_by_id,
+            existing_by_key,
             force_update,
-            novel_tags_map,
+            novel_tags_list,
         )
         return len(new_ids)
 
-    def _ensure_parent_rows(self, novels: list[dict]) -> None:
-        """Ensure author + series placeholder rows exist before novel writes."""
-        author_ids = {n["author_id"] for n in novels if n.get("author_id")}
-        series_ids = {n["series_id"] for n in novels if n.get("series_id")}
-        EntityResolver(self.session).ensure_pixiv_parents(
-            author_ids=author_ids,
-            series_ids=series_ids,
-        )
+    def _resolve_parents(self, novels: list[dict[str, Any]]) -> None:
+        """Resolve author and series parent rows via :class:`EntityResolver`."""
+        resolver = EntityResolver(self.session)
+        for n in novels:
+            source = str(n.get("source") or SOURCE_PIXIV)
+            a_key = n.get("author_source_key")
+            a_id = n.get("author_id")
+            a_name = n.get("author_name")
+            preferred_aid = int(a_id) if a_id is not None and int(a_id) > 0 else None
+            if a_key:
+                n["author_id"] = resolver.resolve_author(
+                    source,
+                    str(a_key),
+                    name=a_name,
+                    preferred_id=preferred_aid,
+                )
+            elif preferred_aid is not None:
+                n["author_id"] = resolver.ensure_author_id(
+                    preferred_aid,
+                    source=source,
+                    source_key=str(preferred_aid),
+                    name=a_name,
+                )
+            else:
+                n["author_id"] = None
 
-    # ---- upsert helpers -----------------------------------------------------
+            s_key = n.get("series_source_key")
+            s_id = n.get("series_id")
+            s_name = n.get("series_name")
+            preferred_sid = int(s_id) if s_id is not None and int(s_id) > 0 else None
+            if s_key:
+                n["series_id"] = resolver.resolve_series(
+                    source,
+                    str(s_key),
+                    name=s_name,
+                    author_id=n["author_id"],
+                    preferred_id=preferred_sid,
+                    overwrite_author=False,
+                )
+            elif preferred_sid is not None:
+                n["series_id"] = resolver.ensure_series_id(
+                    preferred_sid,
+                    source=source,
+                    source_key=str(preferred_sid),
+                    name=s_name,
+                    author_id=n["author_id"],
+                    overwrite_author=False,
+                )
+            else:
+                n["series_id"] = None
 
-    def _resolve_tag_aliases(
-        self,
-        novels: list[dict],
-    ) -> dict[int, set[str]]:
+    def _resolve_tag_aliases(self, novels: list[dict[str, Any]]) -> list[set[str]]:
         resolver = TagAliasResolver(self.session)
-        novel_tags_map: dict[int, set[str]] = {}
+        out: list[set[str]] = []
         for n in novels:
             raw_tags = n.pop("tags", None) or []
-            mapped_tags = resolver.resolve_set(raw_tags)
-            nid = n.get("id")
-            if nid is not None:
-                novel_tags_map[nid] = mapped_tags
-        return novel_tags_map
+            out.append(resolver.resolve_set(raw_tags))
+        return out
 
     def _fetch_existing_novels(
         self,
-        novels: list[dict],
-    ) -> dict[int, Any]:
-        all_ids = [int(n["id"]) for n in novels if n.get("id")]
-        if not all_ids:
-            return {}
-        stmt = select(models.Novel).where(models.Novel.id == any_(cast(Any, all_ids)))
-        return {n.id: n for n in self.session.execute(stmt).scalars().all()}
+        novels: list[dict[str, Any]],
+    ) -> tuple[dict[int, models.Novel], dict[tuple[str, str], models.Novel]]:
+        by_id: dict[int, models.Novel] = {}
+        by_key: dict[tuple[str, str], models.Novel] = {}
+
+        all_ids = [int(n["id"]) for n in novels if n.get("id") is not None]
+        if all_ids:
+            rows = (
+                self.session.execute(select(models.Novel).where(models.Novel.id == any_(cast(Any, all_ids))))
+                .scalars()
+                .all()
+            )
+            for row in rows:
+                by_id[int(row.id)] = row
+                by_key[(str(row.source), str(row.source_key))] = row
+
+        pairs = [
+            (str(n.get("source") or SOURCE_PIXIV), str(n["source_key"]))
+            for n in novels
+            if n.get("source_key")
+        ]
+        if pairs:
+            rows = (
+                self.session.execute(
+                    select(models.Novel).where(
+                        tuple_(models.Novel.source, models.Novel.source_key).in_(pairs)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for row in rows:
+                by_id[int(row.id)] = row
+                by_key[(str(row.source), str(row.source_key))] = row
+
+        return by_id, by_key
 
     def _upsert_rows(
         self,
-        novels: list[dict],
-        existing_map: dict[int, Any],
+        novels: list[dict[str, Any]],
+        existing_by_id: dict[int, models.Novel],
+        existing_by_key: dict[tuple[str, str], models.Novel],
         force_update: list[str],
-        novel_tags_map: dict[int, set[str]] | None = None,
+        novel_tags_list: list[set[str]],
     ) -> list[int]:
         """Insert new or update existing novel rows with merged tags."""
+        normalized_force = {
+            {"like": "likes", "view": "views", "text": "char_count"}.get(f, f) for f in force_update
+        }
         update_fields_set = {
-            "like",
-            "view",
+            "likes",
+            "views",
             "title",
-            "text",
-            "caption",
-            "series_name",
+            "char_count",
             "has_epub",
-            *force_update,
+            "file_missing",
+            *normalized_force,
         }
 
         new_ids: list[int] = []
+        max_explicit_id: int | None = None
 
-        for novel in novels:
+        for idx, novel in enumerate(novels):
+            source = str(novel.get("source") or SOURCE_PIXIV)
+            raw_key = novel.get("source_key")
+            raw_id = novel.get("id")
+            nid = int(raw_id) if raw_id is not None else None
+            skey = str(raw_key) if raw_key is not None else (str(nid) if nid is not None else None)
+
+            existing = existing_by_key.get((source, skey)) if skey else None
+            if existing is None and nid is not None:
+                existing = existing_by_id.get(nid)
+
             filtered = {k: v for k, v in novel.items() if k in _VALID_NOVEL_FIELDS}
+            filtered["source"] = source
+            if skey is not None:
+                filtered["source_key"] = skey
             if filtered.get("has_epub") is None:
                 filtered.pop("has_epub", None)
+            if filtered.get("file_missing") is None:
+                filtered.pop("file_missing", None)
             if "create_time" in filtered and isinstance(filtered["create_time"], str):
                 filtered["create_time"] = parse_pixiv_time(filtered["create_time"])
-            nid = int(novel["id"]) if novel.get("id") is not None else None
-            existing = existing_map.get(nid) if nid is not None else None
+            if filtered.get("create_time") is None:
+                if existing is not None:
+                    filtered.pop("create_time", None)
+                else:
+                    filtered["create_time"] = datetime.now(UTC)
 
-            for int_field in ("id", "author_id", "series_id", "series_index"):
+            for int_field in ("id", "author_id", "series_id", "series_index", "likes", "views", "char_count"):
                 if int_field in filtered and filtered[int_field] is not None:
                     filtered[int_field] = int(filtered[int_field])
 
-            if existing:
-                incoming_tags = (
-                    novel_tags_map.get(nid, set()) if novel_tags_map and nid is not None else set()
-                )
+            incoming_tags = novel_tags_list[idx]
+
+            if existing is not None:
+                filtered.pop("id", None)
                 current_tags = set(existing.tags or [])
                 tags_changed = bool(incoming_tags - current_tags)
 
@@ -149,8 +232,8 @@ class SQLAlchemyNovelWriteRepository:
                     and getattr(existing, key, None) != value
                 }
 
-                if not force_update and not tags_changed and set(pending_changes) <= _NOISE_ONLY_FIELDS:
-                    like_delta = abs(int(pending_changes.get("like", existing.like)) - int(existing.like))
+                if not normalized_force and not tags_changed and set(pending_changes) <= _NOISE_ONLY_FIELDS:
+                    like_delta = abs(int(pending_changes.get("likes", existing.likes)) - int(existing.likes))
                     if like_delta < _MIN_PASSIVE_LIKE_DELTA:
                         continue
 
@@ -159,26 +242,30 @@ class SQLAlchemyNovelWriteRepository:
                 if tags_changed:
                     existing.tags = sorted(current_tags | incoming_tags)
             else:
-                if novel_tags_map and nid is not None:
-                    normalized_tags = sorted(novel_tags_map.get(nid, []))
-                    filtered = {**filtered, "tags": normalized_tags}
-                if not filtered.get("source"):
-                    filtered["source"] = SOURCE_PIXIV
-                if filtered.get("source_key") is None and nid is not None:
-                    filtered["source_key"] = str(nid)
+                if "id" in filtered and (filtered["id"] is None or int(filtered["id"]) in existing_by_id):
+                    filtered.pop("id")
+                filtered["tags"] = sorted(incoming_tags)
+                if not filtered.get("source_key"):
+                    raise ValueError(f"NovelDraft missing source_key for source={source!r}")
+                if filtered.get("path") == "":
+                    filtered["path"] = None
                 new_novel = models.Novel(**filtered)
                 self.session.add(new_novel)
-                if nid is not None:
-                    existing_map[nid] = new_novel
-                    new_ids.append(nid)
+                self.session.flush()
+                assigned_id = int(new_novel.id)
+                if "id" in filtered:
+                    max_explicit_id = (
+                        assigned_id if max_explicit_id is None else max(max_explicit_id, assigned_id)
+                    )
+                existing_by_id[assigned_id] = new_novel
+                existing_by_key[(source, str(new_novel.source_key))] = new_novel
+                new_ids.append(assigned_id)
 
         self.session.flush()
+        if max_explicit_id is not None:
+            EntityResolver(self.session).sync_sequence("novel", "id", max_explicit_id + 1)
 
-        all_ids = [int(n["id"]) for n in novels if n.get("id")]
-        logger.info(
-            f"upsert_novels: {len(new_ids)} new (out of {len(novels)} total, {len(all_ids)} IDs queried)"
-        )
-
+        logger.info(f"upsert_novels: {len(new_ids)} new (out of {len(novels)} total)")
         return new_ids
 
     def get_parent_ids(self, novel_ids: set[int]) -> tuple[set[int], set[int]]:
@@ -222,10 +309,7 @@ class SQLAlchemyNovelWriteRepository:
                 )
 
     def delete(self, novel_id: int) -> tuple[bool, str | None]:
-        """Delete a novel row and clean its ``failed_novel`` ledger entries.
-
-        Returns ``(deleted, stored_path)``.
-        """
+        """Delete a novel row and clean its ``failed_novel`` ledger entries."""
         row = self.session.execute(
             _delete(models.Novel)
             .where(models.Novel.id == novel_id)
@@ -266,11 +350,7 @@ class SQLAlchemyNovelWriteRepository:
         engine_delta.record_novel_upserts(self.session, [novel_id])
 
     def toggle_series_favourite(self, series_id: int) -> bool:
-        """Toggle favourite state for every chapter in *series_id*.
-
-        If any chapter is currently favourited, sets all chapters to ``False``;
-        otherwise sets all chapters to ``True``. Returns the new boolean state.
-        """
+        """Toggle favourite state for every chapter in *series_id*."""
         rows = self.session.execute(
             select(models.Novel.id, models.Novel.is_favourite).where(models.Novel.series_id == series_id)
         ).all()
@@ -351,16 +431,30 @@ class SQLAlchemyNovelWriteRepository:
         ]
         return sorted(set(unique_ids) | set(chapter_ids))
 
-    def update_has_epub_status(self, novel_ids: list[int], status: EpubStatus) -> None:
+    def update_epub_flags(
+        self,
+        novel_ids: list[int],
+        *,
+        has_epub: bool | None = None,
+        file_missing: bool | None = None,
+    ) -> None:
+        """Batch-update ``has_epub`` and/or ``file_missing`` booleans on *novel_ids*."""
         if not novel_ids:
             return
+        values: dict[str, bool] = {}
+        if has_epub is not None:
+            values["has_epub"] = bool(has_epub)
+        if file_missing is not None:
+            values["file_missing"] = bool(file_missing)
+        if not values:
+            return
         self.session.execute(
-            update(models.Novel).where(models.Novel.id == any_(cast(Any, novel_ids))).values(has_epub=status)
+            update(models.Novel).where(models.Novel.id == any_(cast(Any, novel_ids))).values(**values)
         )
         engine_delta.record_novel_upserts(self.session, novel_ids)
 
     def update_metadata(self, novel_id: int, values: dict[str, Any]) -> None:
-        """单行元数据更新 —— 卡片「编辑」的写路径（docs/NOVEL_EDIT_DESIGN.md §5）。"""
+        """Single-row metadata update for card editing."""
         novel = self.session.get(models.Novel, novel_id)
         if novel is None:
             return
@@ -423,7 +517,6 @@ class SQLAlchemyNovelWriteRepository:
         return len(changed)
 
     def filter_ids_by_source(self, novel_ids: list[int], sources: set[str]) -> list[int]:
-        """把 id 列表收窄到来源属于 *sources* 的那些（批量编辑只作用于本地书）。"""
         if not novel_ids or not sources:
             return []
         stmt = (
@@ -443,7 +536,7 @@ class SQLAlchemyNovelWriteRepository:
         *,
         only_where_null: str | None = None,
     ) -> int:
-        """set-based 批量元数据写：一条 UPDATE 覆盖整个 id 列表，返回实际改动的行数。"""
+        """Set-based batch metadata update returning affected row count."""
         if not novel_ids or not values:
             return 0
         for field in values:

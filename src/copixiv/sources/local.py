@@ -8,7 +8,6 @@ from typing import Any
 
 from copixiv.core.models import SOURCE_LOCAL, UNKNOWN_AUTHOR
 from copixiv.core.sources import (
-    EpubPolicy,
     SettingFieldSpec,
     SourceCapability,
     SourceManifest,
@@ -203,7 +202,6 @@ class LocalSourcePlugin(BaseSourcePlugin):
             "tags",
             "create_time",
         ),
-        epub_policy=EpubPolicy.CONTAINER_ONLY,
         allow_proxy_config=False,
         shelf=SourceShelfDef(
             section_id="source_local",

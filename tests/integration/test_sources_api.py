@@ -17,7 +17,7 @@ from tests.factories import make_local_novel, make_test_app
 
 from copixiv.core.draft import build_novel
 from copixiv.core.exceptions import ValidationError
-from copixiv.core.models import SOURCE_ESJ, SOURCE_LOCAL, SOURCE_PIXIV, EpubStatus
+from copixiv.core.models import SOURCE_ESJ, SOURCE_LOCAL, SOURCE_PIXIV
 from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.service import delete_author
@@ -153,7 +153,7 @@ def test_list_sources_returns_seeded_manifests_and_credential_counts(
         esj = by_source[SOURCE_ESJ]
         assert esj["enabled"] is False
         assert esj["config"]["fold_series"] is True
-        assert esj["manifest"]["epub_policy"] == "best_effort_external"
+        assert "epub_policy" not in esj["manifest"]
         assert esj["manifest"]["badge_label"] == "ESJ"
 
         pixiv = by_source[SOURCE_PIXIV]
@@ -162,7 +162,7 @@ def test_list_sources_returns_seeded_manifests_and_credential_counts(
         assert pixiv["credential_count"] == 0
         assert pixiv["valid_credential_count"] == 0
         pixiv_manifest = pixiv["manifest"]
-        assert pixiv_manifest["epub_policy"] == "strict_placeholders"
+        assert "epub_policy" not in pixiv_manifest
         assert pixiv_manifest["editable_fields"] == ["series_index", "tags", "create_time"]
         assert pixiv_manifest["shelf"]["section_id"] == "source_pixiv"
         assert {f["key"] for f in pixiv_manifest["settings_schema"]} == {
@@ -184,7 +184,7 @@ def test_list_sources_returns_seeded_manifests_and_credential_counts(
         assert local["credential_count"] == 0
         assert local["valid_credential_count"] == 0
         local_manifest = local["manifest"]
-        assert local_manifest["epub_policy"] == "container_only"
+        assert "epub_policy" not in local_manifest
         assert local_manifest["editable_fields"] == [
             "title",
             "author_id",
@@ -288,7 +288,7 @@ def test_disable_local_source_blocks_upload_but_allows_browse_edit_download_and_
         )
         assert up.status_code == 200
         local_id = up.json()["results"][0]["novel_id"]
-        assert local_id < 0
+        assert local_id > 0
 
         # Disable local source
         dis = client.put("/api/sources/local/config", json={"enabled": False})
@@ -339,6 +339,7 @@ def test_disable_local_source_blocks_upload_but_allows_browse_edit_download_and_
         ctx = TaskContext(
             uow=SqlUnitOfWork(committed_session_factory),
             file_storage=app.state.file_storage,
+            exports_dir=str(app.state.config.exports_dir),
             task_id=task_id,
         )
         asyncio.run(batch_export(BatchExportArgs(novel_ids=[local_id]), ctx))
@@ -370,7 +371,8 @@ def test_disable_pixiv_source_allows_offline_ops_and_blocks_network_sync_and_tas
                     series_name="KnownPixivSeries",
                     series_index=1,
                     tags=["初始标签"],
-                    has_epub=EpubStatus.NO_IMAGES,
+                    has_epub=False,
+                    file_missing=False,
                     download_dir=str(download_dir),
                 ),
                 build_novel(
@@ -381,7 +383,8 @@ def test_disable_pixiv_source_allows_offline_ops_and_blocks_network_sync_and_tas
                     series_id=3001,
                     series_name="KnownPixivSeries",
                     series_index=None,
-                    has_epub=EpubStatus.MISSING_SOURCE,
+                    has_epub=False,
+                    file_missing=True,
                     download_dir=str(download_dir),
                 ),
             ],
@@ -564,7 +567,10 @@ def test_pixiv_config_hot_reconfigure_closes_retired_clients_and_updates_pools(
         pixiv_client = app.state.client
 
         client_initial = http_manager.get_client(SOURCE_PIXIV)
+        image_client_initial = http_manager.get_image_downloader(SOURCE_PIXIV)._http_client
         assert client_initial.is_closed is False
+        assert image_client_initial.is_closed is False
+        assert image_client_initial is not client_initial
         assert len(pool.accounts) == 1
         assert pool.accounts[0]._http_client is client_initial
 
@@ -606,7 +612,11 @@ def test_pixiv_config_hot_reconfigure_closes_retired_clients_and_updates_pools(
         assert pool.accounts[0]._http_client is client_custom
         assert pool.accounts[0].min_interval == 4.5
         assert pool.accounts[0].cooling_duration == 240.0
-        assert http_manager.get_image_downloader(SOURCE_PIXIV)._http_client is client_custom
+        image_client_custom = http_manager.get_image_downloader(SOURCE_PIXIV)._http_client
+        assert image_client_custom is not image_client_initial
+        assert image_client_custom is not client_custom
+        assert image_client_initial.is_closed is True
+        assert image_client_custom.is_closed is False
         assert pixiv_client.max_concurrency == 3
 
         # Switch to direct mode -> retires & closes custom proxy client cleanly
@@ -816,7 +826,7 @@ def test_credentials_crud_unique_follow_masking_and_reorder(
 
 
 def test_entity_resolver_pixiv_upsert_and_external_sequence_allocation(uow: SqlUnitOfWork):
-    """``EntityResolver`` upserts positive Pixiv IDs and allocates idempotent negative external IDs."""
+    """``EntityResolver`` upserts positive Pixiv IDs and allocates idempotent positive IDENTITY IDs."""
     with uow.begin():
         resolver = EntityResolver(uow.session)
 
@@ -837,28 +847,28 @@ def test_entity_resolver_pixiv_upsert_and_external_sequence_allocation(uow: SqlU
         assert series_p is not None
         assert series_p.series_name == "PixivSeriesV2"
 
-        # Non-Pixiv external author (< 0, idempotent on repeat (source, source_key))
+        # Non-Pixiv external author (> 0, idempotent on repeat (source, source_key))
         aid_e1 = resolver.resolve_author("esj", "ext_author_1", name="ESJAuthor1")
-        assert aid_e1 < 0
+        assert aid_e1 > 0
         assert resolver.resolve_author("esj", "ext_author_1", name="ESJAuthor1Updated") == aid_e1
         aid_e2 = resolver.resolve_author("esj", "ext_author_2", name="ESJAuthor2")
-        assert aid_e2 < 0
+        assert aid_e2 > 0
         assert aid_e2 != aid_e1
         assert uow.session.get(models.Author, aid_e1).author_name == "ESJAuthor1Updated"
 
-        # Non-Pixiv external series (< 0, idempotent on repeat (source, source_key))
+        # Non-Pixiv external series (> 0, idempotent on repeat (source, source_key))
         sid_e1 = resolver.resolve_series("esj", "ext_series_1", name="ESJSeries1", author_id=aid_e1)
-        assert sid_e1 < 0
+        assert sid_e1 > 0
         assert resolver.resolve_series("esj", "ext_series_1", name="ESJSeries1V2", author_id=aid_e1) == sid_e1
         sid_e2 = resolver.resolve_series("esj", "ext_series_2", name="ESJSeries2", author_id=aid_e2)
-        assert sid_e2 < 0
+        assert sid_e2 > 0
         assert sid_e2 != sid_e1
         assert uow.session.get(models.Series, sid_e1).series_name == "ESJSeries1V2"
 
-        # Negative timeline coordinates for external novels
+        # Positive IDENTITY coordinates for external novels
         nid1 = resolver.next_novel_id()
         nid2 = resolver.next_novel_id()
-        assert nid2 < nid1 < 0
+        assert 0 < nid1 < nid2
 
 
 def test_tag_alias_resolver_chain_cycle_and_dedup_normalization(uow: SqlUnitOfWork):
@@ -924,11 +934,11 @@ async def test_fetch_special_follow_novels_and_author_special_follow_dispatch(
                     source_key="501",
                 ),
                 models.Author(
-                    author_id=-502,
+                    author_id=502,
                     author_name="FollowLocal",
                     is_special_follow=True,
                     source=SOURCE_LOCAL,
-                    source_key="-502",
+                    source_key="502",
                 ),
                 models.Author(
                     author_id=503,
@@ -1037,7 +1047,7 @@ async def test_delete_author_invokes_on_author_deleted_for_enabled_sources(
     pixiv_file_2 = download_dir / "0000" / "Author702_7021.txt"
     pixiv_file_2.write_text("p2", encoding="utf-8")
 
-    local_file = download_dir / "local" / "Author703_-7031.txt"
+    local_file = download_dir / "0000" / "Author703_7031.txt"
     local_file.parent.mkdir(parents=True, exist_ok=True)
     local_file.write_text("l1", encoding="utf-8")
 
@@ -1063,19 +1073,18 @@ async def test_delete_author_invokes_on_author_deleted_for_enabled_sources(
         )
         uow.session.add(
             models.Author(
-                author_id=-703,
+                author_id=703,
                 author_name="LocalAuthor703",
                 source=SOURCE_LOCAL,
-                source_key="-703",
+                source_key="703",
             )
         )
         uow.session.flush()
         uow.session.add(
             make_local_novel(
-                -7031,
+                7031,
                 title="Author703",
-                author_id=-703,
-                author_name="LocalAuthor703",
+                author_id=703,
                 path=str(local_file),
             )
         )
@@ -1108,7 +1117,7 @@ async def test_delete_author_invokes_on_author_deleted_for_enabled_sources(
         # 2. Local source (enabled, no-op hook) -> deletes local author + files cleanly
         fake_client.calls.clear()
         await delete_author(
-            -703,
+            703,
             uow=uow,
             file_storage=storage,
             client=fake_client,
@@ -1117,8 +1126,8 @@ async def test_delete_author_invokes_on_author_deleted_for_enabled_sources(
         assert fake_client.calls == []
         assert not local_file.exists()
         with committed_session_factory() as session:
-            assert session.get(models.Author, -703) is None
-            assert session.get(models.Novel, -7031) is None
+            assert session.get(models.Author, 703) is None
+            assert session.get(models.Novel, 7031) is None
 
         # 3. Disabled Pixiv source -> still deletes DB rows + files, skips on_author_deleted hook
         source_service.update_config(uow, SOURCE_PIXIV, enabled=False)

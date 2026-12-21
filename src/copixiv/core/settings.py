@@ -30,7 +30,6 @@ SEARCH_HISTORY_LIMIT_SETTING_KEY = "search_history_limit"
 FAILED_MAX_RETRIES_SETTING_KEY = "failed_max_retries"
 AUTHOR_COOLDOWN_HOURS_SETTING_KEY = "author_update_cooldown_hours"
 DEFAULT_TASK_TIMEOUT_SETTING_KEY = "default_task_timeout_sec"
-EPUB_STALE_DAYS_SETTING_KEY = "epub_stale_days"
 
 DEFAULT_BROWSE_MIN_LIKE = 500
 DEFAULT_BROWSE_MIN_TEXT = 3000
@@ -42,7 +41,6 @@ DEFAULT_SEARCH_HISTORY_LIMIT = 50
 DEFAULT_FAILED_MAX_RETRIES = 3
 DEFAULT_AUTHOR_COOLDOWN_HOURS = 23
 DEFAULT_TASK_TIMEOUT_SEC = 1800
-DEFAULT_EPUB_STALE_DAYS = 7
 
 BROWSE_MIN_LIKE_MAX = 1_000_000
 BROWSE_MIN_TEXT_MAX = 10_000_000
@@ -60,8 +58,6 @@ AUTHOR_COOLDOWN_HOURS_MIN = 0
 AUTHOR_COOLDOWN_HOURS_MAX = 168
 DEFAULT_TASK_TIMEOUT_MIN = 0
 DEFAULT_TASK_TIMEOUT_MAX = 86_400
-EPUB_STALE_DAYS_MIN = 1
-EPUB_STALE_DAYS_MAX = 90
 ALLOWED_BROWSE_ORDER_BY: frozenset[str] = frozenset({"random", "like", "id"})
 ALLOWED_EXPORT_FORMATS: frozenset[str] = frozenset({"txt", "prefer_epub"})
 
@@ -213,14 +209,6 @@ INT_SETTING_SPECS: tuple[IntSettingSpec, ...] = (
         max_value=DEFAULT_TASK_TIMEOUT_MAX,
         label="通用任务默认超时（秒）",
     ),
-    IntSettingSpec(
-        key=EPUB_STALE_DAYS_SETTING_KEY,
-        field="epub_stale_days",
-        default=DEFAULT_EPUB_STALE_DAYS,
-        min_value=EPUB_STALE_DAYS_MIN,
-        max_value=EPUB_STALE_DAYS_MAX,
-        label="EPUB 无图判定宽限（天）",
-    ),
 )
 
 INT_SETTING_SPECS_BY_FIELD: dict[str, IntSettingSpec] = {spec.field: spec for spec in INT_SETTING_SPECS}
@@ -305,11 +293,6 @@ def validate_author_cooldown_hours(value: int) -> int:
 def validate_default_task_timeout_sec(value: int) -> int:
     """Validate default background task timeout in seconds (0 means unlimited)."""
     return validate_int_setting("default_task_timeout_sec", value)
-
-
-def validate_epub_stale_days(value: int) -> int:
-    """Validate stale age in days before ``check_epub`` marks missing-image novels as ``NO_IMAGES``."""
-    return validate_int_setting("epub_stale_days", value)
 
 
 def parse_bounded_int_setting(
@@ -468,7 +451,6 @@ __all__ = [
     "DEFAULT_BROWSE_MIN_TEXT",
     "DEFAULT_BROWSE_ORDER_BY",
     "DEFAULT_BROWSE_PAGE_SIZE",
-    "DEFAULT_EPUB_STALE_DAYS",
     "DEFAULT_EXPORT_FORMAT",
     "DEFAULT_EXPORT_RETENTION_HOURS",
     "DEFAULT_FAILED_MAX_RETRIES",
@@ -483,9 +465,6 @@ __all__ = [
     "DEFAULT_TASK_TIMEOUT_SEC",
     "DEFAULT_TASK_TIMEOUT_SETTING_KEY",
     "DEFAULT_TEXT_FILTER_TIERS",
-    "EPUB_STALE_DAYS_MAX",
-    "EPUB_STALE_DAYS_MIN",
-    "EPUB_STALE_DAYS_SETTING_KEY",
     "EXPORT_RETENTION_HOURS_MAX",
     "EXPORT_RETENTION_HOURS_MIN",
     "EXPORT_RETENTION_HOURS_SETTING_KEY",
@@ -522,7 +501,6 @@ __all__ = [
     "validate_browse_order_by",
     "validate_browse_page_size",
     "validate_default_task_timeout_sec",
-    "validate_epub_stale_days",
     "validate_export_format",
     "validate_export_retention_hours",
     "validate_failed_max_retries",

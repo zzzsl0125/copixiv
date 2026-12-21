@@ -485,28 +485,6 @@
         "title": "CredentialKindSpecSchema",
         "type": "object"
       },
-      "EpubPolicy": {
-        "description": "How EPUB reconciliation validates novels belonging to a source.",
-        "enum": [
-          "container_only",
-          "strict_placeholders",
-          "best_effort_external"
-        ],
-        "title": "EpubPolicy",
-        "type": "string"
-      },
-      "EpubStatus": {
-        "description": "EPUB conversion status for a novel.\n\n``NO`` and ``NO_IMAGES`` are different facts, and conflating them cost\nthis project five weeks of invisible breakage (2026-09 追溯):\n\n* ``NO`` (0) — **unclassified**.  A legacy value, and the column default.\n  It carries no claim: the row may or may not need an EPUB, and only the\n  text file can settle it.  The reconciler re-examines these rows so they\n  eventually reach a terminal state.\n* ``NO_IMAGES`` (3) — **terminal: nothing to build**.  Means *no EPUB will\n  ever be produced for this row*, for either of two reasons: the body has\n  no image placeholder to embed, **or** the placeholders' images are gone\n  for good (author deleted them / the URLs are dead, confirmed by the\n  stale-image rule).  The reconciler never re-reads the text of a row in\n  this state.\n* ``MISSING_SOURCE`` (4) — **terminal: no local text**.  ``novel.path`` is\n  set but the text file is not on disk (and no renamed copy exists).  The\n  row can never be *built from* anything local, so it must not sit in\n  ``NO``/``PENDING`` pretending work is pending.  It is recoverable only\n  by a re-download, which the UI must offer explicitly.\n\nHistorically ``0`` meant \"no images\" *and* \"don't look at me\" at once\n(the reconciler filtered on ``has_epub > 0``), so rows demoted by the\nstale-image rule — or clobbered to 0 by every metadata refresh — could\nnever be repaired.  Splitting the two meanings is the point; ``4`` exists\nfor the same reason (one more fact that must not hide behind ``0``).",
-        "enum": [
-          0,
-          1,
-          2,
-          3,
-          4
-        ],
-        "title": "EpubStatus",
-        "type": "integer"
-      },
       "FailedNovelItem": {
         "description": "One download-failure record.\n\n``title`` may be null for legacy rows recorded before title capture\nexisted; ``last_failed_at`` may be null for pre-migration rows (they\nsort to the end of the list).",
         "properties": {
@@ -828,9 +806,15 @@
             ],
             "title": "External Url"
           },
+          "file_missing": {
+            "default": false,
+            "title": "File Missing",
+            "type": "boolean"
+          },
           "has_epub": {
-            "$ref": "#/components/schemas/EpubStatus",
-            "default": 0
+            "default": false,
+            "title": "Has Epub",
+            "type": "boolean"
           },
           "id": {
             "title": "Id",
@@ -1951,10 +1935,6 @@
             "title": "Enabled By Default",
             "type": "boolean"
           },
-          "epub_policy": {
-            "$ref": "#/components/schemas/EpubPolicy",
-            "default": "container_only"
-          },
           "settings_schema": {
             "items": {
               "$ref": "#/components/schemas/SettingFieldSpecSchema"
@@ -2145,11 +2125,6 @@
             "title": "Default Task Timeout Sec",
             "type": "integer"
           },
-          "epub_stale_days": {
-            "default": 7,
-            "title": "Epub Stale Days",
-            "type": "integer"
-          },
           "exclude_blocked_tag_novels": {
             "default": true,
             "title": "Exclude Blocked Tag Novels",
@@ -2331,17 +2306,6 @@
             ],
             "title": "Default Task Timeout Sec"
           },
-          "epub_stale_days": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Epub Stale Days"
-          },
           "exclude_blocked_tag_novels": {
             "anyOf": [
               {
@@ -2484,6 +2448,10 @@
             "title": "Cron Timezone",
             "type": "string"
           },
+          "data_dir": {
+            "title": "Data Dir",
+            "type": "string"
+          },
           "download_dir": {
             "title": "Download Dir",
             "type": "string"
@@ -2495,6 +2463,10 @@
             "title": "Enabled Sources",
             "type": "array"
           },
+          "exports_dir": {
+            "title": "Exports Dir",
+            "type": "string"
+          },
           "inheriting_proxy_sources": {
             "items": {
               "type": "string"
@@ -2504,8 +2476,10 @@
           }
         },
         "required": [
+          "data_dir",
           "download_dir",
           "backup_dir",
+          "exports_dir",
           "cron_timezone",
           "api_key_enabled"
         ],

@@ -13,7 +13,6 @@ import respx
 from copixiv.core.exceptions import ValidationError as DomainValidationError
 from copixiv.core.models import SOURCE_ESJ
 from copixiv.core.sources import (
-    EpubPolicy,
     ExternalAuthor,
     ParsedSourceRef,
     SourceCapability,
@@ -123,7 +122,6 @@ def test_esj_manifest_and_protocol_conformance():
     assert m.badge_label == "ESJ"
     assert m.badge_class == "bg-indigo-100 text-indigo-800"
     assert m.enabled_by_default is False
-    assert m.epub_policy is EpubPolicy.BEST_EFFORT_EXTERNAL
     assert m.allow_proxy_config is True
     assert m.editable_fields == ("series_index", "tags", "create_time")
     assert m.capabilities == frozenset(

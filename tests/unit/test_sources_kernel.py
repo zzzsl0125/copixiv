@@ -14,7 +14,6 @@ from copixiv.core.models import SOURCE_ESJ, SOURCE_LOCAL, SOURCE_PIXIV, UNKNOWN_
 from copixiv.core.sources import (
     FALLBACK_EDITABLE_FIELDS,
     FOLD_SERIES_SETTING_KEY,
-    EpubPolicy,
     FallbackSourcePolicy,
     ParsedSourceRef,
     ProxyMode,
@@ -56,7 +55,6 @@ class _SimpleBareIdPlugin(BaseSourcePlugin):
         display_name="Simple",
         capabilities=frozenset({SourceCapability.FETCH_BY_REF}),
         editable_fields=("title",),
-        epub_policy=EpubPolicy.BEST_EFFORT_EXTERNAL,
     )
 
     def parse_ref(self, raw: str) -> ParsedSourceRef | None:
@@ -239,7 +237,6 @@ def test_fallback_source_policy_and_make_fallback_manifest():
     assert manifest.capabilities == frozenset()
     assert all(not manifest.has_capability(cap) for cap in SourceCapability)
     assert manifest.editable_fields == FALLBACK_EDITABLE_FIELDS
-    assert manifest.epub_policy is EpubPolicy.CONTAINER_ONLY
     assert manifest.shelf is None
     assert manifest.allow_proxy_config is False
 
@@ -248,7 +245,6 @@ def test_fallback_source_policy_and_make_fallback_manifest():
 
     assert FallbackSourcePolicy.manifest_for("removed_src") == manifest
     assert FallbackSourcePolicy.editable_fields == FALLBACK_EDITABLE_FIELDS
-    assert FallbackSourcePolicy.epub_policy is EpubPolicy.CONTAINER_ONLY
     assert FallbackSourcePolicy.can_sync is False
     assert (
         FallbackSourcePolicy.external_url(
@@ -291,11 +287,6 @@ def test_source_registry_registration_ordering_and_lookups():
     assert registry.editable_fields(SOURCE_LOCAL) == local.manifest.editable_fields
     assert registry.editable_fields("simple") == ("title",)
     assert registry.editable_fields("removed_src") == FALLBACK_EDITABLE_FIELDS
-
-    assert registry.epub_policy(SOURCE_PIXIV) is EpubPolicy.STRICT_PLACEHOLDERS
-    assert registry.epub_policy(SOURCE_LOCAL) is EpubPolicy.CONTAINER_ONLY
-    assert registry.epub_policy("simple") is EpubPolicy.BEST_EFFORT_EXTERNAL
-    assert registry.epub_policy("removed_src") is EpubPolicy.CONTAINER_ONLY
 
     assert registry.has_capability(SOURCE_PIXIV, SourceCapability.SYNC_NOVEL) is True
     assert registry.has_capability(SOURCE_LOCAL, SourceCapability.SYNC_NOVEL) is False
@@ -893,7 +884,7 @@ def test_local_source_plugin_validate_config_and_manifest():
     assert plugin.manifest.source == SOURCE_LOCAL
     assert plugin.manifest.has_capability(SourceCapability.FILE_UPLOAD) is True
     assert plugin.manifest.allow_proxy_config is False
-    assert plugin.manifest.epub_policy is EpubPolicy.CONTAINER_ONLY
+    assert not hasattr(plugin.manifest, "epub_policy")
 
     assert plugin.validate_config({}) == {
         "parse_filename_metadata": True,

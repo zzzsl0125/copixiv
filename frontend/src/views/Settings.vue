@@ -56,7 +56,6 @@ type IntSettingFieldKey =
   | 'failed_max_retries'
   | 'author_update_cooldown_hours'
   | 'default_task_timeout_sec'
-  | 'epub_stale_days'
 
 type SettingFieldKey =
   | 'global_proxy_url'
@@ -105,7 +104,6 @@ const NUMERIC_FIELD_SPECS: Record<
   failed_max_retries: { min: 1, max: 20, label: '失败自动重试上限' },
   author_update_cooldown_hours: { min: 0, max: 168, label: '作者抓取冷却时间' },
   default_task_timeout_sec: { min: 0, max: 86_400, label: '通用任务默认超时' },
-  epub_stale_days: { min: 1, max: 90, label: 'EPUB 过期核验天数' },
 }
 
 // Per-field draft values
@@ -130,7 +128,6 @@ const numericDrafts = reactive<Record<IntSettingFieldKey, number | string>>({
   failed_max_retries: 3,
   author_update_cooldown_hours: 23,
   default_task_timeout_sec: 1800,
-  epub_stale_days: 7,
 })
 
 const currentLikeTiers = computed(() => resolveLikeTiers(systemConfig.value))
@@ -1014,24 +1011,6 @@ const runtimeInfo = computed(() => systemConfig.value?.runtime_info ?? null)
               @focus="onFocus('default_task_timeout_sec')"
               @blur="void saveIntFieldOnBlur('default_task_timeout_sec')"
               @esc="revertAndBlur('default_task_timeout_sec', $event)"
-            />
-
-            <NumericSettingRow
-              v-model="numericDrafts.epub_stale_days"
-              label="EPUB 过期核验天数"
-              for-id="setting-epub-stale-days"
-              help="取值范围 1 ~ 90 天，check_epub 对账任务等待插图拉取落盘超过该天数仍未生成图片时才标记为无图终态"
-              help-label="EPUB 过期核验天数说明"
-              :min="NUMERIC_FIELD_SPECS.epub_stale_days.min"
-              :max="NUMERIC_FIELD_SPECS.epub_stale_days.max"
-              :saving="savingFields.epub_stale_days"
-              :saved="savedFields.epub_stale_days"
-              :has-error="Boolean(fieldErrors.epub_stale_days)"
-              input-test-id="input-epub-stale-days"
-              saved-test-id="saved-epub_stale_days"
-              @focus="onFocus('epub_stale_days')"
-              @blur="void saveIntFieldOnBlur('epub_stale_days')"
-              @esc="revertAndBlur('epub_stale_days', $event)"
             />
           </div>
         </SettingCard>

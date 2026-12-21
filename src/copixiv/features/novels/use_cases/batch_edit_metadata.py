@@ -56,10 +56,8 @@ from __future__ import annotations
 from typing import Any, TypedDict
 
 from copixiv.core.exceptions import ValidationError
-from copixiv.core.models import UNKNOWN_AUTHOR
 from copixiv.core.models import author_id as _author_id
 from copixiv.core.models import series_id as _series_id
-from copixiv.db.base import ensure_parent_rows
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
@@ -68,6 +66,7 @@ from copixiv.features.novels import field_policy
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.series.repo import SQLAlchemySeriesRepository
 from copixiv.features.series.service import lookup_series_profile
+from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.pixiv.client import PixivClient
 
 
@@ -156,81 +155,48 @@ async def batch_edit_metadata(
     values: dict[str, Any] = {}
     resolved_author: tuple[int, str] | None = None
     resolved_series: tuple[int, str] | None = None
-    backfill_unknown_author = False
 
     if isinstance(author_id, int):
-        if author_id < 0:
-            author_row = await read_transaction(
-                uow,
-                lambda tx: SQLAlchemyAuthorRepository(tx.session).get_by_id(author_id),
-            )
-            if author_row is None:
-                raise ValidationError("本地或外部作者不存在，请先从搜索结果中选择")
-            values["author_id"] = author_id
-            values["author_name"] = author_row.get("author_name")
-        else:
-            author_profile = await lookup_author_profile(
-                author_id,
-                uow=uow,
-                client=client,
-            )
-            values["author_id"] = author_id
-            values["author_name"] = author_profile.author_name
-            if author_profile.author_name:
-                resolved_author = (author_id, author_profile.author_name)
+        author_profile = await lookup_author_profile(
+            author_id,
+            uow=uow,
+            client=client,
+        )
+        if author_profile.source == "unknown":
+            raise ValidationError("作者不存在，请先从搜索结果中选择")
+        values["author_id"] = author_id
+        if author_profile.author_name:
+            resolved_author = (author_id, author_profile.author_name)
     elif author_id is None:
         values["author_id"] = None
-        backfill_unknown_author = True
 
     if isinstance(series_id, int):
-        if series_id < 0:
-            series_row = await read_transaction(
-                uow,
-                lambda tx: SQLAlchemySeriesRepository(tx.session).get_by_id(series_id),
-            )
-            if series_row is None:
-                raise ValidationError("本地或外部系列不存在，请先从搜索结果中选择")
-            values["series_id"] = series_id
-            values["series_name"] = series_row.get("series_name")
-        else:
-            series_profile = await lookup_series_profile(
-                series_id,
-                uow=uow,
-                client=client,
-            )
-            values["series_id"] = series_id
-            values["series_name"] = series_profile.series_name
-            if series_profile.series_name:
-                resolved_series = (series_id, series_profile.series_name)
+        series_profile = await lookup_series_profile(
+            series_id,
+            uow=uow,
+            client=client,
+        )
+        if series_profile.source == "unknown":
+            raise ValidationError("系列不存在，请先从搜索结果中选择")
+        values["series_id"] = series_id
+        if series_profile.series_name:
+            resolved_series = (series_id, series_profile.series_name)
     elif series_id is None:
         values["series_id"] = None
-        values["series_name"] = None
         values["series_index"] = None
 
     def _commit(tx: SqlUnitOfWork) -> int:
         write_repo = SQLAlchemyNovelRepository(tx.session)
         author_repo = SQLAlchemyAuthorRepository(tx.session)
         series_repo = SQLAlchemySeriesRepository(tx.session)
+        resolver = EntityResolver(tx.session)
 
-        if isinstance(author_id, int) and author_id < 0 and author_repo.get_by_id(author_id) is None:
-            raise ValidationError("本地或外部作者不存在，请先从搜索结果中选择")
-        if isinstance(series_id, int) and series_id < 0 and series_repo.get_by_id(series_id) is None:
-            raise ValidationError("本地或外部系列不存在，请先从搜索结果中选择")
-
-        ensure_parent_rows(
-            tx.session,
-            author_ids={author_id} if isinstance(author_id, int) else (),
-            series_ids={series_id} if isinstance(series_id, int) else (),
-        )
+        if isinstance(author_id, int):
+            resolver.ensure_author_id(author_id)
+        if isinstance(series_id, int):
+            resolver.ensure_series_id(series_id)
 
         affected = write_repo.update_metadata_many(applicable, values)
-
-        if backfill_unknown_author:
-            write_repo.update_metadata_many(
-                applicable,
-                {"author_name": UNKNOWN_AUTHOR},
-                only_where_null="author_name",
-            )
 
         if resolved_author is not None:
             author_repo.update_author_name(*resolved_author)

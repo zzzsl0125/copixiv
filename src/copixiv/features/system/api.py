@@ -14,7 +14,6 @@ from copixiv.core.settings import (
     DEFAULT_BROWSE_MIN_TEXT,
     DEFAULT_BROWSE_ORDER_BY,
     DEFAULT_BROWSE_PAGE_SIZE,
-    DEFAULT_EPUB_STALE_DAYS,
     DEFAULT_EXPORT_FORMAT,
     DEFAULT_EXPORT_RETENTION_HOURS,
     DEFAULT_FAILED_MAX_RETRIES,
@@ -44,8 +43,10 @@ from copixiv.features.system.service import (
 class SystemRuntimeInfo(BaseModel):
     """Read-only process and deployment environment facts shown in UI."""
 
+    data_dir: str
     download_dir: str
     backup_dir: str
+    exports_dir: str
     cron_timezone: str
     api_key_enabled: bool
     inheriting_proxy_sources: list[str] = Field(default_factory=list)
@@ -90,7 +91,6 @@ class SystemConfigResponse(BaseModel):
     failed_max_retries: int = DEFAULT_FAILED_MAX_RETRIES
     author_update_cooldown_hours: int = DEFAULT_AUTHOR_COOLDOWN_HOURS
     default_task_timeout_sec: int = DEFAULT_TASK_TIMEOUT_SEC
-    epub_stale_days: int = DEFAULT_EPUB_STALE_DAYS
     runtime_info: SystemRuntimeInfo
 
 
@@ -116,7 +116,6 @@ class SystemConfigUpdate(BaseModel):
     failed_max_retries: int | None = None
     author_update_cooldown_hours: int | None = None
     default_task_timeout_sec: int | None = None
-    epub_stale_days: int | None = None
 
 
 class TelegramTestRequest(BaseModel):
@@ -189,7 +188,6 @@ async def update_system_config_endpoint(
             failed_max_retries=data.failed_max_retries,
             author_update_cooldown_hours=data.author_update_cooldown_hours,
             default_task_timeout_sec=data.default_task_timeout_sec,
-            epub_stale_days=data.epub_stale_days,
         )
     finally:
         await http_manager.aclose_retired()

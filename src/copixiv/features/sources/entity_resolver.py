@@ -1,101 +1,189 @@
-"""Cross-source entity resolution and negative timeline coordinate allocation."""
+"""Cross-source entity resolution using v3 positive IDENTITY primary keys."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import select, update
 from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.orm import Session
 
 from copixiv.core.models import SOURCE_PIXIV
+from copixiv.db import delta as engine_delta
 from copixiv.db import models
-from copixiv.db.base import ensure_parent_rows
 
-# 坐标游标（迁移 0005 建的 ``novel_local_id_seq``，0006 改名并改为承载坐标）。
-COORD_SEQUENCE = "novel_local_coord_seq"
-ID_LOCK_KEY = "copixiv.library.local_novel_id"
-
-# 只在「库里还没有任何 pixiv 行」时使用（新装、先上传后抓取）：此时没有水位
-# 可参照，只能按时间线性外推作品号，否则本地书会被钉在 id 轴起点（2012 年），
-# 等第一次抓取落地就永远沉底。
-#
-# 校准值来自线上库（2026-09-18）：最新作品号 29,155,910 / create_time
-# 2026-09-17T15:00Z，近 90 天实测增速 8,509 号/天。
-SEED_ID = 29_155_910
-SEED_AT = datetime(2026, 9, 17, 15, 0, tzinfo=UTC)
-SEED_IDS_PER_DAY = 8509.0
+LOCAL_UPLOAD_LOCK_KEY = "copixiv.library.local_upload"
 
 
-def seed_coord(now: datetime | None = None) -> int:
-    """空轴兜底：把时刻线性外推成作品号坐标（恒 ≥ 1）。"""
-    now = now or datetime.now(UTC)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=UTC)
-    days = (now - SEED_AT).total_seconds() / 86400.0
-    return max(1, int(SEED_ID + days * SEED_IDS_PER_DAY))
-
-
-def pixiv_watermark(session: Session) -> int | None:
-    """已抓取的最大 pixiv 作品号；一行都没有时 ``None``。"""
-    return session.execute(
-        select(func.max(models.Novel.id)).where(models.Novel.source == SOURCE_PIXIV)
-    ).scalar()
-
-
-def lock_local_ids(session: Session) -> None:
-    """获取事务级咨询锁，串行化本地书的去重检查、发号与落库。"""
+def lock_local_uploads(session: Session) -> None:
+    """Acquire a transaction-scoped advisory lock serializing local upload dedup and inserts."""
     session.execute(
         sa_text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-        {"key": ID_LOCK_KEY},
+        {"key": LOCAL_UPLOAD_LOCK_KEY},
     )
-
-
-def next_local_id(session: Session, now: datetime | None = None, *, lock: bool = True) -> int:
-    """下一个外部/本地书 id（负数）。发号在写事务内进行（2 条 SQL）。
-
-    调用方若已在当前事务持有 :func:`lock_local_ids` 咨询锁，可传 ``lock=False``
-    省去重复加锁；独立调用时默认 ``lock=True``，确保并发 ``setval`` 不撞号。
-    """
-    if lock:
-        lock_local_ids(session)
-    watermark = pixiv_watermark(session)
-    floor = watermark + 1 if watermark is not None else seed_coord(now)
-    coord = int(
-        session.execute(
-            sa_text(
-                f"SELECT setval('{COORD_SEQUENCE}', GREATEST(nextval('{COORD_SEQUENCE}'), :floor), true)"
-            ),
-            {"floor": floor},
-        ).scalar_one()
-    )
-    return -coord
-
-
-next_external_novel_id = next_local_id
 
 
 class EntityResolver:
-    """Resolve ``(source, source_key)`` pairs into internal numeric entity IDs."""
+    """Resolve ``(source, source_key)`` pairs into internal positive numeric entity IDs."""
 
     def __init__(self, session: Session) -> None:
         self.session = session
 
-    def next_novel_id(self, *, lock: bool = True) -> int:
-        """Allocate the next monotonic negative timeline coordinate for a non-Pixiv novel."""
-        return next_external_novel_id(self.session, lock=lock)
+    def next_novel_id(self) -> int:
+        """Allocate the next positive IDENTITY id from ``novel.id``'s sequence."""
+        return int(
+            self.session.execute(
+                sa_text("SELECT nextval(pg_get_serial_sequence('novel', 'id'))")
+            ).scalar_one()
+        )
 
-    def ensure_pixiv_parents(
+    def sync_sequence(self, table: str, pk_col: str, min_next_val: int | None = None) -> None:
+        """Advance an identity column's sequence past any explicitly inserted PK."""
+        if min_next_val is not None:
+            self.session.execute(
+                sa_text(
+                    f"""
+                    SELECT setval(
+                        pg_get_serial_sequence('{table}', '{pk_col}'),
+                        GREATEST(
+                            COALESCE((SELECT MAX({pk_col}) FROM {table}), 0) + 1,
+                            :min_next_val
+                        ),
+                        false
+                    )
+                    """
+                ),
+                {"min_next_val": int(min_next_val)},
+            )
+            return
+        self.session.execute(
+            sa_text(
+                f"""
+                SELECT setval(
+                    pg_get_serial_sequence('{table}', '{pk_col}'),
+                    GREATEST(COALESCE((SELECT MAX({pk_col}) FROM {table}), 0), 0) + 1,
+                    false
+                )
+                """
+            )
+        )
+
+    def ensure_author_id(
         self,
+        author_id: int,
         *,
-        author_ids: Iterable[int | None] = (),
-        series_ids: Iterable[int | None] = (),
-    ) -> None:
-        """Idempotently ensure placeholder Pixiv author/series rows exist for FK safety."""
-        ensure_parent_rows(self.session, author_ids=author_ids, series_ids=series_ids)
+        source: str = SOURCE_PIXIV,
+        source_key: str | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Ensure an explicit positive ``author_id`` row exists without overwriting other sources."""
+        aid = int(author_id)
+        if aid <= 0:
+            raise ValueError(f"author_id must be positive, got {aid}")
+        existing = self.session.get(models.Author, aid)
+        if existing is not None:
+            if (
+                name
+                and (
+                    not existing.author_name
+                    or (
+                        existing.source == source
+                        and (source_key is None or existing.source_key == source_key)
+                    )
+                )
+                and existing.author_name != name
+            ):
+                existing.author_name = name
+                self.session.flush()
+                self._mark_author_novels_dirty(aid)
+            return aid
+
+        key = source_key if source_key is not None else str(aid)
+        inserted = self.session.execute(
+            postgresql_insert(models.Author)
+            .values(
+                author_id=aid,
+                author_name=name,
+                source=source,
+                source_key=key,
+            )
+            .on_conflict_do_nothing()
+            .returning(models.Author.author_id)
+        ).scalar_one_or_none()
+        if inserted is not None:
+            self.sync_sequence("author", "author_id", aid + 1)
+            return aid
+
+        # Another row already holds (source, source_key) — return that PK if present.
+        by_key = self.session.execute(
+            select(models.Author.author_id).where(
+                models.Author.source == source,
+                models.Author.source_key == key,
+            )
+        ).scalar_one_or_none()
+        return int(by_key) if by_key is not None else aid
+
+    def ensure_series_id(
+        self,
+        series_id: int,
+        *,
+        source: str = SOURCE_PIXIV,
+        source_key: str | None = None,
+        name: str | None = None,
+        author_id: int | None = None,
+        overwrite_author: bool = True,
+    ) -> int:
+        """Ensure an explicit positive ``series_id`` row exists without overwriting other sources."""
+        sid = int(series_id)
+        if sid <= 0:
+            raise ValueError(f"series_id must be positive, got {sid}")
+        existing = self.session.get(models.Series, sid)
+        if existing is not None:
+            changed = False
+            same_entity = existing.source == source and (
+                source_key is None or existing.source_key == source_key
+            )
+            if name and (not existing.series_name or same_entity) and existing.series_name != name:
+                existing.series_name = name
+                changed = True
+            if (
+                author_id is not None
+                and same_entity
+                and existing.author_id != author_id
+                and (overwrite_author or existing.author_id is None)
+            ):
+                existing.author_id = author_id
+                changed = True
+            if changed:
+                self.session.flush()
+                self._mark_series_novels_dirty(sid)
+            return sid
+
+        key = source_key if source_key is not None else str(sid)
+        inserted = self.session.execute(
+            postgresql_insert(models.Series)
+            .values(
+                series_id=sid,
+                series_name=name,
+                author_id=author_id,
+                source=source,
+                source_key=key,
+            )
+            .on_conflict_do_nothing()
+            .returning(models.Series.series_id)
+        ).scalar_one_or_none()
+        if inserted is not None:
+            self.sync_sequence("series", "series_id", sid + 1)
+            return sid
+
+        by_key = self.session.execute(
+            select(models.Series.series_id).where(
+                models.Series.source == source,
+                models.Series.source_key == key,
+            )
+        ).scalar_one_or_none()
+        return int(by_key) if by_key is not None else sid
 
     def resolve_author(
         self,
@@ -103,57 +191,64 @@ class EntityResolver:
         source_key: str,
         *,
         name: str | None = None,
+        preferred_id: int | None = None,
     ) -> int:
-        """Resolve ``(source, source_key)`` into an ``author_id``, creating or updating if needed."""
-        if source == SOURCE_PIXIV:
-            aid = int(source_key)
-            self.session.execute(
-                postgresql_insert(models.Author)
-                .values(
-                    author_id=aid,
-                    author_name=name,
-                    source=SOURCE_PIXIV,
-                    source_key=str(aid),
-                )
-                .on_conflict_do_nothing(index_elements=["author_id"])
-            )
-            if name:
-                self.session.execute(
-                    update(models.Author)
-                    .where(
-                        models.Author.author_id == aid,
-                        models.Author.author_name.is_distinct_from(name),
-                    )
-                    .values(author_name=name)
-                )
-            return aid
-
-        self.session.execute(
-            sa_text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-            {"key": f"author:{source}:{source_key}"},
-        )
-        existing = self.session.execute(
-            select(models.Author).where(
+        """Resolve ``(source, source_key)`` into a positive ``author_id`` safely."""
+        row = self.session.execute(
+            select(models.Author.author_id, models.Author.author_name).where(
                 models.Author.source == source,
                 models.Author.source_key == source_key,
             )
-        ).scalar_one_or_none()
-        if existing is not None:
-            if name and existing.author_name != name:
-                existing.author_name = name
-                self.session.flush()
-            return int(existing.author_id)
+        ).one_or_none()
+        if row is not None:
+            aid = int(row[0])
+            if name and row[1] != name:
+                self.session.execute(
+                    update(models.Author).where(models.Author.author_id == aid).values(author_name=name)
+                )
+                self._mark_author_novels_dirty(aid)
+            return aid
 
-        aid = -int(self.session.execute(sa_text("SELECT nextval('author_ext_id_seq')")).scalar_one())
-        self.session.add(
-            models.Author(
-                author_id=aid,
+        if preferred_id is None and source == SOURCE_PIXIV and source_key.isdigit() and int(source_key) > 0:
+            preferred_id = int(source_key)
+        if preferred_id is not None and int(preferred_id) > 0:
+            pid = int(preferred_id)
+            inserted = self.session.execute(
+                postgresql_insert(models.Author)
+                .values(
+                    author_id=pid,
+                    source=source,
+                    source_key=source_key,
+                    author_name=name,
+                )
+                .on_conflict_do_nothing()
+                .returning(models.Author.author_id)
+            ).scalar_one_or_none()
+            if inserted is not None:
+                self.sync_sequence("author", "author_id", pid + 1)
+                return pid
+
+        self.session.execute(
+            postgresql_insert(models.Author)
+            .values(
                 source=source,
                 source_key=source_key,
                 author_name=name,
             )
+            .on_conflict_do_nothing(index_elements=["source", "source_key"])
         )
-        self.session.flush()
+        existing_id, existing_name = self.session.execute(
+            select(models.Author.author_id, models.Author.author_name).where(
+                models.Author.source == source,
+                models.Author.source_key == source_key,
+            )
+        ).one()
+        aid = int(existing_id)
+        if name and existing_name != name:
+            self.session.execute(
+                update(models.Author).where(models.Author.author_id == aid).values(author_name=name)
+            )
+            self._mark_author_novels_dirty(aid)
         return aid
 
     def resolve_series(
@@ -163,83 +258,120 @@ class EntityResolver:
         *,
         name: str | None = None,
         author_id: int | None = None,
+        preferred_id: int | None = None,
+        overwrite_author: bool = True,
     ) -> int:
-        """Resolve ``(source, source_key)`` into a ``series_id``, creating or updating if needed."""
-        if source == SOURCE_PIXIV:
-            sid = int(source_key)
-            self.session.execute(
-                postgresql_insert(models.Series)
-                .values(
-                    series_id=sid,
-                    series_name=name,
-                    author_id=author_id,
-                    source=SOURCE_PIXIV,
-                    source_key=str(sid),
-                )
-                .on_conflict_do_nothing(index_elements=["series_id"])
-            )
-            updates: dict[str, Any] = {}
-            conditions = []
-            if name:
-                updates["series_name"] = name
-                conditions.append(models.Series.series_name.is_distinct_from(name))
-            if author_id is not None:
-                updates["author_id"] = author_id
-                conditions.append(models.Series.author_id.is_distinct_from(author_id))
-            if updates:
-                self.session.execute(
-                    update(models.Series)
-                    .where(models.Series.series_id == sid, or_(*conditions))
-                    .values(**updates)
-                )
-            return sid
-
-        self.session.execute(
-            sa_text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-            {"key": f"series:{source}:{source_key}"},
-        )
-        existing = self.session.execute(
-            select(models.Series).where(
+        """Resolve ``(source, source_key)`` into a positive ``series_id`` safely."""
+        row = self.session.execute(
+            select(
+                models.Series.series_id,
+                models.Series.series_name,
+                models.Series.author_id,
+            ).where(
                 models.Series.source == source,
                 models.Series.source_key == source_key,
             )
-        ).scalar_one_or_none()
-        if existing is not None:
-            changed = False
-            if name and existing.series_name != name:
-                existing.series_name = name
-                changed = True
-            if author_id is not None and existing.author_id != author_id:
-                existing.author_id = author_id
-                changed = True
-            if changed:
-                self.session.flush()
-            return int(existing.series_id)
+        ).one_or_none()
+        if row is not None:
+            sid = int(row[0])
+            updates: dict[str, Any] = {}
+            if name and row[1] != name:
+                updates["series_name"] = name
+            if author_id is not None and row[2] != author_id and (overwrite_author or row[2] is None):
+                updates["author_id"] = author_id
+            if updates:
+                self.session.execute(
+                    update(models.Series).where(models.Series.series_id == sid).values(**updates)
+                )
+                self._mark_series_novels_dirty(sid)
+            return sid
 
-        sid = -int(self.session.execute(sa_text("SELECT nextval('series_ext_id_seq')")).scalar_one())
-        self.session.add(
-            models.Series(
-                series_id=sid,
+        if preferred_id is None and source == SOURCE_PIXIV and source_key.isdigit() and int(source_key) > 0:
+            preferred_id = int(source_key)
+        if preferred_id is not None and int(preferred_id) > 0:
+            pid = int(preferred_id)
+            inserted = self.session.execute(
+                postgresql_insert(models.Series)
+                .values(
+                    series_id=pid,
+                    source=source,
+                    source_key=source_key,
+                    series_name=name,
+                    author_id=author_id,
+                )
+                .on_conflict_do_nothing()
+                .returning(models.Series.series_id)
+            ).scalar_one_or_none()
+            if inserted is not None:
+                self.sync_sequence("series", "series_id", pid + 1)
+                return pid
+
+        self.session.execute(
+            postgresql_insert(models.Series)
+            .values(
                 source=source,
                 source_key=source_key,
                 series_name=name,
                 author_id=author_id,
             )
+            .on_conflict_do_nothing(index_elements=["source", "source_key"])
         )
-        self.session.flush()
+        existing_id, existing_name, existing_author_id = self.session.execute(
+            select(
+                models.Series.series_id,
+                models.Series.series_name,
+                models.Series.author_id,
+            ).where(
+                models.Series.source == source,
+                models.Series.source_key == source_key,
+            )
+        ).one()
+        sid = int(existing_id)
+        updates = {}
+        if name and existing_name != name:
+            updates["series_name"] = name
+        if (
+            author_id is not None
+            and existing_author_id != author_id
+            and (overwrite_author or existing_author_id is None)
+        ):
+            updates["author_id"] = author_id
+        if updates:
+            self.session.execute(
+                update(models.Series).where(models.Series.series_id == sid).values(**updates)
+            )
+            self._mark_series_novels_dirty(sid)
         return sid
+
+    def _mark_author_novels_dirty(self, author_id: int) -> None:
+        nids = (
+            self.session.execute(select(models.Novel.id).where(models.Novel.author_id == author_id))
+            .scalars()
+            .all()
+        )
+        if nids:
+            engine_delta.record_novel_upserts(self.session, [int(nid) for nid in nids])
+        sids = (
+            self.session.execute(select(models.Series.series_id).where(models.Series.author_id == author_id))
+            .scalars()
+            .all()
+        )
+        if sids:
+            engine_delta.record_series_dirty(self.session, [int(sid) for sid in sids])
+
+    def _mark_series_novels_dirty(self, series_id: int) -> None:
+        nids = (
+            self.session.execute(select(models.Novel.id).where(models.Novel.series_id == series_id))
+            .scalars()
+            .all()
+        )
+        if nids:
+            engine_delta.record_novel_upserts(self.session, [int(nid) for nid in nids])
+        engine_delta.record_series_dirty(self.session, [series_id])
 
 
 __all__ = [
-    "COORD_SEQUENCE",
-    "ID_LOCK_KEY",
-    "SEED_AT",
-    "SEED_ID",
-    "SEED_IDS_PER_DAY",
     "EntityResolver",
-    "lock_local_ids",
-    "next_external_novel_id",
-    "next_local_id",
-    "pixiv_watermark",
-    "seed_coord",
+    "LOCAL_UPLOAD_LOCK_KEY",
+    "lock_local_uploads",
 ]

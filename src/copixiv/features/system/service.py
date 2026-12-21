@@ -185,11 +185,6 @@ def resolve_default_task_timeout_sec(session: Session) -> int:
     return _resolve_int_setting(session, "default_task_timeout_sec")
 
 
-def resolve_epub_stale_days(session: Session) -> int:
-    """Return stale grace days before ``check_epub`` marks missing-image novels as ``NO_IMAGES``."""
-    return _resolve_int_setting(session, "epub_stale_days")
-
-
 def resolve_effective_global_proxy(session: Session, app_config: AppConfig) -> str:
     """Return effective global proxy URL (DB override > config.yaml)."""
     values = SQLAlchemySettingRepository(session).get_values((GLOBAL_PROXY_SETTING_KEY,))
@@ -246,8 +241,10 @@ def build_system_config_response(
         "like_filter_tiers": [{"value": t.value, "color": t.color} for t in like_tiers],
         "text_filter_tiers": list(text_tiers),
         "runtime_info": {
-            "download_dir": app_config.path.download or "download",
-            "backup_dir": app_config.backup.dir or "backups",
+            "data_dir": app_config.data_dir,
+            "download_dir": app_config.download_dir,
+            "backup_dir": app_config.backup_dir,
+            "exports_dir": app_config.exports_dir,
             "cron_timezone": timezone_display_name(resolve_local_timezone()),
             "api_key_enabled": bool(app_config.security.api_key),
             "inheriting_proxy_sources": inheriting,
@@ -297,7 +294,6 @@ def update_system_config(
     failed_max_retries: int | None = None,
     author_update_cooldown_hours: int | None = None,
     default_task_timeout_sec: int | None = None,
-    epub_stale_days: int | None = None,
 ) -> dict[str, Any]:
     """Validate, persist, hot-reload runtime subsystems, and return updated system config."""
     validated_proxy = validate_global_proxy_url(global_proxy_url) if global_proxy_url is not None else None
@@ -324,7 +320,6 @@ def update_system_config(
         "failed_max_retries": failed_max_retries,
         "author_update_cooldown_hours": author_update_cooldown_hours,
         "default_task_timeout_sec": default_task_timeout_sec,
-        "epub_stale_days": epub_stale_days,
     }
     validated_int_pairs: list[tuple[str, int]] = [
         (INT_SETTING_SPECS_BY_FIELD[field].key, validate_int_setting(field, val))
@@ -451,7 +446,6 @@ __all__ = [
     "resolve_effective_export_format",
     "resolve_effective_global_proxy",
     "resolve_effective_telegram",
-    "resolve_epub_stale_days",
     "resolve_export_retention_hours",
     "resolve_failed_max_retries",
     "resolve_search_history_limit",

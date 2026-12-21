@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import io
 import zipfile
+from datetime import UTC, datetime
 from pathlib import Path
-
-from copixiv.core.models import EpubStatus
 
 
 def make_minimal_epub(
@@ -88,29 +87,38 @@ def write_epub_zip(path: Path, *, xhtml_body: str, with_image: bool) -> None:
 
 
 def make_local_novel(
-    novel_id: int = -1,
+    novel_id: int = 1,
     *,
     title: str = "Local Book",
     author_id: int | None = 1,
-    author_name: str | None = "Author",
     path: str | None = None,
     source_key: str | None = None,
-    has_epub: int = EpubStatus.NO_IMAGES,
+    has_epub: bool = False,
+    file_missing: bool = False,
     **kwargs,
 ):
     """Build a ``models.Novel`` ORM row representing a locally uploaded book."""
     from copixiv.db import models
 
+    likes = kwargs.pop("likes", kwargs.pop("like", 0))
+    views = kwargs.pop("views", kwargs.pop("view", 0))
+    char_count = kwargs.pop("char_count", kwargs.pop("text", 100))
+    create_time = kwargs.pop("create_time", datetime.now(UTC))
+    kwargs.pop("author_name", None)
+    kwargs.pop("series_name", None)
+    kwargs.pop("caption", None)
+
     return models.Novel(
         id=novel_id,
         title=title,
         author_id=author_id,
-        author_name=author_name,
-        path=path or f"download/local/{title}_{novel_id}.txt",
-        like=kwargs.pop("like", 0),
-        view=kwargs.pop("view", 0),
-        text=kwargs.pop("text", 100),
-        has_epub=has_epub,
+        path=path or f"./runtime/download/local/{novel_id // 10_000:04d}/{title}_{novel_id}.txt",
+        likes=likes,
+        views=views,
+        char_count=char_count,
+        create_time=create_time,
+        has_epub=bool(has_epub),
+        file_missing=bool(file_missing),
         tags=kwargs.pop("tags", []),
         source="local",
         source_key=source_key or f"sha_local_{abs(novel_id)}",
@@ -129,6 +137,7 @@ def make_test_app(
     from copixiv.config import AppConfig, BackupConfig, PathConfig, SecurityConfig
 
     cfg = AppConfig(
+        data_dir=str(tmp_path),
         path=PathConfig(download=str(tmp_path / "download")),
         backup=BackupConfig(dir=str(tmp_path / "backups")),
         security=SecurityConfig(api_key=api_key, allowed_hosts=["localhost"]),

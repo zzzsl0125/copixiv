@@ -16,7 +16,7 @@ from tests.conftest import FakePixivClient
 from tests.factories import make_local_novel, make_test_app
 
 from copixiv.core.draft import build_novel
-from copixiv.core.models import SOURCE_ESJ, SOURCE_LOCAL, SOURCE_PIXIV, EpubStatus
+from copixiv.core.models import SOURCE_ESJ, SOURCE_LOCAL, SOURCE_PIXIV
 from copixiv.core.naming import build_path
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
@@ -92,8 +92,10 @@ def _seed_series_fixture(committed_session_factory, download_dir: Path) -> dict[
         p.write_text(txt, encoding="utf-8")
 
     # Give chapter 1 a cover and image so series EPUB embeds c0001_1.jpg
-    _write_png(p_ch1.parent / "901_c_cover.png")
-    _write_png(p_ch1.parent / "901_u_1.png")
+    ch1_cover = download_dir / "_tmp" / "901_c_cover.png"
+    ch1_img = download_dir / "_tmp" / "901_u_1.png"
+    _write_png(ch1_cover)
+    _write_png(ch1_img)
 
     draft_ch1 = build_novel(
         id=901,
@@ -103,17 +105,27 @@ def _seed_series_fixture(committed_session_factory, download_dir: Path) -> dict[
         series_id=900,
         series_name="魔法物语",
         series_index=1,
-        text=1000,
-        like=50,
-        view=200,
+        char_count=1000,
+        likes=50,
+        views=200,
         create_time=t1,
         tags=["奇幻", "序"],
         download_dir=str(download_dir),
     )
     from dataclasses import replace
 
-    draft_ch1 = replace(draft_ch1, path=str(p_ch1), has_epub=EpubStatus.DONE)
-    assert EpubBuilder().create_epub(draft_ch1, allow_missing_images=True).written is True
+    draft_ch1 = replace(draft_ch1, path=str(p_ch1), has_epub=True, file_missing=False)
+    assert (
+        EpubBuilder()
+        .create_epub(
+            draft_ch1,
+            cover_path=ch1_cover,
+            image_map={"1": ch1_img},
+            allow_missing_images=True,
+        )
+        .written
+        is True
+    )
 
     draft_ch2 = replace(
         build_novel(
@@ -124,15 +136,16 @@ def _seed_series_fixture(committed_session_factory, download_dir: Path) -> dict[
             series_id=900,
             series_name="魔法物语",
             series_index=2,
-            text=2000,
-            like=800,
-            view=9000,
+            char_count=2000,
+            likes=800,
+            views=9000,
             create_time=t2,
             tags=["主线"],
             download_dir=str(download_dir),
         ),
         path=str(p_ch2),
-        has_epub=EpubStatus.NO_IMAGES,
+        has_epub=False,
+        file_missing=False,
     )
     draft_ch3 = replace(
         build_novel(
@@ -143,15 +156,16 @@ def _seed_series_fixture(committed_session_factory, download_dir: Path) -> dict[
             series_id=900,
             series_name="魔法物语",
             series_index=None,
-            text=500,
-            like=120,
-            view=400,
+            char_count=500,
+            likes=120,
+            views=400,
             create_time=t3,
             tags=["奇幻", "番外"],
             download_dir=str(download_dir),
         ),
         path=str(p_ch3),
-        has_epub=EpubStatus.PENDING,
+        has_epub=False,
+        file_missing=False,
     )
     draft_solo = replace(
         build_novel(
@@ -159,15 +173,16 @@ def _seed_series_fixture(committed_session_factory, download_dir: Path) -> dict[
             title="独立短篇",
             author_id=88,
             author_name="短篇作者",
-            text=300,
-            like=30,
-            view=100,
+            char_count=300,
+            likes=30,
+            views=100,
             create_time=t1,
             tags=["日常"],
             download_dir=str(download_dir),
         ),
         path=str(p_solo),
-        has_epub=EpubStatus.NO_IMAGES,
+        has_epub=False,
+        file_missing=False,
     )
 
     uow = SqlUnitOfWork(committed_session_factory)
@@ -177,25 +192,23 @@ def _seed_series_fixture(committed_session_factory, download_dir: Path) -> dict[
         local_sid = resolver.resolve_series(SOURCE_LOCAL, "local_ser", name="本地系列书", author_id=local_aid)
         p_l1 = Path(
             build_path(
-                -11,
+                11,
                 "本地一",
                 str(download_dir),
                 source=SOURCE_LOCAL,
                 series_id=local_sid,
                 series_name="本地系列书",
-                series_key="local_ser",
                 series_index=1,
             )
         )
         p_l2 = Path(
             build_path(
-                -12,
+                12,
                 "本地二",
                 str(download_dir),
                 source=SOURCE_LOCAL,
                 series_id=local_sid,
                 series_name="本地系列书",
-                series_key="local_ser",
                 series_index=2,
             )
         )
@@ -215,61 +228,55 @@ def _seed_series_fixture(committed_session_factory, download_dir: Path) -> dict[
         uow.session.add_all(
             [
                 make_local_novel(
-                    -11,
+                    11,
                     title="本地一",
                     author_id=local_aid,
-                    author_name="本地作者",
                     series_id=local_sid,
-                    series_name="本地系列书",
                     series_index=1,
                     path=str(p_l1),
-                    like=10,
-                    view=20,
-                    text=100,
+                    likes=10,
+                    views=20,
+                    char_count=100,
                     tags=["本土"],
                 ),
                 make_local_novel(
-                    -12,
+                    12,
                     title="本地二",
                     author_id=local_aid,
-                    author_name="本地作者",
                     series_id=local_sid,
-                    series_name="本地系列书",
                     series_index=2,
                     path=str(p_l2),
-                    like=25,
-                    view=50,
-                    text=200,
+                    likes=25,
+                    views=50,
+                    char_count=200,
                     tags=["日常"],
                 ),
             ]
         )
         uow.session.flush()
-        engine_delta.record_novel_upserts(uow.session, [-11, -12])
+        engine_delta.record_novel_upserts(uow.session, [11, 12])
 
         esj_aid = resolver.resolve_author(SOURCE_ESJ, "uid:500", name="ESJ作者")
         esj_sid = resolver.resolve_series(SOURCE_ESJ, "500", name="ESJ奇幻录", author_id=esj_aid)
         p_e1 = Path(
             build_path(
-                -21,
+                21,
                 "ESJ第一章",
                 str(download_dir),
                 source=SOURCE_ESJ,
                 series_id=esj_sid,
                 series_name="ESJ奇幻录",
-                series_key="500",
                 series_index=1,
             )
         )
         p_e2 = Path(
             build_path(
-                -22,
+                22,
                 "ESJ第二章",
                 str(download_dir),
                 source=SOURCE_ESJ,
                 series_id=esj_sid,
                 series_name="ESJ奇幻录",
-                series_key="500",
                 series_index=2,
             )
         )
@@ -279,35 +286,35 @@ def _seed_series_fixture(committed_session_factory, download_dir: Path) -> dict[
         uow.session.add_all(
             [
                 models.Novel(
-                    id=-21,
+                    id=21,
                     title="ESJ第一章",
                     author_id=esj_aid,
-                    author_name="ESJ作者",
                     series_id=esj_sid,
-                    series_name="ESJ奇幻录",
                     series_index=1,
                     path=str(p_e1),
-                    like=40,
-                    view=400,
-                    text=600,
-                    has_epub=EpubStatus.NO_IMAGES,
+                    likes=40,
+                    views=400,
+                    char_count=600,
+                    has_epub=False,
+                    file_missing=False,
+                    create_time=t1,
                     tags=["异世界"],
                     source=SOURCE_ESJ,
                     source_key="500/21",
                 ),
                 models.Novel(
-                    id=-22,
+                    id=22,
                     title="ESJ第二章",
                     author_id=esj_aid,
-                    author_name="ESJ作者",
                     series_id=esj_sid,
-                    series_name="ESJ奇幻录",
                     series_index=2,
                     path=str(p_e2),
-                    like=80,
-                    view=900,
-                    text=900,
-                    has_epub=EpubStatus.NO_IMAGES,
+                    likes=80,
+                    views=900,
+                    char_count=900,
+                    has_epub=False,
+                    file_missing=False,
+                    create_time=t2,
                     tags=["魔法"],
                     source=SOURCE_ESJ,
                     source_key="500/22",
@@ -315,7 +322,7 @@ def _seed_series_fixture(committed_session_factory, download_dir: Path) -> dict[
             ]
         )
         uow.session.flush()
-        engine_delta.record_novel_upserts(uow.session, [-21, -22])
+        engine_delta.record_novel_upserts(uow.session, [21, 22])
 
     return {
         "local_sid": local_sid,
@@ -342,9 +349,9 @@ def test_series_folding_drilldown_id_redirect_and_actions(
         default_list = client.get("/api/novels", params={"order_by": "id", "order_direction": "DESC"})
         assert default_list.status_code == 200
         default_by_id = {n["id"]: n for n in default_list.json()["novels"]}
-        assert set(default_by_id) == {903, 902, 901, 100, -11, -12, -22}
+        assert set(default_by_id) == {903, 902, 901, 100, 11, 12, 22}
 
-        esj_card = default_by_id[-22]
+        esj_card = default_by_id[22]
         assert esj_card["is_series"] is True
         assert esj_card["chapter_count"] == 2
         assert esj_card["title"] == "ESJ奇幻录"
@@ -354,17 +361,17 @@ def test_series_folding_drilldown_id_redirect_and_actions(
             assert default_by_id[pid]["is_series"] is False
             assert default_by_id[pid]["chapter_count"] == 1
             assert default_by_id[pid]["external_url"] == f"https://www.pixiv.net/novel/show.php?id={pid}"
-        for lid in (-11, -12):
+        for lid in (11, 12):
             assert default_by_id[lid]["is_series"] is False
             assert default_by_id[lid]["chapter_count"] == 1
             assert default_by_id[lid]["external_url"] is None
 
-        # Searching id:901 returns unfolded chapter directly; id:-21 redirects to folded ESJ card -22
+        # Searching id:901 returns unfolded chapter directly; id:21 redirects to folded ESJ card 22
         direct_901 = client.get("/api/novels", params={"keyword": "id:901;"})
         assert [n["id"] for n in direct_901.json()["novels"]] == [901]
         assert direct_901.json()["novels"][0]["is_series"] is False
-        esj_redirect = client.get("/api/novels", params={"keyword": "id:-21;"})
-        assert [n["id"] for n in esj_redirect.json()["novels"]] == [-22]
+        esj_redirect = client.get("/api/novels", params={"keyword": "id:21;"})
+        assert [n["id"] for n in esj_redirect.json()["novels"]] == [22]
         assert esj_redirect.json()["novels"][0]["is_series"] is True
 
         # 1b. Non-folding config change must NOT rebuild the Rust query engine
@@ -397,14 +404,14 @@ def test_series_folding_drilldown_id_redirect_and_actions(
             "/api/novels",
             params={"keyword": "source:esj;", "order_by": "id", "order_direction": "ASC"},
         ).json()["novels"]
-        assert [c["id"] for c in esj_chapters] == [-21, -22]
+        assert [c["id"] for c in esj_chapters] == [21, 22]
         assert all(c["is_series"] is False and c["chapter_count"] == 1 for c in esj_chapters)
         assert esj_chapters[0]["external_url"] == "https://www.esjzone.cc/forum/500/21.html"
         assert (
             client.put("/api/sources/esj/config", json={"config": {"fold_series": True}}).status_code == 200
         )
 
-        # 1c. Enable fold_series=True on pixiv & local -> 4 folded books (903, 100, -12, -22)
+        # 1c. Enable fold_series=True on pixiv & local -> 4 folded books (903, 100, 12, 22)
         assert (
             client.put("/api/sources/pixiv/config", json={"config": {"fold_series": True}}).status_code == 200
         )
@@ -419,7 +426,7 @@ def test_series_folding_drilldown_id_redirect_and_actions(
         list_res = client.get("/api/novels", params={"order_by": "id", "order_direction": "DESC"})
         assert list_res.status_code == 200
         by_id = {n["id"]: n for n in list_res.json()["novels"]}
-        assert set(by_id) == {903, 100, -12, -22}
+        assert set(by_id) == {903, 100, 12, 22}
 
         pixiv_card = by_id[903]
         assert pixiv_card["title"] == "魔法物语"
@@ -428,7 +435,8 @@ def test_series_folding_drilldown_id_redirect_and_actions(
         assert pixiv_card["like"] == 800  # peak across chapters (50, 800, 120)
         assert pixiv_card["view"] == 9000  # peak
         assert pixiv_card["text"] == 3500  # sum (1000 + 2000 + 500)
-        assert pixiv_card["has_epub"] == EpubStatus.DONE
+        assert pixiv_card["has_epub"] is True
+        assert pixiv_card["file_missing"] is False
         assert pixiv_card["is_favourite"] is True
         assert pixiv_card["tags"] == ["主线", "奇幻", "序", "番外"]
         assert pixiv_card["external_url"] == "https://www.pixiv.net/novel/series/900"
@@ -438,7 +446,7 @@ def test_series_folding_drilldown_id_redirect_and_actions(
         assert solo_card["chapter_count"] == 1
         assert solo_card["external_url"] == "https://www.pixiv.net/novel/show.php?id=100"
 
-        local_card = by_id[-12]
+        local_card = by_id[12]
         assert local_card["is_series"] is True
         assert local_card["chapter_count"] == 2
         assert local_card["like"] == 25
@@ -567,7 +575,7 @@ def test_series_folding_drilldown_id_redirect_and_actions(
             "/api/novels",
             params={"keyword": "source:local;", "order_by": "id", "order_direction": "ASC"},
         ).json()["novels"]
-        assert [c["id"] for c in local_unfolded] == [-11, -12]
+        assert [c["id"] for c in local_unfolded] == [11, 12]
         assert all(c["is_series"] is False and c["chapter_count"] == 1 for c in local_unfolded)
 
 
@@ -579,14 +587,15 @@ def test_batch_expand_series_and_merge_export_zip(
     _seed_series_fixture(committed_session_factory, download_dir)
 
     app = make_test_app(committed_session_factory, tmp_path)
+    exports_dir = Path(app.state.config.exports_dir)
     with TestClient(app, base_url="http://localhost") as client:
         # 1. Default mixed-source mode (pixiv=False, local=False, esj=True):
-        #    expand_series=True expands ONLY folded ESJ (-22 -> -21,-22), NOT unfolded Pixiv (901 -> 901 only)
+        #    expand_series=True expands ONLY folded ESJ (22 -> 21,22), NOT unfolded Pixiv (901 -> 901 only)
         mixed_tag_res = client.post(
             "/api/novels/batch",
             json={
                 "operation": "add_tags",
-                "scope": {"novel_ids": [901, -22]},
+                "scope": {"novel_ids": [901, 22]},
                 "tags": ["混源批量标签"],
                 "expand_series": True,
             },
@@ -598,21 +607,21 @@ def test_batch_expand_series_and_merge_export_zip(
                 int(nid): list(tags or [])
                 for nid, tags in s.execute(
                     select(models.Novel.id, models.Novel.tags).where(
-                        models.Novel.id.in_([901, 902, 903, -21, -22])
+                        models.Novel.id.in_([901, 902, 903, 21, 22])
                     )
                 ).all()
             }
             assert "混源批量标签" in tags_by_id[901]
             assert "混源批量标签" not in tags_by_id[902]
             assert "混源批量标签" not in tags_by_id[903]
-            assert "混源批量标签" in tags_by_id[-21]
-            assert "混源批量标签" in tags_by_id[-22]
+            assert "混源批量标签" in tags_by_id[21]
+            assert "混源批量标签" in tags_by_id[22]
 
-        # Local is unfolded by default -> batch-metadata expand_series=True only counts selected -11
+        # Local is unfolded by default -> batch-metadata expand_series=True only counts selected 11
         local_meta_preview = client.post(
             "/api/novels/batch-metadata",
             json={
-                "scope": {"novel_ids": [-11]},
+                "scope": {"novel_ids": [11]},
                 "author_id": None,
                 "apply": False,
                 "expand_series": True,
@@ -632,22 +641,23 @@ def test_batch_expand_series_and_merge_export_zip(
 
         prev_esj = client.post(
             "/api/novels/batch-export/preview",
-            json={"novel_ids": [-22], "format_mode": "prefer_epub", "merge_series": True},
+            json={"novel_ids": [22], "format_mode": "prefer_epub", "merge_series": True},
         )
         assert prev_esj.status_code == 200
-        assert prev_esj.json()["path"] == "ESJ作者/ESJ奇幻录_-22.txt"
+        assert prev_esj.json()["path"] == "ESJ作者/ESJ奇幻录_22.txt"
 
-        # Mixed-source batch_export merges ESJ (-22) while exporting unfolded Pixiv chapter (901) individually
+        # Mixed-source batch_export merges ESJ (22) while exporting unfolded Pixiv chapter (901) individually
         mixed_ctx = TaskContext(
             uow=SqlUnitOfWork(committed_session_factory),
             file_storage=app.state.file_storage,
+            exports_dir=str(exports_dir),
             source_service=app.state.source_service,
             task_id=54,
         )
         mixed_export = asyncio.run(
             batch_export(
                 BatchExportArgs(
-                    novel_ids=[901, -22],
+                    novel_ids=[901, 22],
                     format_mode="prefer_epub",
                     merge_series=True,
                 ),
@@ -655,22 +665,22 @@ def test_batch_expand_series_and_merge_export_zip(
             )
         )
         assert "共 2 篇" in mixed_export.summary
-        mixed_zip = download_dir / "batch_export_54.zip"
+        mixed_zip = exports_dir / "batch_export_54.zip"
         assert mixed_zip.is_file()
         with zipfile.ZipFile(mixed_zip) as zf:
             names = set(zf.namelist())
             assert "魔法作者/魔法物语/#1_序章_901.epub" in names
-            assert "ESJ作者/ESJ奇幻录_-22.txt" in names
-            esj_text = zf.read("ESJ作者/ESJ奇幻录_-22.txt").decode("utf-8")
+            assert "ESJ作者/ESJ奇幻录_22.txt" in names
+            esj_text = zf.read("ESJ作者/ESJ奇幻录_22.txt").decode("utf-8")
             assert "ESJ第一章正文。" in esj_text
             assert "ESJ第二章正文。" in esj_text
 
-        # Expand series delete under default mode deletes ONLY 901 (siblings 902/903 survive!) + all ESJ (-21,-22)
+        # Expand series delete under default mode deletes ONLY 901 (siblings 902/903 survive!) + all ESJ (21,22)
         mixed_del = client.post(
             "/api/novels/batch",
             json={
                 "operation": "delete",
-                "scope": {"novel_ids": [901, -22]},
+                "scope": {"novel_ids": [901, 22]},
                 "expand_series": True,
             },
         )
@@ -707,6 +717,7 @@ def test_batch_expand_series_and_merge_export_zip(
         ctx = TaskContext(
             uow=SqlUnitOfWork(committed_session_factory),
             file_storage=app.state.file_storage,
+            exports_dir=str(exports_dir),
             source_service=app.state.source_service,
             task_id=55,
         )
@@ -721,7 +732,7 @@ def test_batch_expand_series_and_merge_export_zip(
             )
         )
         assert "共 2 篇" in export_res.summary
-        out_zip = download_dir / "batch_export_55.zip"
+        out_zip = exports_dir / "batch_export_55.zip"
         assert out_zip.is_file()
         with zipfile.ZipFile(out_zip) as zf:
             names = set(zf.namelist())
@@ -739,4 +750,4 @@ def test_batch_expand_series_and_merge_export_zip(
         )
         assert del_res.status_code == 200
         assert del_res.json() == {"matched": 2, "affected": 2}
-        assert client.get("/api/novels/count").json()["total"] == 3  # solo 100 + unfolded local (-11, -12)
+        assert client.get("/api/novels/count").json()["total"] == 3  # solo 100 + unfolded local (11, 12)

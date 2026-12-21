@@ -16,7 +16,6 @@ from sqlalchemy import select
 
 from copixiv.core.draft import NovelDraft, build_novel
 from copixiv.core.exceptions import NotFoundError, SourceChallengeError, ValidationError
-from copixiv.core.models import EpubStatus
 from copixiv.core.sources import (
     ExternalBookOutline,
     ExternalChapter,
@@ -34,7 +33,7 @@ from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.failures.repo import FailedNovelRepository
 from copixiv.features.novels.ingest.pipeline import IngestOutcome
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
-from copixiv.features.sources.entity_resolver import EntityResolver, lock_local_ids
+from copixiv.features.sources.entity_resolver import EntityResolver, lock_local_uploads
 from copixiv.features.system.service import resolve_failed_max_retries
 from copixiv.features.tags.resolver import TagAliasResolver
 from copixiv.log import logger
@@ -707,18 +706,15 @@ class BookChapterIngestor:
 
         def _read_target(
             uw: SqlUnitOfWork,
-        ) -> (
-            tuple[str, str | None, str | None, int | None, str | None, int | None, str | None, list[str]]
-            | None
-        ):
+        ) -> tuple[str, str | None, str | None, int | None, str | None, int | None, list[str]] | None:
             row = uw.session.get(models.Novel, novel_id)
             if row is None:
                 return None
-            series_key: str | None = None
+            series_name: str | None = None
             sibling_paths: list[str] = []
             if row.series_id is not None:
-                series_key = uw.session.execute(
-                    select(models.Series.source_key).where(models.Series.series_id == row.series_id)
+                series_name = uw.session.execute(
+                    select(models.Series.series_name).where(models.Series.series_id == row.series_id)
                 ).scalar_one_or_none()
                 sibling_paths = [
                     p
@@ -737,9 +733,8 @@ class BookChapterIngestor:
                 row.source_key,
                 row.path,
                 row.series_id,
-                row.series_name,
+                series_name,
                 row.series_index,
-                series_key,
                 sibling_paths,
             )
 
@@ -754,7 +749,6 @@ class BookChapterIngestor:
             existing_series_id,
             existing_series_name,
             existing_series_index,
-            existing_series_key,
             sibling_paths,
         ) = target
         plugin = self._require_plugin(novel_source, capability=SourceCapability.SYNC_NOVEL)
@@ -787,7 +781,6 @@ class BookChapterIngestor:
                 source=novel_source,
                 series_id=existing_series_id,
                 series_name=existing_series_name,
-                series_key=existing_series_key,
                 series_index=(
                     chapter.series_index if chapter.series_index is not None else existing_series_index
                 ),
@@ -802,17 +795,14 @@ class BookChapterIngestor:
 
             resolver = EntityResolver(session)
             author_id = novel_row.author_id
-            author_name = novel_row.author_name
             if chapter.author is not None:
                 author_id = resolver.resolve_author(
                     novel_source,
                     chapter.author.source_key,
                     name=chapter.author.name,
                 )
-                author_name = chapter.author.name
 
             series_id = novel_row.series_id
-            series_name = novel_row.series_name
             if novel_row.series_id is not None:
                 series_row = session.get(models.Series, novel_row.series_id)
                 if series_row is not None:
@@ -822,36 +812,32 @@ class BookChapterIngestor:
                         name=series_row.series_name,
                         author_id=author_id,
                     )
-                    series_name = series_row.series_name
             elif "/" in source_key:
                 book_key = source_key.split("/", 1)[0].strip()
                 if book_key:
                     series_id = resolver.resolve_series(
                         novel_source,
                         book_key,
-                        name=novel_row.series_name,
+                        name=None,
                         author_id=author_id,
                     )
-                    series_name = novel_row.series_name
 
             if chapter.title:
                 novel_row.title = chapter.title
             if author_id is not None:
                 novel_row.author_id = author_id
-            if author_name is not None:
-                novel_row.author_name = author_name
             if series_id is not None:
                 novel_row.series_id = series_id
-            if series_name is not None:
-                novel_row.series_name = series_name
             if chapter.series_index is not None:
                 novel_row.series_index = chapter.series_index
-            novel_row.like = int(chapter.like)
-            novel_row.view = int(chapter.view)
+            novel_row.likes = int(chapter.like)
+            novel_row.views = int(chapter.view)
             if chapter.create_time is not None:
-                novel_row.create_time = _normalize_utc_datetime(chapter.create_time)
+                normalized_ct = _normalize_utc_datetime(chapter.create_time)
+                if normalized_ct is not None:
+                    novel_row.create_time = normalized_ct
             if chapter.content:
-                novel_row.text = len(chapter.content)
+                novel_row.char_count = len(chapter.content)
                 if saved_path is not None and (not novel_row.path or anchor is None):
                     novel_row.path = str(saved_path)
 
@@ -1227,13 +1213,13 @@ class BookChapterIngestor:
 
         done_ids = [nid for nid, out in outcomes.items() if out == "done"]
         no_images_ids = [nid for nid, out in outcomes.items() if out == "no_images"]
-        draft_by_id = {d.id: d for d in drafts}
+        draft_by_id = {d.id: d for d in drafts if d.id is not None}
         for nid, out in outcomes.items():
             if out == "skipped":
                 draft_obj = draft_by_id.get(nid)
                 if (
                     draft_obj is not None
-                    and draft_obj.has_epub == EpubStatus.PENDING
+                    and draft_obj.has_epub is False
                     and not draft_obj.images
                     and not has_image_placeholders(draft_obj.content)
                 ):
@@ -1249,11 +1235,11 @@ class BookChapterIngestor:
             def _apply_asset_statuses(tx: SqlUnitOfWork) -> None:
                 novel_repo = SQLAlchemyNovelRepository(tx.session)
                 if done_ids:
-                    novel_repo.update_has_epub_status(done_ids, EpubStatus.DONE)
-                if no_images_ids:
-                    novel_repo.update_has_epub_status(no_images_ids, EpubStatus.NO_IMAGES)
+                    novel_repo.update_epub_flags(done_ids, has_epub=True, file_missing=False)
+                false_ids = list(dict.fromkeys([*no_images_ids, *failed_asset_map.keys()]))
+                if false_ids:
+                    novel_repo.update_epub_flags(false_ids, has_epub=False)
                 if failed_asset_map:
-                    novel_repo.update_has_epub_status(list(failed_asset_map), EpubStatus.PENDING)
                     failed_repo = FailedNovelRepository(tx.session)
                     for nid, reason in failed_asset_map.items():
                         d = draft_by_id.get(nid)
@@ -1367,7 +1353,7 @@ class BookChapterIngestor:
 
             missing_keys = fetched_keys - set(existing_by_key)
             if missing_keys:
-                lock_local_ids(session)
+                lock_local_uploads(session)
                 for nid, skey, spath in session.execute(
                     select(models.Novel.id, models.Novel.source_key, models.Novel.path).where(
                         models.Novel.source == source,
@@ -1413,7 +1399,7 @@ class BookChapterIngestor:
                     novel_id, stored_path = existing_info
                     existing_ids_before.add(novel_id)
                 else:
-                    novel_id = resolver.next_novel_id(lock=False)
+                    novel_id = resolver.next_novel_id()
                     stored_path = None
 
                 title = item.chapter.title.strip() or item.fallback_title or f"第{item.chapter_key}章"
@@ -1436,7 +1422,6 @@ class BookChapterIngestor:
                             source=source,
                             series_id=series_id,
                             series_name=series_name,
-                            series_key=series_key,
                             series_index=item.series_index,
                             series_dir=series_dir,
                         )
@@ -1450,7 +1435,6 @@ class BookChapterIngestor:
                         source=source,
                         series_id=series_id,
                         series_name=series_name,
-                        series_key=series_key,
                         series_index=item.series_index,
                         series_dir=series_dir,
                     )
@@ -1467,17 +1451,15 @@ class BookChapterIngestor:
                             source=source,
                             series_id=series_id,
                             series_name=series_name,
-                            series_key=series_key,
                             series_index=item.series_index,
                             series_dir=series_dir,
                         )
                     )
 
-                has_images = bool(item.chapter.images) or has_image_placeholders(item.chapter.content)
                 if existing_info is not None and not rewrote and anchor is not None:
-                    has_epub: EpubStatus | None = None
+                    has_epub: bool | None = None
                 else:
-                    has_epub = EpubStatus.PENDING if has_images else EpubStatus.NO_IMAGES
+                    has_epub = False
 
                 combined_tags: list[str | dict[Any, Any]] = list(
                     dict.fromkeys([*(outline.tags or ()), *(item.chapter.tags or ())])
@@ -1491,16 +1473,18 @@ class BookChapterIngestor:
                     title=title,
                     author_id=ch_author_id,
                     author_name=ch_author_name,
+                    author_source_key=akey,
                     path=str(saved_path),
-                    like=like_val,
-                    view=view_val,
-                    text=len(item.chapter.content),
-                    caption=None,
+                    likes=like_val,
+                    views=view_val,
+                    char_count=len(item.chapter.content),
                     series_id=series_id,
                     series_name=series_name,
+                    series_source_key=series_key,
                     series_index=item.series_index,
                     create_time=create_time_str,
                     has_epub=has_epub,
+                    file_missing=False,
                     tags=combined_tags,
                     content=item.chapter.content,
                     images=dict(item.chapter.images) if item.chapter.images else None,
@@ -1512,7 +1496,7 @@ class BookChapterIngestor:
                 draft = replace(draft, rewrote_body=rewrote)
                 drafts.append(draft)
 
-                force_fields = ["author_id", "author_name", "series_id"]
+                force_fields = ["author_id", "series_id"]
                 if rewrote or anchor is None:
                     force_fields.append("path")
                 if draft.series_index is not None:
@@ -1578,14 +1562,11 @@ class BookChapterIngestor:
             if orm_row.series_id != series_id:
                 orm_row.series_id = series_id
                 row_changed = True
-            if series_name is not None and orm_row.series_name != series_name:
-                orm_row.series_name = series_name
+            if orm_row.likes != int(outline.like):
+                orm_row.likes = int(outline.like)
                 row_changed = True
-            if orm_row.like != int(outline.like):
-                orm_row.like = int(outline.like)
-                row_changed = True
-            if orm_row.view != int(outline.view):
-                orm_row.view = int(outline.view)
+            if orm_row.views != int(outline.view):
+                orm_row.views = int(outline.view)
                 row_changed = True
             if incoming_tags:
                 current_tags = set(orm_row.tags or [])
