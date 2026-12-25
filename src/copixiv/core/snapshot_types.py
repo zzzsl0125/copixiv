@@ -21,8 +21,9 @@ class SlimNovelRecord:
     view: int = 0
     has_epub: bool = False
     file_missing: bool = False
+    body_locked: bool = False
     create_time_us: int = 0
-    source: str = "pixiv"
+    source: str = ""
     source_key: str = ""
     is_favourite: bool = False
     is_special_follow: bool = False

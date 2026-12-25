@@ -22,6 +22,7 @@ impl EngineState {
         let view = self.views[idx] as i64;
         let has_epub = self.has_epub_bitmap.contains(doc);
         let file_missing = self.file_missing_bitmap.contains(doc);
+        let body_locked = self.body_locked_bitmap.contains(doc);
         let create_time_us = self.create_time_us[idx];
         let src_sid = self.doc_source[idx];
         let source = if src_sid != StringInterner::NONE {
@@ -53,6 +54,7 @@ impl EngineState {
             view,
             has_epub,
             file_missing,
+            body_locked,
             create_time_us,
             source,
             source_key,

@@ -104,6 +104,7 @@ impl EngineState {
 
         self.has_epub_bitmap.remove(doc);
         self.file_missing_bitmap.remove(doc);
+        self.body_locked_bitmap.remove(doc);
         self.fav_bitmap.remove(doc);
         self.sf_bitmap.remove(doc);
         self.series_card_bitmap.remove(doc);
@@ -183,6 +184,9 @@ impl EngineState {
         }
         if row.file_missing {
             insert_bm(&mut self.file_missing_bitmap, doc, sequential_push);
+        }
+        if row.body_locked {
+            insert_bm(&mut self.body_locked_bitmap, doc, sequential_push);
         }
         self.chapter_counts[idx] = row.chapter_count.max(1);
         if row.is_series {
@@ -529,6 +533,7 @@ mod tests {
             view: 20,
             has_epub: false,
             file_missing: false,
+            body_locked: false,
             create_time_us: id * 1_000_000,
             source: "pixiv".to_string(),
             source_key: id.to_string(),

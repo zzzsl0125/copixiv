@@ -225,6 +225,7 @@ mod tests {
             view: id * 100,
             has_epub: false,
             file_missing: false,
+            body_locked: false,
             create_time_us: id * 1_000_000,
             source: "pixiv".to_string(),
             source_key: id.to_string(),

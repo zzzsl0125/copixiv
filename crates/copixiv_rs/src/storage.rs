@@ -57,6 +57,7 @@ pub struct EngineState {
     // Flags & follow state
     pub has_epub_bitmap: RoaringBitmap,
     pub file_missing_bitmap: RoaringBitmap,
+    pub body_locked_bitmap: RoaringBitmap,
     pub fav_bitmap: RoaringBitmap,
     pub sf_bitmap: RoaringBitmap,
     pub series_card_bitmap: RoaringBitmap,
@@ -130,6 +131,7 @@ impl EngineState {
             null_series_index: RoaringBitmap::new(),
             has_epub_bitmap: RoaringBitmap::new(),
             file_missing_bitmap: RoaringBitmap::new(),
+            body_locked_bitmap: RoaringBitmap::new(),
             fav_bitmap: RoaringBitmap::new(),
             sf_bitmap: RoaringBitmap::new(),
             series_card_bitmap: RoaringBitmap::new(),
@@ -328,6 +330,7 @@ impl EngineState {
             + self.null_series_index.serialized_size()
             + self.has_epub_bitmap.serialized_size()
             + self.file_missing_bitmap.serialized_size()
+            + self.body_locked_bitmap.serialized_size()
             + self.fav_bitmap.serialized_size()
             + self.sf_bitmap.serialized_size()
             + self.series_card_bitmap.serialized_size()

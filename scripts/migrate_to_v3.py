@@ -38,6 +38,7 @@ from alembic import command  # noqa: E402
 from alembic.autogenerate import compare_metadata  # noqa: E402
 from alembic.config import Config  # noqa: E402
 from alembic.migration import MigrationContext  # noqa: E402
+from alembic.script import ScriptDirectory  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.engine import Connection, Engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
@@ -57,6 +58,14 @@ from copixiv.db.novel_snapshot import PgSnapshotStore  # noqa: E402
 
 EXPECTED_V2_REV = "0008_scheduled_task_notify"
 EXPECTED_V3_REV = "0009_v3_schema"
+
+
+def _get_alembic_head() -> str:
+    cfg = Config(str(_REPO_ROOT / "alembic.ini"))
+    head = ScriptDirectory.from_config(cfg).get_current_head()
+    if not head:
+        raise RuntimeError("Unable to resolve Alembic head revision")
+    return str(head)
 
 
 @dataclass(frozen=True)
@@ -509,11 +518,12 @@ def _verify_post_migration(
     expected_novel_count: int,
     verify_rust: bool,
 ) -> list[str]:
+    expected_head = _get_alembic_head()
     errors: list[str] = []
     with engine.connect() as conn:
         rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar_one_or_none()
-        if rev != EXPECTED_V3_REV:
-            errors.append(f"Expected alembic revision {EXPECTED_V3_REV}, got {rev!r}")
+        if rev != expected_head:
+            errors.append(f"Expected alembic revision {expected_head}, got {rev!r}")
 
         novel_count = int(conn.execute(text("SELECT COUNT(*) FROM novel")).scalar_one())
         if novel_count != expected_novel_count:
@@ -541,12 +551,6 @@ def _verify_post_migration(
         null_ct = int(conn.execute(text("SELECT COUNT(*) FROM novel WHERE create_time IS NULL")).scalar_one())
         if null_ct:
             errors.append(f"novel.create_time has {null_ct} NULL rows")
-
-        null_ing = int(
-            conn.execute(text("SELECT COUNT(*) FROM novel WHERE ingested_at IS NULL")).scalar_one()
-        )
-        if null_ing:
-            errors.append(f"novel.ingested_at has {null_ing} NULL rows")
 
         for table in ("author", "series", "novel"):
             dups = int(
@@ -766,10 +770,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"NULL create_time rows: {report.null_create_time_count} (strategies={ct_strategies})")
         print(f"Missing-source rows: {report.missing_source_flag_count}")
 
-        if report.revision not in (EXPECTED_V2_REV, EXPECTED_V3_REV):
+        head_rev = _get_alembic_head()
+        allowed_revs = {EXPECTED_V2_REV, EXPECTED_V3_REV, head_rev}
+        if report.revision not in allowed_revs:
             print(
                 f"ERROR: Unsupported Alembic revision {report.revision!r} "
-                f"(expected {EXPECTED_V2_REV!r} or {EXPECTED_V3_REV!r})",
+                f"(expected one of {sorted(allowed_revs)!r})",
                 file=sys.stderr,
             )
             return 2
@@ -821,7 +827,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     captured_mtimes = _capture_null_ct_mtimes(conn, old_download_dir)
                 if captured_mtimes:
                     print(f"Captured {len(captured_mtimes)} file mtime fallbacks before upgrade.")
-            print("Running Alembic upgrade head (0009_v3_schema)...")
+            print(f"Running Alembic upgrade head ({head_rev})...")
             _run_alembic_upgrade(args.database_url)
             if captured_mtimes:
                 with engine.begin() as conn:
@@ -837,8 +843,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                             {"mtime": mtime, "source": src, "source_key": skey},
                         )
                 print(f"Applied {len(captured_mtimes)} file mtime create_time refinements.")
+        elif report.revision != head_rev:
+            print(f"Upgrading Alembic from {report.revision} to head ({head_rev})...")
+            _run_alembic_upgrade(args.database_url)
         else:
-            print(f"Database already at {EXPECTED_V3_REV}; skipping schema upgrade.")
+            print(f"Database already at {head_rev}; skipping schema upgrade.")
 
         if legacy_settings:
             imported_keys = _import_legacy_settings(engine, legacy_settings, dry_run=False)

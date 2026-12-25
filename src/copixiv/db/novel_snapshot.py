@@ -61,6 +61,7 @@ def _slim_novel_select():
             models.Novel.is_favourite,
             func.coalesce(models.Author.is_special_follow, False),
             models.Novel.tags,
+            models.Novel.body_locked,
         )
         .select_from(models.Novel)
         .outerjoin(
@@ -118,6 +119,7 @@ def _series_slim_select():
             models.Novel.is_favourite,
             func.coalesce(models.Author.is_special_follow, False),
             models.Novel.tags,
+            models.Novel.body_locked,
             models.Series.series_name,
             models.Series.author_id,
             series_author.author_name,
@@ -155,6 +157,7 @@ def _row_to_record(row) -> SlimNovelRecord:
         view=int(row[9]),
         has_epub=bool(row[10]),
         file_missing=bool(row[11]),
+        body_locked=bool(row[18]),
         create_time_us=int(ct_us) if ct_us is not None else 0,
         source=str(row[13]),
         source_key=str(row[14] or ""),
@@ -208,6 +211,7 @@ def fold_series_rows(
     max_view = max(int(ch.view) for ch in chapters)
     agg_has_epub = any(ch.has_epub for ch in chapters)
     agg_file_missing = all(ch.file_missing for ch in chapters)
+    agg_body_locked = any(ch.body_locked for ch in chapters)
     max_create_time_us = max(ch.create_time_us for ch in chapters)
     any_fav = any(ch.is_favourite for ch in chapters)
     union_tags = sorted({tag for ch in chapters for tag in ch.tags})
@@ -225,6 +229,7 @@ def fold_series_rows(
         view=max_view,
         has_epub=agg_has_epub,
         file_missing=agg_file_missing,
+        body_locked=agg_body_locked,
         create_time_us=max_create_time_us,
         source=rep.source,
         source_key=(series_source_key or "").strip(),
@@ -291,11 +296,11 @@ def _iter_folded_series_rows(rows: Iterable[Any]) -> Iterator[SlimNovelRecord]:
         if not group_rows:
             current_sid = sid
             group_meta = (
-                row[18],
                 row[19],
                 row[20],
-                bool(row[21]),
-                str(row[22]) if row[22] else None,
+                row[21],
+                bool(row[22]),
+                str(row[23]) if row[23] else None,
             )
         group_rows.append(_row_to_record(row))
 
@@ -375,7 +380,7 @@ def _fetch_novel_rows_with_series_source_by_ids(
     for i in range(0, len(novel_ids), chunk_size):
         chunk = list(novel_ids[i : i + chunk_size])
         rows = session.execute(base.where(models.Novel.id.in_(chunk))).fetchall()
-        out.extend((_row_to_record(row), str(row[18])) for row in rows)
+        out.extend((_row_to_record(row), str(row[19])) for row in rows)
     return out
 
 

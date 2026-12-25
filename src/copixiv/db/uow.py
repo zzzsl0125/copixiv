@@ -43,7 +43,7 @@ class SqlUnitOfWork:
 
         uow = SqlUnitOfWork(session_factory)
         with uow.begin():
-            SQLAlchemyNovelRepository(uow.session).upsert_novels([...])
+            SQLAlchemyNovelRepository(uow.session).persist_downloaded_novels([...])
         # begin() commits on clean exit / rolls back on exception
     """
 

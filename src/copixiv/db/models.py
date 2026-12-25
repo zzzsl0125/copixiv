@@ -141,13 +141,13 @@ class Novel(Base):
     create_time: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=sa_text("now()")
     )
-    ingested_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=sa_text("now()")
-    )
     has_epub: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=sa_text("false"), nullable=False
     )
     file_missing: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=sa_text("false"), nullable=False
+    )
+    body_locked: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=sa_text("false"), nullable=False
     )
     tags: Mapped[list[str]] = mapped_column(
@@ -332,21 +332,13 @@ class FailedNovel(Base):
         server_default=sa_text("'pixiv'::text"),
     )
     source_key: Mapped[str] = mapped_column(Text, nullable=False)
-    novel_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text)
     failed_times: Mapped[int] = mapped_column(Integer, default=1, server_default=sa_text("1"), nullable=False)
     last_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     extra: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
 
-    __table_args__ = (
-        Index("ux_failed_novel_source_key", "source", "source_key", unique=True),
-        Index(
-            "ix_failed_novel_novel_id",
-            "novel_id",
-            postgresql_where=sa_text("novel_id IS NOT NULL"),
-        ),
-    )
+    __table_args__ = (Index("ux_failed_novel_source_key", "source", "source_key", unique=True),)
 
 
 class SearchHistory(Base):
