@@ -53,7 +53,9 @@ async def fetch_novel_and_assets(
     if create_time_override:
         data = replace(data, create_time=create_time_override)
 
-    resolved_id = int(existing_novel_id) if existing_novel_id is not None else remote_id
+    if existing_novel_id is None:
+        raise ValueError(f"fetch_novel_and_assets requires existing_novel_id for source_key={source_key!r}")
+    resolved_id = int(existing_novel_id)
     data = replace(data, id=resolved_id, source_key=str(source_key))
     if anchor := file_storage.adopt_anchor(stored_path):
         data = replace(data, path=anchor)
@@ -63,11 +65,8 @@ async def fetch_novel_and_assets(
             reused_dir = series_dirs.get(data.series_source_key)
 
         path_series_id: int | None = None
-        if data.series_source_key:
-            if series_db_ids and data.series_source_key in series_db_ids:
-                path_series_id = series_db_ids[data.series_source_key]
-            elif data.series_source_key.isdigit():
-                path_series_id = int(data.series_source_key)
+        if data.series_source_key and series_db_ids and data.series_source_key in series_db_ids:
+            path_series_id = series_db_ids[data.series_source_key]
         elif data.series_id is not None:
             path_series_id = data.series_id
 

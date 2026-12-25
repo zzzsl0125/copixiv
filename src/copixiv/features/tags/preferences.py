@@ -6,6 +6,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from copixiv.core.exceptions import NotFoundError
+from copixiv.core.text import normalize_tag
 from copixiv.db.tx import run_write_transaction_sync
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.deps import UowDep
@@ -28,7 +29,7 @@ class TagPreferenceCreate(BaseModel):
     @field_validator("tag")
     @classmethod
     def _strip_non_empty(cls, v: str) -> str:
-        stripped = v.strip()
+        stripped = normalize_tag(v)
         if not stripped:
             raise ValueError("标签名称不能为空")
         return stripped

@@ -16,13 +16,12 @@ from pydantic import BaseModel
 from copixiv.core.exceptions import ValidationError
 from copixiv.core.models import SOURCE_LOCAL, UNKNOWN_AUTHOR
 from copixiv.core.models import author_id as _author_id
-from copixiv.db.tx import read_transaction, run_write_transaction
+from copixiv.db.tx import run_write_transaction
 from copixiv.deps import (
     FileStorageDep,
     SourceServiceDep,
     UowDep,
 )
-from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.library.ingest import (
     STATUS_CREATED,
     STATUS_DUPLICATE,
@@ -79,15 +78,8 @@ MAX_BATCH_UPLOAD_BYTES = 512 * 1024 * 1024
 BATCH_TOO_LARGE_ERROR = "单批上传总大小过大（单批最多 512 MB）"
 
 
-async def _read_capped(upload: UploadFile) -> bytes:
-    """读一份上传并卡上限 → bytes；超限抛 :class:`ValidationError`（400）。
-
-    读 *MAX_UPLOAD_BYTES + 1* 字节再判长度，而不是先读全部再看大小：
-    ``UploadFile`` 已经在 Starlette 里落成临时文件（大文件不会全量进内存），
-    但我们自己那一次 ``read()`` 会 —— 多读一个字节就够判断，省下的是这之后的
-    全部内存。超限的请求整批 400（与「一个文件都没带」同一口径）：半批入库
-    半批拒收会让"我到底收进去了几本"变成猜谜。
-    """
+async def read_capped_upload(upload: UploadFile) -> bytes:
+    """Read an uploaded file capped at ``MAX_UPLOAD_BYTES``; raises ``ValidationError`` (400)."""
     data = await upload.read(MAX_UPLOAD_BYTES + 1)
     if len(data) > MAX_UPLOAD_BYTES:
         raise ValidationError(UPLOAD_TOO_LARGE_ERROR)
@@ -120,15 +112,10 @@ async def upload_novels(
     ``ingest_uploads`` 只写库、逐条给出结果。每个文件按后缀 / 内容分派：
     TXT 解码入库、EPUB 抽正文 + 存原件（§4.1）。
 
-    ``author_id`` 可选、**整批共用**：给了就把这批书挂到这位 pixiv 作者名下
-    （新书直接写 id；已在库的重复件也应用——用户拍板），名字由 id 解析出来
-    （本地 ``author`` 表优先、pixiv 兜底、**整批只解析一次**），解析不出就写
-    ``NULL``（"待解析"，仓库认可的中间态，可由后续抓取或手动同步补回）。
-    **本版刻意不做系列**（``series_id``）：系列要连名字与章节号
-    一起收尾（``update_metadata.py::_series_columns``），是另一件事。
-
-    **解析在写事务之外**（模块 docstring 第 1 条）：防的是"写事务里等 pixiv"
-    ——咨询锁与一个开着的事务被慢对端攥着。失败不致命：名字是缓存，id 是身份。
+    ``author_id`` 可选、**整批共用**：给了就把这批书挂到这位已入库作者名下
+    （新书直接写 id；已在库的重复件也应用），名字由本地 ``author`` 表解析
+    出来，并在写事务内校验作者存在。**本版刻意不做系列**（``series_id``）：
+    系列要连名字与章节号一起收尾，是另一件事。
     """
     source_service.require_enabled(SOURCE_LOCAL)
     if not files:
@@ -137,24 +124,13 @@ async def upload_novels(
     payloads: list[tuple[str, bytes]] = []
     total_bytes = 0
     for upload in files:
-        data = await _read_capped(upload)
+        data = await read_capped_upload(upload)
         total_bytes += len(data)
         if total_bytes > MAX_BATCH_UPLOAD_BYTES:
             raise ValidationError(BATCH_TOO_LARGE_ERROR)
         payloads.append((upload.filename or "未命名.txt", data))
 
-    preset_author_id: int | None = None
-    preset_author_name: str | None = None
-    if author_id is not None:
-        # 0 / 负数 / 布尔 → 400，文案来自 ``_author_id``（唯一所有者）。
-        preset_author_id = _author_id(author_id)
-        author_row = await read_transaction(
-            uow,
-            lambda tx: SQLAlchemyAuthorRepository(tx.session).get_by_id(preset_author_id),
-        )
-        if author_row is None:
-            raise ValidationError("作者不存在，请先从搜索结果中选择或新建/导入")
-        preset_author_name = author_row.get("author_name")
+    preset_author_id: int | None = _author_id(author_id) if author_id is not None else None
 
     runtime = source_service.get_runtime_config(SOURCE_LOCAL)
     parse_filename_metadata = bool(runtime.values.get("parse_filename_metadata", True))
@@ -168,7 +144,6 @@ async def upload_novels(
             file_storage,
             payloads,
             preset_author_id=preset_author_id,
-            preset_author_name=preset_author_name,
             parse_filename_metadata=parse_filename_metadata,
             default_unknown_author=default_unknown_author,
         ),

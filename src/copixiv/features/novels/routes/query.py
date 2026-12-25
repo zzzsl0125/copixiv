@@ -6,8 +6,9 @@ import json
 import re
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Query
 
+from copixiv.core.exceptions import ValidationError
 from copixiv.core.search import QuerySpec, SearchConditions
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.deps import (
@@ -116,9 +117,9 @@ def parse_json_param(value: str | None, name: str) -> dict | None:
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid {name} JSON format") from exc
+        raise ValidationError(f"Invalid {name} JSON format") from exc
     if not isinstance(parsed, dict):
-        raise HTTPException(status_code=400, detail=f"Invalid {name} JSON format")
+        raise ValidationError(f"Invalid {name} JSON format")
     return parsed
 
 

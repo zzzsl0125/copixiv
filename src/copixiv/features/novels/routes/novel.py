@@ -4,7 +4,6 @@ from typing import Annotated
 
 from fastapi import APIRouter, File, UploadFile
 
-from copixiv.core.exceptions import ValidationError
 from copixiv.db.tx import read_transaction, run_write_transaction_sync
 from copixiv.deps import (
     FileStorageDep,
@@ -13,6 +12,7 @@ from copixiv.deps import (
     SourceServiceDep,
     UowDep,
 )
+from copixiv.features.library.api import read_capped_upload
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.novels.schemas import NovelBase, NovelUpdateRequest
 from copixiv.features.novels.use_cases.delete_novel import delete_novel as _delete_novel
@@ -27,10 +27,26 @@ from copixiv.features.novels.use_cases.update_metadata import (
     update_novel_metadata as _update_novel_metadata,
 )
 
-_MAX_REPLACE_BYTES = 128 * 1024 * 1024
-_REPLACE_TOO_LARGE_ERROR = "文件过大（单个文件最多 128 MB）"
-
 router = APIRouter()
+
+
+async def hydrate_novel_card(
+    updated,
+    *,
+    uow: UowDep,
+    source_service: SourceServiceDep,
+    source_registry: SourceRegistryDep,
+):
+    """Hydrate ``external_url`` / ``can_sync`` on a single returned novel or series card."""
+    await read_transaction(
+        uow,
+        lambda tx: SQLAlchemyNovelRepository(tx.session).hydrate_links(
+            [updated],
+            source_service=source_service,
+            source_registry=source_registry,
+        ),
+    )
+    return updated
 
 
 @router.post("/{novel_id}/favourite", status_code=204)
@@ -54,15 +70,12 @@ async def update_novel_metadata(
         body.model_dump(exclude_unset=True),
         uow=uow,
     )
-    await read_transaction(
-        uow,
-        lambda tx: SQLAlchemyNovelRepository(tx.session).hydrate_links(
-            [updated],
-            source_service=source_service,
-            source_registry=source_registry,
-        ),
+    return await hydrate_novel_card(
+        updated,
+        uow=uow,
+        source_service=source_service,
+        source_registry=source_registry,
     )
-    return updated
 
 
 @router.post("/{novel_id}/sync", response_model=NovelBase)
@@ -89,15 +102,12 @@ async def sync_novel(
         source_registry=source_registry,
         source_service=source_service,
     )
-    await read_transaction(
-        uow,
-        lambda tx: SQLAlchemyNovelRepository(tx.session).hydrate_links(
-            [updated],
-            source_service=source_service,
-            source_registry=source_registry,
-        ),
+    return await hydrate_novel_card(
+        updated,
+        uow=uow,
+        source_service=source_service,
+        source_registry=source_registry,
     )
-    return updated
 
 
 @router.put("/{novel_id}/content", response_model=NovelBase)
@@ -110,9 +120,7 @@ async def replace_novel_content(
     source_service: SourceServiceDep,
 ):
     """Replace a novel's on-disk body with an uploaded TXT/EPUB and lock it."""
-    data = await file.read(_MAX_REPLACE_BYTES + 1)
-    if len(data) > _MAX_REPLACE_BYTES:
-        raise ValidationError(_REPLACE_TOO_LARGE_ERROR)
+    data = await read_capped_upload(file)
     updated = await _replace_novel_content(
         novel_id,
         file.filename or "replace.txt",
@@ -120,15 +128,12 @@ async def replace_novel_content(
         uow=uow,
         file_storage=file_storage,
     )
-    await read_transaction(
-        uow,
-        lambda tx: SQLAlchemyNovelRepository(tx.session).hydrate_links(
-            [updated],
-            source_service=source_service,
-            source_registry=source_registry,
-        ),
+    return await hydrate_novel_card(
+        updated,
+        uow=uow,
+        source_service=source_service,
+        source_registry=source_registry,
     )
-    return updated
 
 
 @router.delete("/{novel_id}/content-lock", response_model=NovelBase)
@@ -140,15 +145,12 @@ async def unlock_novel_body(
 ):
     """Unlock a novel's body so subsequent syncs or re-downloads may overwrite it."""
     updated = await _unlock_novel_body(novel_id, uow=uow)
-    await read_transaction(
-        uow,
-        lambda tx: SQLAlchemyNovelRepository(tx.session).hydrate_links(
-            [updated],
-            source_service=source_service,
-            source_registry=source_registry,
-        ),
+    return await hydrate_novel_card(
+        updated,
+        uow=uow,
+        source_service=source_service,
+        source_registry=source_registry,
     )
-    return updated
 
 
 @router.delete("/{novel_id}", status_code=204)

@@ -69,7 +69,6 @@ def note_failure(session, series_id: int, exc: BaseException | None) -> bool:
 
 def retire_series(session, series_id: int, reason: str) -> None:
     """Immediately retire *series_id* by setting ``index_sync_retired_at`` (idempotent)."""
-    del reason
     now = datetime.now(UTC)
     session.execute(
         update(models.Series)
@@ -79,6 +78,7 @@ def retire_series(session, series_id: int, reason: str) -> None:
             index_sync_retired_at=now,
         )
     )
+    logger.warning(f"fix_series_index: 系列 {series_id} 已标记 Retired (reason={reason})")
 
 
 def note_success(session, series_id: int) -> None:

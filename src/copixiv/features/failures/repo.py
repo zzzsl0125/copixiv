@@ -122,11 +122,15 @@ class FailedNovelRepository:
         )
         self.session.execute(stmt)
 
-    def reset_count(self, failed_id: int) -> None:
-        """Reset one record's failure count to 0 — the record stays."""
-        self.session.execute(
-            update(models.FailedNovel).where(models.FailedNovel.id == failed_id).values(failed_times=0)
+    def reset_count(self, failed_id: int) -> bool:
+        """Reset one record's failure count to 0; returns True if a row matched."""
+        result = cast(
+            CursorResult[Any],
+            self.session.execute(
+                update(models.FailedNovel).where(models.FailedNovel.id == failed_id).values(failed_times=0)
+            ),
         )
+        return (result.rowcount or 0) > 0
 
     def reset_all(self) -> int:
         """Reset every failure count to 0; returns the number of rows touched."""

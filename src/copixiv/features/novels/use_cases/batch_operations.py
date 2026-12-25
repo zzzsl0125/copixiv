@@ -20,22 +20,6 @@ BATCH_MAX_TAGS = 20
 BATCH_ID_CHUNK_SIZE = 30_000
 
 
-def resolve_batch_scope(
-    novel_ids: Sequence[int],
-    *,
-    empty_message: str = "请先勾选要操作的小说",
-) -> list[int]:
-    """Deduplicate, sort, and validate non-empty explicit novel IDs.
-
-    Raises:
-        ValidationError: Empty selection.
-    """
-    ids = sorted({int(i) for i in novel_ids})
-    if not ids:
-        raise ValidationError(empty_message)
-    return ids
-
-
 def resolve_batch_scope_keys(
     novel_ids: Sequence[int],
     series_ids: Sequence[int] = (),

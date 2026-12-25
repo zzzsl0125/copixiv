@@ -45,7 +45,9 @@ async def sync_novel(
         if source_service is not None and getattr(source_service, "registry", None) is not None
         else source_registry
     )
-    can_sync = registry.has_capability(novel_source, SourceCapability.SYNC_NOVEL) if registry is not None else False
+    can_sync = (
+        registry.has_capability(novel_source, SourceCapability.SYNC_NOVEL) if registry is not None else False
+    )
     if not can_sync:
         raise ValidationError(LOCAL_BOOK_HAS_NO_SOURCE)
     if source_service is not None and not source_service.is_enabled(novel_source):

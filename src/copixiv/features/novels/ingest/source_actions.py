@@ -295,7 +295,9 @@ class PixivIngestAdapter:
 
         for parsed in refs:
             is_series = parsed.kind == "book"
-            raw_id = str(parsed.series_key if is_series else (parsed.chapter_key or parsed.series_key)).strip()
+            raw_id = str(
+                parsed.series_key if is_series else (parsed.chapter_key or parsed.series_key)
+            ).strip()
             if not raw_id.isdigit() or int(raw_id) <= 0:
                 acc.record_failure(parsed.normalized_ref or raw_id, "invalid_ref")
                 continue
@@ -369,7 +371,9 @@ class PixivIngestAdapter:
         on_progress: ProgressCallback = None,
     ) -> BookIngestOutcome:
         client = self._plugin.client
-        keys = list(dict.fromkeys(str(sk or "").strip() for _rid, sk, _extra in rows if str(sk or "").strip()))
+        keys = list(
+            dict.fromkeys(str(sk or "").strip() for _rid, sk, _extra in rows if str(sk or "").strip())
+        )
         acc = BookOutcomeAccumulator()
         for i in range(0, len(keys), _RETRY_BATCH_SIZE):
             chunk = keys[i : i + _RETRY_BATCH_SIZE]
@@ -582,7 +586,9 @@ class BookChapterIngestAdapter:
         display = plugin.manifest.display_name
         for idx, book_id in enumerate(target_books, start=1):
             if on_progress is not None:
-                await on_progress(f"特别关注 ({display})：正在检查第 {idx}/{len(target_books)} 本（{book_id}）…")
+                await on_progress(
+                    f"特别关注 ({display})：正在检查第 {idx}/{len(target_books)} 本（{book_id}）…"
+                )
             try:
                 book_out = await ingestor.ingest_book(
                     self._source,

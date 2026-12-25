@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from copixiv.core.draft import safe_get
+from copixiv.core.exceptions import NotFoundError
 from copixiv.core.models import SOURCE_PIXIV, TaskResult
 from copixiv.core.sources import SourceCredentialRecord, SourceRuntimeConfig
 from copixiv.db.tx import read_transaction, run_write_transaction
@@ -108,9 +109,9 @@ async def delete_author(
     ]:
         repo = SQLAlchemyAuthorRepository(uw.session)
         author_info = repo.get_by_id(author_id)
-        paths = repo.delete_author_and_data(author_id)
         if author_info is None:
-            return None, paths, False, None, ()
+            raise NotFoundError(f"Author {author_id} not found")
+        paths = repo.delete_author_and_data(author_id)
 
         src = str(author_info.get("source") or "").strip()
         if not src:

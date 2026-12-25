@@ -8,7 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict, Field
 
-from copixiv.core.exceptions import ValidationError
+from copixiv.core.exceptions import NotFoundError, ValidationError
 from copixiv.db.tx import run_write_transaction_sync
 from copixiv.deps import SourceServiceDep, TaskManagerDep, UowDep
 from copixiv.features.failures.repo import FailedNovelRepository
@@ -88,7 +88,12 @@ def reset_failed_novel_count(
     uow: UowDep,
 ):
     """Reset one record's failure count to 0 (row stays visible and becomes retryable)."""
-    run_write_transaction_sync(uow, lambda tx: FailedNovelRepository(tx.session).reset_count(failed_id))
+
+    def _reset(tx) -> None:
+        if not FailedNovelRepository(tx.session).reset_count(failed_id):
+            raise NotFoundError(f"Failed novel {failed_id} not found")
+
+    run_write_transaction_sync(uow, _reset)
 
 
 @router.post("/reset-count", status_code=204)
@@ -124,5 +129,7 @@ def retry_all_failed_novels(
         ids = FailedNovelRepository(uow.session).all_ids()
     if not ids:
         raise ValidationError("当前没有失败记录")
+    if len(ids) > MAX_RETRY_IDS:
+        raise ValidationError(f"一次最多重试 {MAX_RETRY_IDS} 条（当前 {len(ids)} 条），请分批重试")
     task_id = task_manager.run_task("failed_retry", params={"ids": ids})
     return BatchTaskResponse(task_id=task_id, matched=len(ids))

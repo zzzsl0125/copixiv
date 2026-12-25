@@ -174,7 +174,7 @@ def _upsert_batch(
     novel_repo = SQLAlchemyNovelRepository(uow.session)
 
     if existing_meta:
-        new_count += novel_repo.refresh_passive_metadata(existing_meta)
+        novel_repo.refresh_passive_metadata(existing_meta)
         logger.info(f"_upsert_batch: metadata refresh done for {len(existing_meta)} existing novels")
 
     if downloaded:
@@ -283,6 +283,8 @@ def _plan_round(
     download_keys = list(dict.fromkeys(str(k) for k in (source_keys or ()) if str(k)))
     existing_db_ids = {}
     stored_paths = {}
+    series_paths = {}
+    series_db_ids = {}
     if download_keys:
         repo = SQLAlchemyNovelRepository(uow.session)
         existing_by_key = repo.get_existing_by_source_keys(SOURCE_PIXIV, download_keys)
@@ -295,7 +297,26 @@ def _plan_round(
                 existing_db_ids[skey] = int(sn.id)
                 if sn.path:
                     stored_paths[skey] = sn.path
-    return _RoundPlan([], frozenset(), download_keys, existing_db_ids, stored_paths)
+        series_ids = {
+            int(sn.series_id)
+            for sn in existing_by_key.values()
+            if sn.series_id is not None and sn.source_key not in locked_keys
+        }
+        if series_ids:
+            id_to_skey = SQLAlchemySeriesRepository(uow.session).get_source_keys_by_ids(series_ids)
+            series_keys = set(id_to_skey.values())
+            if series_keys:
+                series_paths = repo.get_series_paths_by_source_keys(SOURCE_PIXIV, series_keys)
+                series_db_ids = {skey: sid for sid, skey in id_to_skey.items()}
+    return _RoundPlan(
+        [],
+        frozenset(),
+        download_keys,
+        existing_db_ids,
+        stored_paths,
+        series_paths,
+        series_db_ids,
+    )
 
 
 async def _resolve_round_indices(
@@ -460,9 +481,17 @@ async def ingest(
     assets = await _settle_assets(image_downloader, asset_batch=asset_batch)
 
     db_to_skey = {int(d.id): d.source_key for d in downloaded if d.id is not None and d.source_key}
-    asset_failed_records = [
-        _FailedRecord(db_to_skey.get(db_nid, str(db_nid)), reason) for db_nid, reason in assets.failures
-    ]
+    asset_failed_records: list[_FailedRecord] = []
+    for db_nid, reason in assets.failures:
+        skey = db_to_skey.get(db_nid)
+        if skey is None:
+            logger.warning(
+                "ingest: skipping asset failure with unknown source_key for db novel_id={}: {}",
+                db_nid,
+                reason,
+            )
+            continue
+        asset_failed_records.append(_FailedRecord(skey, reason))
     all_failed_records = [*failed_records, *asset_failed_records]
 
     names = await _collect_names(downloaded, uow, client)
@@ -536,7 +565,10 @@ def _persist_round(
         downloaded,
         uow,
         failed_records=failed_records,
-        failed_repo=FailedNovelRepository(uow.session),
+        failed_repo=FailedNovelRepository(
+            uow.session,
+            max_retries=resolve_failed_max_retries(uow.session),
+        ),
         titles=titles,
     )
     if done_ids:

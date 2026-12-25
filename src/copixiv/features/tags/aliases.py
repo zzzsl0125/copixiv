@@ -7,7 +7,8 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict, field_validator
 
-from copixiv.core.exceptions import NotFoundError, ValidationError
+from copixiv.core.exceptions import NotFoundError
+from copixiv.core.text import normalize_tag
 from copixiv.db.tx import run_write_transaction_sync
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.deps import UowDep
@@ -20,7 +21,7 @@ from copixiv.features.tags.repo import suggest_tag_aliases as _suggest_tag_alias
 
 
 def _strip_tag_name(v: str) -> str:
-    stripped = v.strip()
+    stripped = normalize_tag(v)
     if not stripped:
         raise ValueError("标签名称不能为空")
     return stripped
@@ -29,9 +30,7 @@ def _strip_tag_name(v: str) -> str:
 def _strip_tag_list(values: list[str]) -> list[str]:
     cleaned: list[str] = []
     for v in values:
-        stripped = v.strip()
-        if not stripped:
-            raise ValueError("标签名称不能为空")
+        stripped = _strip_tag_name(v)
         if stripped not in cleaned:
             cleaned.append(stripped)
     if not cleaned:
@@ -114,9 +113,6 @@ def suggest_tag_aliases(
 
 @router.post("/batch", response_model=list[TagAliasResponse])
 def create_tag_aliases_batch(data: TagAliasBatchCreate, uow: UowDep):
-    if data.target in data.sources:
-        raise ValidationError("原标签不能和目标标签相同")
-
     def _write(tx: SqlUnitOfWork):
         aliases = create_and_apply_aliases_batch(tx.session, data.sources, data.target)
         return [TagAliasResponse.model_validate(alias) for alias in aliases]
@@ -126,9 +122,6 @@ def create_tag_aliases_batch(data: TagAliasBatchCreate, uow: UowDep):
 
 @router.put("/groups", response_model=list[TagAliasResponse])
 def replace_tag_alias_group(data: TagAliasGroupReplace, uow: UowDep):
-    if data.target in data.sources:
-        raise ValidationError("原标签不能和目标标签相同")
-
     def _write(tx: SqlUnitOfWork):
         aliases = replace_alias_group(tx.session, data.old_target, data.target, data.sources)
         return [TagAliasResponse.model_validate(alias) for alias in aliases]

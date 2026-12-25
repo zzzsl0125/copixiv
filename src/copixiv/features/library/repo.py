@@ -1,4 +1,4 @@
-"""Local library repository for locally uploaded books (v3 IDENTITY PKs)."""
+"""Local library repository for locally uploaded books."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ class LocalLibraryRepository:
         lock_local_uploads(self.session)
 
     def next_novel_id(self) -> int:
-        """Allocate the next positive IDENTITY novel ID."""
+        """Allocate the next positive surrogate novel ID via ``EntityResolver``."""
         return EntityResolver(self.session).next_novel_id()
 
     def find_local_duplicate(self, source_key: str) -> tuple[int, str] | None:

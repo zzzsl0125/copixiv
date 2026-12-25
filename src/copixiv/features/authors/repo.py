@@ -338,7 +338,7 @@ class SQLAlchemyAuthorRepository:
     def get_special_follow_author_ids(self) -> list[int]:
         return list(
             self.session.execute(
-                _select(models.Author.author_id).where(models.Author.is_special_follow == True)
+                _select(models.Author.author_id).where(models.Author.is_special_follow.is_(True))
             )
             .scalars()
             .all()
@@ -348,7 +348,7 @@ class SQLAlchemyAuthorRepository:
         """Return ``{source: [source_key, ...]}`` for specially-followed authors."""
         rows = self.session.execute(
             _select(models.Author.source, models.Author.source_key)
-            .where(models.Author.is_special_follow == True)
+            .where(models.Author.is_special_follow.is_(True))
             .order_by(models.Author.source, models.Author.author_id)
         ).all()
         grouped: dict[str, list[str]] = {}
@@ -363,7 +363,7 @@ class SQLAlchemyAuthorRepository:
             _select(models.Author.author_id, models.Author.author_name)
             .where(
                 models.Author.source == source,
-                models.Author.is_special_follow == True,
+                models.Author.is_special_follow.is_(True),
             )
             .order_by(models.Author.author_id.asc())
         ).all()

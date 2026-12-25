@@ -226,10 +226,9 @@ def suggest_tag_aliases_from_counts(
     else:
         cur_entry = all_by_id.get(int(offset))
         if cur_entry is None or cur_entry[2] <= 0:
-            start_idx = 0
-        else:
-            sort_keys = [(-e[2], -e[0]) for e in live_entries]
-            start_idx = bisect_right(sort_keys, (-cur_entry[2], -cur_entry[0]))
+            return {"items": [], "next_cursor": None}
+        sort_keys = [(-e[2], -e[0]) for e in live_entries]
+        start_idx = bisect_right(sort_keys, (-cur_entry[2], -cur_entry[0]))
 
     scan_limit = max(_SCAN_FLOOR, min(limit * 4, _SCAN_CAP))
     items: list[dict] = []

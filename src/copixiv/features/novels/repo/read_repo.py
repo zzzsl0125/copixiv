@@ -250,7 +250,7 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
             )
         if order_by in _INT_FILTER_COLS:
             return EngineCursor(cursor_id=cursor_id, cursor_int=int(raw_val))
-        return EngineCursor(cursor_id=cursor_id, cursor_str=str(raw_val))
+        raise ValidationError(f"Invalid order_by for cursor pagination: {order_by}")
 
     def sort_selection_keys(
         self,
@@ -729,7 +729,9 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
             )
             return matched_novels, []
         eng = self._require_engine()
-        return eng.filter_matching_keys(novel_ids, series_ids, self._compile_engine_query(spec, parsed=parsed))
+        return eng.filter_matching_keys(
+            novel_ids, series_ids, self._compile_engine_query(spec, parsed=parsed)
+        )
 
     def get_novel_cards_by_ids(self, novel_ids: list[int]) -> list[NovelBase]:
         """Return card-projection novel models for the given IDs, in caller order."""

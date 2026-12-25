@@ -2,7 +2,6 @@
 
 from fastapi import APIRouter
 
-from copixiv.db.tx import read_transaction
 from copixiv.deps import (
     FileStorageDep,
     ImageDownloaderDep,
@@ -10,7 +9,7 @@ from copixiv.deps import (
     SourceServiceDep,
     UowDep,
 )
-from copixiv.features.novels.repo import SQLAlchemyNovelRepository
+from copixiv.features.novels.routes.novel import hydrate_novel_card
 from copixiv.features.novels.schemas import NovelBase, SeriesUpdateRequest
 from copixiv.features.novels.use_cases.series_actions import (
     delete_series as _delete_series,
@@ -46,15 +45,12 @@ async def update_series_metadata(
         body.model_dump(exclude_unset=True),
         uow=uow,
     )
-    await read_transaction(
-        uow,
-        lambda tx: SQLAlchemyNovelRepository(tx.session).hydrate_links(
-            [updated],
-            source_service=source_service,
-            source_registry=source_registry,
-        ),
+    return await hydrate_novel_card(
+        updated,
+        uow=uow,
+        source_service=source_service,
+        source_registry=source_registry,
     )
-    return updated
 
 
 @router.post("/series/{series_id}/sync", response_model=NovelBase)
@@ -75,15 +71,12 @@ async def sync_series(
         source_registry=source_registry,
         source_service=source_service,
     )
-    await read_transaction(
-        uow,
-        lambda tx: SQLAlchemyNovelRepository(tx.session).hydrate_links(
-            [updated],
-            source_service=source_service,
-            source_registry=source_registry,
-        ),
+    return await hydrate_novel_card(
+        updated,
+        uow=uow,
+        source_service=source_service,
+        source_registry=source_registry,
     )
-    return updated
 
 
 @router.delete("/series/{series_id}", status_code=204)

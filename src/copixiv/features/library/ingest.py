@@ -183,7 +183,8 @@ def _handle_duplicate(
             novel,
             preset_author_id,
         )
-        duplicate_author_name = preset_author_name
+        if wrote_preset:
+            duplicate_author_name = preset_author_name
 
     epub_attached = (
         _attach_epub_to_existing(lib_repo, novel, root, parsed.original, created_paths)
@@ -228,7 +229,8 @@ def _create_row(
     )
     if preset_author_id is None:
         cleaned_author = (parsed_author_name or "").strip()
-        if cleaned_author and cleaned_author != UNKNOWN_AUTHOR:
+        unknown_markers = {UNKNOWN_AUTHOR.strip(), (default_unknown_author or "").strip()}
+        if cleaned_author and cleaned_author not in unknown_markers:
             author_id: int | None = EntityResolver(lib_repo.session).resolve_author(
                 SOURCE_LOCAL,
                 local_name_key(cleaned_author),
@@ -310,13 +312,16 @@ def ingest_uploads(
     created_paths: list[Path] = []
     prepared = False
     preset_written = False
+    preset_author_name_missing = False
 
     if preset_author_id is not None:
         existing_author = SQLAlchemyAuthorRepository(session).get_by_id(preset_author_id)
         if existing_author is None:
             raise ValidationError("作者不存在，请先从搜索结果中选择或新建/导入")
+        existing_name = existing_author.get("author_name")
+        preset_author_name_missing = existing_name is None
         if not preset_author_name:
-            preset_author_name = existing_author.get("author_name")
+            preset_author_name = existing_name
 
     for filename, data in files:
         name = clean_filename(filename)
@@ -364,7 +369,7 @@ def ingest_uploads(
         preset_written = preset_written or wrote_preset
         results.append(result)
 
-    if preset_written and preset_author_id is not None and preset_author_name:
+    if preset_written and preset_author_name_missing and preset_author_id is not None and preset_author_name:
         SQLAlchemyAuthorRepository(session).update_author_name(
             preset_author_id,
             preset_author_name,

@@ -54,6 +54,9 @@ class SQLAlchemySearchHistoryRepository:
         display_value: str | None = None,
     ) -> None:
         now = datetime.now(UTC)
+        update_set: dict[str, Any] = {"timestamp": now}
+        if display_value is not None:
+            update_set["display_value"] = display_value
         stmt = (
             pg_insert(models.SearchHistory)
             .values(
@@ -64,7 +67,7 @@ class SQLAlchemySearchHistoryRepository:
             )
             .on_conflict_do_update(
                 index_elements=["type", "value"],
-                set_={"timestamp": now, "display_value": display_value},
+                set_=update_set,
             )
         )
         self.session.execute(stmt)

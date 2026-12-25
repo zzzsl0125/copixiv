@@ -12,6 +12,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from copixiv.core.exceptions import ValidationError
+from copixiv.core.text import normalize_tag
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
 from copixiv.db.base import delete_by_id, reorder_rows
@@ -46,10 +47,15 @@ class SQLAlchemyTagRepository:
 
     def create_preference(self, pref_data: dict) -> Any:
         data = dict(pref_data)
-        tag_name = str(data["tag"])
+        raw_tag = normalize_tag(str(data["tag"]))
+        if not raw_tag:
+            raise ValidationError("标签名称不能为空")
+        alias_map = {normalize_tag(src): tgt for src, tgt in self.get_alias_map().items()}
+        canonical_tag = alias_map.get(raw_tag, raw_tag)
+        data["tag"] = canonical_tag
         existing_id = self.session.execute(
             select(models.TagPreference.id)
-            .where(func.lower(models.TagPreference.tag) == tag_name.lower())
+            .where(func.lower(models.TagPreference.tag) == canonical_tag.lower())
             .limit(1)
         ).scalar_one_or_none()
         if existing_id is not None:
@@ -93,35 +99,38 @@ class SQLAlchemyTagRepository:
         return {src: tgt for src, tgt in rows}
 
     def get_aliases_by_target(self, target_name: str) -> list[dict]:
-        """Return all alias rows targeting *target_name*."""
+        """Return all alias rows targeting *target_name* (case-insensitive)."""
+        norm_target = normalize_tag(target_name)
         rows = self.session.execute(
             select(
                 models.TagAlias.id,
                 models.TagAlias.source,
                 models.TagAlias.target,
             )
-            .where(models.TagAlias.target == target_name)
+            .where(func.lower(models.TagAlias.target) == norm_target)
             .order_by(models.TagAlias.id)
         ).all()
         return [{"id": row[0], "source": row[1], "target": row[2]} for row in rows]
 
     def create_alias(self, alias_data: dict) -> dict:
-        """Create a tag alias enforcing single-hop and acyclic invariants."""
-        source_name = alias_data["source"]
-        target_name = alias_data["target"]
+        """Create a tag alias enforcing single-hop and acyclic invariants (case-insensitive)."""
+        source_name = normalize_tag(alias_data["source"])
+        target_name = normalize_tag(alias_data["target"])
+        if not source_name or not target_name:
+            raise ValidationError("标签名称不能为空")
         if source_name == target_name:
             raise ValidationError("原标签不能和目标标签相同")
 
         existing_reverse = self.session.execute(
-            select(models.TagAlias.target).where(models.TagAlias.source == target_name)
+            select(models.TagAlias.target).where(func.lower(models.TagAlias.source) == target_name)
         ).scalar_one_or_none()
         if existing_reverse is not None:
-            if existing_reverse == source_name:
+            if normalize_tag(existing_reverse) == source_name:
                 raise ValidationError(f"不能在 '{source_name}' 和 '{target_name}' 之间创建循环别名")
             raise ValidationError(f"目标标签 '{target_name}' 已作为别名指向其他标签（不支持多级别名）")
 
         incoming_source = self.session.execute(
-            select(models.TagAlias.id).where(models.TagAlias.target == source_name).limit(1)
+            select(models.TagAlias.id).where(func.lower(models.TagAlias.target) == source_name).limit(1)
         ).scalar_one_or_none()
         if incoming_source is not None:
             raise ValidationError(f"原标签 '{source_name}' 已被其他别名作为目标标签（不支持多级别名）")
@@ -149,10 +158,13 @@ class SQLAlchemyTagRepository:
         return int(deleted or 0)
 
     def delete_aliases_by_target(self, target_name: str) -> int:
-        """Delete all aliases pointing to *target_name*."""
+        """Delete all aliases pointing to *target_name* (case-insensitive)."""
+        norm_target = normalize_tag(target_name)
         deleted = cast(
             CursorResult[Any],
-            self.session.execute(_delete(models.TagAlias).where(models.TagAlias.target == target_name)),
+            self.session.execute(
+                _delete(models.TagAlias).where(func.lower(models.TagAlias.target) == norm_target)
+            ),
         ).rowcount
         self.session.flush()
         return int(deleted or 0)
@@ -232,9 +244,43 @@ def suggest_tag_aliases(
 # ---------------------------------------------------------------------------
 
 
-def apply_alias_retroactively(session: Session, source: str, target: str) -> int:
-    """Replace all occurrences of *source* tag with *target* tag across novels."""
-    if source == target:
+def _migrate_tag_preferences(session: Session, sources: Sequence[str], target: str) -> None:
+    """Move or merge any ``tag_preference`` rows matching *sources* onto *target*."""
+    norm_sources = {normalize_tag(s) for s in sources if normalize_tag(s)}
+    norm_target = normalize_tag(target)
+    norm_sources.discard(norm_target)
+    if not norm_sources or not norm_target:
+        return
+
+    src_prefs = list(
+        session.execute(
+            select(models.TagPreference).where(func.lower(models.TagPreference.tag).in_(norm_sources))
+        )
+        .scalars()
+        .all()
+    )
+    if not src_prefs:
+        return
+
+    existing_target = session.execute(
+        select(models.TagPreference.id).where(func.lower(models.TagPreference.tag) == norm_target).limit(1)
+    ).scalar_one_or_none()
+
+    target_claimed = existing_target is not None
+    for pref in src_prefs:
+        if target_claimed:
+            session.delete(pref)
+        else:
+            pref.tag = norm_target
+            target_claimed = True
+    session.flush()
+
+
+def _apply_aliases_batch_retroactively(session: Session, sources: Sequence[str], target: str) -> int:
+    """Replace all occurrences of any tag in *sources* with *target* across novels (case-insensitive)."""
+    norm_target = normalize_tag(target)
+    norm_sources = list(dict.fromkeys(ns for s in sources if (ns := normalize_tag(s)) and ns != norm_target))
+    if not norm_sources or not norm_target:
         return 0
 
     changed_ids = list(
@@ -243,27 +289,40 @@ def apply_alias_retroactively(session: Session, source: str, target: str) -> int
                 """
                 UPDATE novel
                 SET tags = ARRAY(
-                    SELECT DISTINCT x
-                    FROM unnest(array_replace(tags, :source, :target)) AS x
+                    SELECT DISTINCT CASE
+                        WHEN lower(x) = ANY(:sources) THEN :target
+                        ELSE x
+                    END
+                    FROM unnest(tags) AS x
                 )
-                WHERE tags @> ARRAY[:source]::text[]
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM unnest(tags) AS t
+                    WHERE lower(t) = ANY(:sources)
+                )
                 RETURNING id
                 """
             ),
-            {"source": source, "target": target},
+            {"sources": norm_sources, "target": norm_target},
         )
         .scalars()
         .all()
     )
     if changed_ids:
         engine_delta.record_novel_upserts(session, changed_ids)
+    _migrate_tag_preferences(session, norm_sources, norm_target)
     return len(changed_ids)
+
+
+def apply_alias_retroactively(session: Session, source: str, target: str) -> int:
+    """Replace all occurrences of *source* tag with *target* tag across novels."""
+    return _apply_aliases_batch_retroactively(session, [source], target)
 
 
 def create_and_apply_alias(session: Session, source: str, target: str) -> dict:
     """Create a tag alias record and retroactively rewrite existing novels."""
     alias = SQLAlchemyTagRepository(session).create_alias({"source": source, "target": target})
-    apply_alias_retroactively(session, source, target)
+    apply_alias_retroactively(session, alias["source"], alias["target"])
     return alias
 
 
@@ -272,9 +331,15 @@ def create_and_apply_aliases_batch(
     sources: list[str],
     target: str,
 ) -> list[dict]:
-    """Create multiple ``source -> target`` aliases and backfill novels in one transaction."""
-    unique_sources = list(dict.fromkeys(sources))
-    return [create_and_apply_alias(session, source, target) for source in unique_sources]
+    """Create multiple ``source -> target`` aliases and backfill novels in one batched UPDATE."""
+    norm_target = normalize_tag(target)
+    unique_sources = list(dict.fromkeys(normalize_tag(s) for s in sources))
+    if norm_target in unique_sources:
+        raise ValidationError("原标签不能和目标标签相同")
+    tag_repo = SQLAlchemyTagRepository(session)
+    aliases = [tag_repo.create_alias({"source": source, "target": norm_target}) for source in unique_sources]
+    _apply_aliases_batch_retroactively(session, unique_sources, norm_target)
+    return aliases
 
 
 def replace_alias_group(
@@ -285,36 +350,50 @@ def replace_alias_group(
 ) -> list[dict]:
     """Atomically replace/rename an alias group and backfill novels on target rename."""
     tag_repo = SQLAlchemyTagRepository(session)
-    unique_sources = list(dict.fromkeys(sources))
+    norm_old_target = normalize_tag(old_target)
+    norm_target = normalize_tag(target)
+    unique_sources = list(dict.fromkeys(normalize_tag(s) for s in sources))
+    if norm_target in unique_sources:
+        raise ValidationError("原标签不能和目标标签相同")
 
-    if old_target == target:
-        existing = tag_repo.get_aliases_by_target(target)
-        existing_by_source = {row["source"]: row for row in existing}
+    if norm_old_target == norm_target:
+        existing = tag_repo.get_aliases_by_target(norm_target)
+        existing_by_source = {normalize_tag(row["source"]): row for row in existing}
         new_sources_set = set(unique_sources)
         to_remove_ids = [row["id"] for src, row in existing_by_source.items() if src not in new_sources_set]
         if to_remove_ids:
             tag_repo.delete_aliases_by_ids(to_remove_ids)
         result: list[dict] = []
+        created_sources: list[str] = []
         for source in unique_sources:
             if source in existing_by_source:
-                result.append({"id": existing_by_source[source]["id"], "source": source, "target": target})
+                result.append(
+                    {"id": existing_by_source[source]["id"], "source": source, "target": norm_target}
+                )
             else:
-                result.append(create_and_apply_alias(session, source, target))
+                result.append(tag_repo.create_alias({"source": source, "target": norm_target}))
+                created_sources.append(source)
+        if created_sources:
+            _apply_aliases_batch_retroactively(session, created_sources, norm_target)
         return result
 
-    existing_old = tag_repo.get_aliases_by_target(old_target)
+    existing_old = tag_repo.get_aliases_by_target(norm_old_target)
     if existing_old:
         tag_repo.delete_aliases_by_ids(row["id"] for row in existing_old)
 
-    existing_target = tag_repo.get_aliases_by_target(target)
-    existing_target_by_source = {row["source"]: row for row in existing_target}
+    existing_target = tag_repo.get_aliases_by_target(norm_target)
+    existing_target_by_source = {normalize_tag(row["source"]): row for row in existing_target}
 
     result = []
+    created_sources = []
     for source in unique_sources:
         if source in existing_target_by_source:
-            result.append({"id": existing_target_by_source[source]["id"], "source": source, "target": target})
+            result.append(
+                {"id": existing_target_by_source[source]["id"], "source": source, "target": norm_target}
+            )
         else:
-            result.append(create_and_apply_alias(session, source, target))
+            result.append(tag_repo.create_alias({"source": source, "target": norm_target}))
+            created_sources.append(source)
 
-    apply_alias_retroactively(session, old_target, target)
+    _apply_aliases_batch_retroactively(session, [*created_sources, norm_old_target], norm_target)
     return result

@@ -129,7 +129,7 @@ def resolve_browse_defaults(values: Mapping[str, str]) -> dict[str, Any]:
     }
 
 
-def resolve_effective_batch_naming(session: Session, _app_config: AppConfig | None = None) -> str:
+def resolve_effective_batch_naming(session: Session) -> str:
     """Return effective default batch-download naming template from DB or default."""
     values = SQLAlchemySettingRepository(session).get_values((BATCH_DOWNLOAD_NAMING_SETTING_KEY,))
     return _resolve_batch_naming_from_map(values)
@@ -166,16 +166,13 @@ def resolve_default_task_timeout_sec(session: Session) -> int:
     return _resolve_int_setting(session, "default_task_timeout_sec")
 
 
-def resolve_effective_global_proxy(session: Session, _app_config: AppConfig | None = None) -> str:
+def resolve_effective_global_proxy(session: Session) -> str:
     """Return effective global proxy URL from DB."""
     values = SQLAlchemySettingRepository(session).get_values((GLOBAL_PROXY_SETTING_KEY,))
     return _resolve_global_proxy_from_map(values)
 
 
-def resolve_effective_telegram(
-    session: Session,
-    _app_config: AppConfig | None = None,
-) -> tuple[bool, str, str]:
+def resolve_effective_telegram(session: Session) -> tuple[bool, str, str]:
     """Return effective Telegram notification tuple ``(enabled, token, chat_id)`` from DB."""
     values = SQLAlchemySettingRepository(session).get_values(
         (
