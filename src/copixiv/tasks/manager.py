@@ -1,4 +1,4 @@
-"""Task manager facade and dual-lane queue worker."""
+"""Task manager facade and 4-lane queue worker."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from copixiv.tasks.history_repo import SQLAlchemyTaskRepository
 
 from .cron import CronTicker, call_on_loop
 from .executor import TaskExecutor, TaskHistoryRecorder
-from .registry import TaskLane, TaskSpec, discover_tasks, get_spec, task_names_for_lane
+from .registry import ALL_LANES, TaskLane, TaskSpec, discover_tasks, get_spec, task_names_for_lane
 
 _EXPORTS_SWEEP_INTERVAL_SECONDS = 3600.0
 
@@ -116,14 +116,11 @@ class TaskManagerSystem:
         self._started = False
 
     async def start(self) -> None:
-        """Recover stale rows off-loop, start dual-lane workers, cron ticker, and export sweep."""
+        """Recover stale rows off-loop, start 4-lane workers, cron ticker, and maintenance sweep."""
         if self._started:
             return
         self._loop = asyncio.get_running_loop()
-        self._wake = {
-            "fetch": asyncio.Event(),
-            "general": asyncio.Event(),
-        }
+        self._wake = {lane: asyncio.Event() for lane in ALL_LANES}
         with self._state_lock:
             self._active_tasks.clear()
             self._cancel_events.clear()
@@ -131,14 +128,18 @@ class TaskManagerSystem:
         self._stopping = False
 
         await asyncio.to_thread(self._recorder.recover_stale)
-        # Signal both lanes once at boot to drain any rows enqueued before start().
+        # Signal all lanes once at boot to drain any rows enqueued before start().
         for ev in self._wake.values():
             ev.set()
-        self._worker_tasks = [asyncio.create_task(self._worker_loop(lane)) for lane in ("fetch", "general")]
+        self._worker_tasks = [asyncio.create_task(self._worker_loop(lane)) for lane in ALL_LANES]
         self._exports_sweep_task = asyncio.create_task(self._exports_cleanup_loop())
-        await self._ticker.start(self.run_scheduled)
+        await self._ticker.start(self._run_cron)
         self._started = True
-        logger.info("TaskManagerSystem started — 2 queue lanes (fetch/general) running, cron jobs loaded.")
+        logger.info(
+            "TaskManagerSystem started — {} queue lanes ({}) running, cron jobs loaded.",
+            len(ALL_LANES),
+            "/".join(ALL_LANES),
+        )
 
     async def stop(self) -> None:
         """Stop the cron ticker, cancel active tasks/threads, workers, and export sweep."""
@@ -185,8 +186,15 @@ class TaskManagerSystem:
             retention_hours = resolve_export_retention_hours(session)
         return _sweep_expired_exports_sync(self._exports_dir, retention_hours * 3600)
 
+    def _prune_history_once(self) -> tuple[int, int]:
+        with self._session_factory() as session:
+            logs_stripped, rows_deleted = SQLAlchemyTaskRepository(session).prune_history()
+            if logs_stripped or rows_deleted:
+                session.commit()
+            return logs_stripped, rows_deleted
+
     async def _exports_cleanup_loop(self) -> None:
-        """Periodically sweep expired export archives in ``<data_dir>/exports/``."""
+        """Periodically sweep expired export archives and prune aged task history."""
         while not self._stopping:
             try:
                 removed = await asyncio.to_thread(self._sweep_exports_once)
@@ -196,6 +204,18 @@ class TaskManagerSystem:
                 raise
             except Exception:
                 logger.exception("定期清理过期导出包失败")
+            try:
+                logs_stripped, rows_deleted = await asyncio.to_thread(self._prune_history_once)
+                if logs_stripped or rows_deleted:
+                    logger.info(
+                        "定期清理任务历史: 移除日志 {} 条，删除记录 {} 条",
+                        logs_stripped,
+                        rows_deleted,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("定期清理任务历史失败")
             await asyncio.sleep(_EXPORTS_SWEEP_INTERVAL_SECONDS)
 
     async def _worker_loop(self, lane: TaskLane) -> None:
@@ -225,15 +245,19 @@ class TaskManagerSystem:
 
     def _claim_next_pending(self, lane: TaskLane) -> _PendingTask | None:
         """Atomically claim the oldest pending row (``pending -> running``) for *lane*."""
-        fetch_names = list(task_names_for_lane("fetch"))
         with self._session_factory() as session:
             repo = SQLAlchemyTaskRepository(session)
-            if lane == "fetch":
-                if not fetch_names:
+            if lane != "general":
+                lane_names = list(task_names_for_lane(lane))
+                if not lane_names:
                     return None
-                claimed = repo.claim_next_pending(task_funcs=fetch_names)
+                claimed = repo.claim_next_pending(task_funcs=lane_names)
             else:
-                claimed = repo.claim_next_pending(exclude_funcs=fetch_names)
+                dedicated_names: list[str] = []
+                for other_lane in ALL_LANES:
+                    if other_lane != "general":
+                        dedicated_names.extend(task_names_for_lane(other_lane))
+                claimed = repo.claim_next_pending(exclude_funcs=dedicated_names)
             if claimed is None:
                 return None
             session.commit()
@@ -296,6 +320,7 @@ class TaskManagerSystem:
                 is_user_cancelled=self._is_user_cancelled,
                 cancel_event=cancel_event,
                 already_running=True,
+                display_name=pending.name,
             )
         )
         with self._state_lock:
@@ -335,7 +360,31 @@ class TaskManagerSystem:
 
     def reload_cron_jobs(self) -> None:
         """Reload cron entries from the database (no ticker restart)."""
-        self._ticker.reload_cron_jobs(self.run_scheduled)
+        self._ticker.reload_cron_jobs(self._run_cron)
+
+    def _run_cron(
+        self,
+        display_name: str,
+        func_name: str,
+        params: dict | None = None,
+        *,
+        notify: bool | None = None,
+    ) -> int:
+        """Enqueue a cron-triggered run unless an identical run is already active."""
+        with self._session_factory() as session:
+            active_id = SQLAlchemyTaskRepository(session).find_active_task_id(
+                name=display_name,
+                task_func=func_name,
+                statuses=("pending", "running"),
+            )
+        if active_id is not None:
+            logger.warning(
+                "Cron task '{}' skipped — previous run (id={}) still active.",
+                display_name,
+                active_id,
+            )
+            return active_id
+        return self.run_scheduled(display_name, func_name, params, notify=notify)
 
     def run_task(
         self,
@@ -377,18 +426,30 @@ class TaskManagerSystem:
             raise ValidationError(f"Unknown task function: {func_name}")
         return self._enqueue(display_name, spec, params, notify=notify)
 
-    def run_task_now(self, task_id: int) -> None:
+    def run_task_now(self, task_id: int) -> int:
         """Look up a scheduled task by DB id and run it immediately."""
         with self._session_factory() as session:
-            task = SQLAlchemyTaskRepository(session).get_scheduled_task(task_id)
+            repo = SQLAlchemyTaskRepository(session)
+            task = repo.get_scheduled_task(task_id)
             if task is None:
                 raise NotFoundError(f"Scheduled task id={task_id} not found.")
             display_name = task.name
             func_name = task.task
             params = task.params or {}
             notify = bool(task.notify)
-
-        self.run_scheduled(display_name, func_name, params, notify=notify)
+            pending_id = repo.find_active_task_id(
+                name=display_name,
+                task_func=func_name,
+                statuses=("pending",),
+            )
+        if pending_id is not None:
+            logger.info(
+                "Scheduled task '{}' already pending (id={}) — skipping duplicate enqueue.",
+                display_name,
+                pending_id,
+            )
+            return pending_id
+        return self.run_scheduled(display_name, func_name, params, notify=notify)
 
     def cancel_task(self, task_id: int) -> str:
         """Atomically cancel a pending or running background task by *task_id*."""

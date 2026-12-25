@@ -12,7 +12,7 @@ from sqlalchemy import select
 from copixiv.core.exceptions import SourceChallengeError, ValidationError
 from copixiv.core.models import SOURCE_ESJ, TaskResult
 from copixiv.core.sources import SourceCredentialRecord, SourceRuntimeConfig
-from copixiv.db.models import Novel, Series
+from copixiv.db.models import Novel, Series, Setting
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
@@ -32,6 +32,16 @@ from copixiv.sources.esj.client import (
 from copixiv.sources.esj.parser import ESJ_PLACEHOLDER_AUTHORS, EsjBookCard, EsjBookListPage
 from copixiv.sources.esj.plugin import EsjSourcePlugin
 from copixiv.sources.registry import SourceRegistry
+
+_ESJ_UPDATE_CURSOR_KEY = "esj_book_update_cursor"
+_ESJ_UPDATE_FAV_CURSOR_KEY = "esj_book_update_fav_cursor"
+
+
+def _parse_cursor_id(raw: Any) -> int:
+    try:
+        return max(0, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        return 0
 
 
 @dataclass(frozen=True)
@@ -162,6 +172,7 @@ async def _ingest_esj_book_ids(
     source_registry: SourceRegistry | None,
     source_service: Any | None,
     on_progress: Callable[[str], Awaitable[None]] | None = None,
+    on_book_done: Callable[[str], Awaitable[None]] | None = None,
 ) -> BookOutcomeAccumulator:
     """Ingest a sequence of ESJ ``book_id`` values sequentially with progress reporting."""
     outcome = BookOutcomeAccumulator()
@@ -193,8 +204,12 @@ async def _ingest_esj_book_ids(
             reason = str(exc) or type(exc).__name__
             logger.warning(f"{prefix} 抓取 esj:{book_id} 失败: {reason}")
             outcome.record_failure(book_id, reason)
+            if on_book_done is not None:
+                await on_book_done(book_id)
             continue
         outcome.merge_outcome(out)
+        if on_book_done is not None:
+            await on_book_done(book_id)
 
     return outcome
 
@@ -561,6 +576,7 @@ async def fetch_esj_search(
     r18_only: bool = False,
     expand_authors: bool = True,
     max_books: int = 30,
+    skip_existing: bool = False,
     force: bool = False,
     session_factory: Any,
     file_storage: Any,
@@ -597,7 +613,7 @@ async def fetch_esj_search(
             r18_only=r18_only,
             expand_authors=expand_authors,
             max_books=max(0, max_books),
-            skip_existing=False,
+            skip_existing=skip_existing,
             force=force,
         ),
         _EsjDiscoveryDeps(
@@ -734,11 +750,12 @@ async def update_esj_library_books(
     """Incrementally check ESJZone books already in the library for new chapters."""
     registry, _plugin = _resolve_esj_plugin(source_registry, source_service)
     uow = SqlUnitOfWork(session_factory)
+    cursor_key = _ESJ_UPDATE_FAV_CURSOR_KEY if only_favourites else _ESJ_UPDATE_CURSOR_KEY
 
-    def _load_book_keys(uw: SqlUnitOfWork) -> list[str]:
+    def _base_stmt() -> Any:
         if only_favourites:
-            stmt = (
-                select(Series.source_key)
+            return (
+                select(Series.series_id, Series.source_key)
                 .join(Novel, Novel.series_id == Series.series_id)
                 .where(
                     Series.source == SOURCE_ESJ,
@@ -746,25 +763,62 @@ async def update_esj_library_books(
                     Novel.is_favourite.is_(True),
                 )
                 .distinct()
-                .order_by(Series.source_key)
+                .order_by(Series.series_id.asc())
             )
-        else:
-            stmt = (
-                select(Series.source_key).where(Series.source == SOURCE_ESJ).order_by(Series.series_id.desc())
-            )
-        if limit is not None and limit > 0:
-            stmt = stmt.limit(limit)
-        return [str(k).strip() for k in uw.session.execute(stmt).scalars().all() if str(k).strip()]
+        return (
+            select(Series.series_id, Series.source_key)
+            .where(Series.source == SOURCE_ESJ)
+            .order_by(Series.series_id.asc())
+        )
 
-    book_keys = await read_transaction(uow, _load_book_keys)
-    if not book_keys:
+    def _load_book_entries(uw: SqlUnitOfWork) -> list[tuple[int, str]]:
+        if limit is not None and limit > 0:
+            setting = uw.session.get(Setting, cursor_key)
+            cursor_id = _parse_cursor_id(setting.value if setting is not None else None)
+            rows = list(
+                uw.session.execute(_base_stmt().where(Series.series_id > cursor_id).limit(limit)).all()
+            )
+            remaining = limit - len(rows)
+            if remaining > 0 and cursor_id > 0:
+                rows.extend(
+                    uw.session.execute(
+                        _base_stmt().where(Series.series_id <= cursor_id).limit(remaining)
+                    ).all()
+                )
+        else:
+            rows = list(uw.session.execute(_base_stmt()).all())
+
+        entries: list[tuple[int, str]] = []
+        seen_keys: set[str] = set()
+        for sid, raw_key in rows:
+            key = str(raw_key).strip()
+            if not key or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            entries.append((int(sid), key))
+        return entries
+
+    book_entries = await read_transaction(uow, _load_book_entries)
+    if not book_entries:
         empty_msg = (
             "ESJ 追更: 书库中暂无收藏的 ESJ 书籍" if only_favourites else "ESJ 追更: 书库中暂无 ESJ 书籍"
         )
         return TaskResult(summary=empty_msg)
 
+    key_to_sid = {book_key: sid for sid, book_key in book_entries}
+
+    async def _persist_cursor(book_key: str) -> None:
+        sid = key_to_sid.get(book_key)
+        if sid is None:
+            return
+
+        def _save(uw: SqlUnitOfWork, last_sid: int = sid) -> None:
+            uw.session.merge(Setting(key=cursor_key, value=str(last_sid)))
+
+        await run_write_transaction(uow, _save)
+
     outcome = await _ingest_esj_book_ids(
-        book_keys,
+        [book_key for _, book_key in book_entries],
         prefix="ESJ 追更",
         force=force,
         session_factory=session_factory,
@@ -773,6 +827,7 @@ async def update_esj_library_books(
         source_registry=registry,
         source_service=source_service,
         on_progress=on_progress,
+        on_book_done=_persist_cursor,
     )
 
     return TaskResult(

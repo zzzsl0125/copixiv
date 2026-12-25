@@ -3219,6 +3219,11 @@
             "title": "Name",
             "type": "string"
           },
+          "schedulable": {
+            "default": true,
+            "title": "Schedulable",
+            "type": "boolean"
+          },
           "source": {
             "anyOf": [
               {

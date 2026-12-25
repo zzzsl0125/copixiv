@@ -23,10 +23,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from copixiv.core.models import TaskResult
-from copixiv.db.backup import (
-    backup_database as _dump_database,
-)
-from copixiv.db.backup import cleanup_old_backups
+from copixiv.db.backup import backup_database_async, cleanup_old_backups
 from copixiv.tasks.executor import TaskContext
 from copixiv.tasks.registry import register
 
@@ -74,8 +71,9 @@ async def backup_database(
     # test app can never write a dump into the production directory.
     backup_dir = ctx.backup_dir
 
-    # Both halves block on a subprocess / filesystem; keep them off the loop.
-    dest = await asyncio.to_thread(_dump_database, url, backup_dir)
+    await ctx.report_progress("数据库备份：正在执行 pg_dump…")
+    dest = await backup_database_async(url, backup_dir, timeout=None)
+    await ctx.report_progress("数据库备份：正在清理旧备份…")
     removed = await asyncio.to_thread(
         cleanup_old_backups,
         args.keep_count,

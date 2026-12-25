@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -21,6 +23,7 @@ from copixiv.pixiv.errors import PixivApiError
 
 RETIRE_AFTER_FAILURES = 3
 DEFINITIVE_STATUSES = frozenset({404, 410})
+_PROGRESS_INTERVAL_SEC = 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +196,7 @@ async def run_series_repair(
     client: PixivClient,
     *,
     max_series: int | None = None,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> TaskResult:
     """Repair missing/mismatched ``series_index`` values using Pixiv series rosters."""
     single_book_ids = await read_transaction(
@@ -300,7 +304,14 @@ async def run_series_repair(
 
         return len(fills), len(fixes)
 
-    for series_id in series_page:
+    total = len(series_page)
+    last_progress_at = 0.0
+    for idx, series_id in enumerate(series_page, 1):
+        if on_progress is not None:
+            now = time.monotonic()
+            if (now - last_progress_at) >= _PROGRESS_INTERVAL_SEC or idx == total:
+                last_progress_at = now
+                await on_progress(f"系列章节号修复：正在检查第 {idx}/{total} 个系列…")
         roster = await _fetch_roster(series_id)
         if roster is None:
             stats["failed"] += 1
@@ -318,13 +329,22 @@ async def run_series_repair(
 
         await run_write_transaction(uow, _retire_absent)
 
-    if stats["series_done"] == 0:
-        return TaskResult(summary="系列章节号检查: API 请求全部失败")
+    if stats["series_done"] == 0 and stats["failed"] > 0:
+        if not single_book_ids:
+            raise RuntimeError(f"系列章节号检查: 全部 {stats['failed']} 个系列 API 请求失败")
+        return TaskResult(
+            summary=(
+                f"系列章节号修复: 单本系列补号 {len(single_book_ids)} 本，"
+                f"但 {stats['failed']} 个多本系列 API 请求全部失败"
+            )
+        )
 
-    summary = (
-        f"系列章节号修复: 补号 {stats['filled']} 本, 纠正 {stats['fixed']} 本 "
-        f"(系列 {stats['series_done']}, 失败 {stats['failed']})"
-    )
+    parts: list[str] = []
+    if single_book_ids:
+        parts.append(f"单本补号 {len(single_book_ids)} 本")
+    parts.append(f"补号 {stats['filled']} 本")
+    parts.append(f"纠正 {stats['fixed']} 本")
+    summary = f"系列章节号修复: {', '.join(parts)} (系列 {stats['series_done']}, 失败 {stats['failed']})"
     if series_truncated:
         summary += "；本轮达上限，下轮续跑"
     return TaskResult(summary=summary)

@@ -13,17 +13,19 @@ from types import SimpleNamespace
 import pytest
 from pydantic import BaseModel, Field
 
+from copixiv.core.exceptions import ValidationError
 from copixiv.core.models import TaskResult
 from copixiv.core.sources import SourceRuntimeConfig
 from copixiv.db.backup import _connection_args, _pg_bin, backup_database, cleanup_old_backups
 from copixiv.features.library.ingest import parse_filename
 from copixiv.storage.encoding import decode_text_bytes
+from copixiv.tasks import api as task_api
 from copixiv.tasks import registry
 from copixiv.tasks.cron import CRON_TIMEZONE, CronTicker, next_occurrence
 from copixiv.tasks.executor import TaskContext, TaskExecutor
 from copixiv.tasks.maintenance.series import FixSeriesIndexArgs
 from copixiv.tasks.novels import FailedRetryArgs
-from copixiv.tasks.schemas import ScheduledTaskResponse
+from copixiv.tasks.schemas import ScheduledTaskResponse, TaskMethod
 from copixiv.tasks.sources import EsjBookUpdateArgs, EsjRankingArgs
 
 
@@ -84,10 +86,18 @@ def test_registry_schema_and_describe_tasks(monkeypatch: pytest.MonkeyPatch):
     assert args["ids"]["required"] is True
     assert args["ids"]["type"] == "array"
 
+    assert registry.ALL_LANES == ("pixiv", "esj", "fetch", "general")
     assert "novel_fetch" not in described
     assert "refetch_missing_source" not in described
     assert described["esj_ranking"]["source"] == "esj"
     assert described["novel_follow"]["source"] == "pixiv"
+    assert described["novel_follow"]["schedulable"] is True
+    assert described["batch_export"]["schedulable"] is False
+    assert described["unit_sample"]["schedulable"] is True
+    assert TaskMethod.model_validate(described["batch_export"]).schedulable is False
+    assert TaskMethod.model_validate(described["novel_follow"]).schedulable is True
+    with pytest.raises(ValidationError, match="任务 batch_export 不支持配置为计划任务"):
+        task_api._validate_task_function("batch_export")
     assert described["fix_series_index"]["default_notify"] is False
     assert described["novel_follow"]["default_notify"] is True
     assert FailedRetryArgs(source="  ", limit="").source is None
@@ -373,6 +383,29 @@ async def test_task_executor_lifecycle_timeouts_and_notify_override(monkeypatch:
             notify=override,
         )  # type: ignore[arg-type]
         assert bool(ntf.calls) is expect
+
+    # display_name overrides notification task_name; None falls back to spec.name
+    ntf.calls.clear()
+    await ex.run_and_record(
+        registry.TaskSpec(name="spec_fn_name", description="", func=_ok0, notify=True),
+        {},
+        8,
+        recorder=rec,
+        notifier=ntf,
+        display_name="Friendly Schedule Name",
+    )  # type: ignore[arg-type]
+    assert ntf.calls[-1]["task_name"] == "Friendly Schedule Name"
+
+    ntf.calls.clear()
+    await ex.run_and_record(
+        registry.TaskSpec(name="spec_fn_name", description="", func=_ok0, notify=True),
+        {},
+        9,
+        recorder=rec,
+        notifier=ntf,
+        display_name=None,
+    )  # type: ignore[arg-type]
+    assert ntf.calls[-1]["task_name"] == "spec_fn_name"
 
 
 @pytest.mark.asyncio

@@ -245,6 +245,7 @@ class TaskExecutor:
         is_user_cancelled: Callable[[int], bool] | None = None,
         cancel_event: threading.Event | None = None,
         already_running: bool = False,
+        display_name: str | None = None,
     ) -> None:
         """Execute a task, record history, and send notifications."""
         name = spec.name
@@ -259,6 +260,7 @@ class TaskExecutor:
             is_user_cancelled=is_user_cancelled,
             cancel_event=cancel_event,
             already_running=already_running,
+            display_name=display_name,
         )
 
     async def _run_inner(
@@ -273,6 +275,7 @@ class TaskExecutor:
         is_user_cancelled: Callable[[int], bool] | None = None,
         cancel_event: threading.Event | None = None,
         already_running: bool = False,
+        display_name: str | None = None,
     ) -> None:
         """Body of the task lifecycle — status tracking + execution."""
         name = spec.name
@@ -368,7 +371,7 @@ class TaskExecutor:
         should_notify = spec.notify if notify is None else notify
         if notifier is not None and should_notify:
             await notifier.send_task_result(
-                task_name=name,
+                task_name=display_name or spec.name,
                 status=status,
                 duration=duration,
                 error=error_msg,

@@ -7,18 +7,23 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from fastapi import BackgroundTasks
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from copixiv.core.exceptions import ValidationError
 from copixiv.core.models import TaskResult
 from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.storage.file_storage import FileStorage
+from copixiv.tasks import api as task_api
 from copixiv.tasks import registry
 from copixiv.tasks.batch import BatchExportArgs, batch_export
 from copixiv.tasks.cron import CRON_TIMEZONE
 from copixiv.tasks.executor import TaskContext
+from copixiv.tasks.history_repo import SQLAlchemyTaskRepository
 from copixiv.tasks.manager import TaskManagerSystem
+from copixiv.tasks.schemas import ScheduledTaskCreate, ScheduledTaskUpdate
 
 
 class _EchoArgs(BaseModel):
@@ -395,9 +400,9 @@ async def test_scheduled_notify_override_propagates_through_run_task_now_and_cro
         by_func = {r.task_func: r for r in rows}
         assert by_func["_test_notify_default_true"].notify is False
         assert by_func["_test_notify_default_false"].notify is True
-        assert [c["task_name"] for c in notifier.calls] == ["_test_notify_default_false"]
+        assert [c["task_name"] for c in notifier.calls] == ["Loud Default-False"]
 
-        # 2. CronTicker propagates ScheduledTask.notify when firing due jobs
+        # 2. CronTicker propagates ScheduledTask.notify and display name when firing due jobs
         notifier.calls.clear()
         assert mgr._ticker._entries[sched_suppress_id].notify is False
         assert mgr._ticker._entries[sched_force_id].notify is True
@@ -412,6 +417,320 @@ async def test_scheduled_notify_override_propagates_through_run_task_now_and_cro
         cron_by_func = {r.task_func: r for r in all_rows[2:]}
         assert cron_by_func["_test_notify_default_true"].notify is False
         assert cron_by_func["_test_notify_default_false"].notify is True
-        assert [c["task_name"] for c in notifier.calls] == ["_test_notify_default_false"]
+        assert [c["task_name"] for c in notifier.calls] == ["Loud Default-False"]
+
+        # 3. Direct run_task falls back to spec.name in notifications
+        notifier.calls.clear()
+        mgr.run_task("_test_notify_default_true")
+        await _wait_for_history_count(5)
+        assert [c["task_name"] for c in notifier.calls] == ["_test_notify_default_true"]
     finally:
         await mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_four_lane_routing_including_null_and_unknown_task_func(
+    committed_session_factory,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    executed: list[tuple[str, str]] = []
+    done_event = asyncio.Event()
+
+    for lane in registry.ALL_LANES:
+        fn_name = f"_test_4lane_{lane}"
+
+        def _make_fn(label: str):
+            async def _fn(args: _EchoArgs, ctx: TaskContext):
+                del ctx
+                executed.append((label, args.value))
+                if len(executed) >= 4:
+                    done_event.set()
+                return TaskResult(summary=f"{label}:{args.value}")
+
+            return _fn
+
+        registry.register(fn_name, args=_EchoArgs, lane=lane)(_make_fn(lane))
+        monkeypatch.setitem(registry._registry, fn_name, registry._registry[fn_name])
+
+    now = datetime.now(UTC)
+    mgr = TaskManagerSystem(committed_session_factory)
+
+    # Verify strict per-lane claim isolation before starting worker loops
+    with committed_session_factory() as session:
+        rows = [
+            models.TaskHistory(
+                name="r_pixiv", task_func="_test_4lane_pixiv", arguments={}, status="pending", start_time=now
+            ),
+            models.TaskHistory(
+                name="r_esj", task_func="_test_4lane_esj", arguments={}, status="pending", start_time=now
+            ),
+            models.TaskHistory(
+                name="r_fetch", task_func="_test_4lane_fetch", arguments={}, status="pending", start_time=now
+            ),
+            models.TaskHistory(name="r_null", task_func=None, arguments={}, status="pending", start_time=now),
+            models.TaskHistory(
+                name="r_unknown",
+                task_func="no_such_func_4lane",
+                arguments={},
+                status="pending",
+                start_time=now,
+            ),
+        ]
+        session.add_all(rows)
+        session.commit()
+        pixiv_id, esj_id, fetch_id, null_id, unknown_id = [r.id for r in rows]
+
+    c_pixiv = mgr._claim_next_pending("pixiv")
+    c_esj = mgr._claim_next_pending("esj")
+    c_fetch = mgr._claim_next_pending("fetch")
+    c_general_1 = mgr._claim_next_pending("general")
+    c_general_2 = mgr._claim_next_pending("general")
+    c_general_3 = mgr._claim_next_pending("general")
+
+    assert c_pixiv is not None
+    assert c_pixiv.task_id == pixiv_id
+    assert c_esj is not None
+    assert c_esj.task_id == esj_id
+    assert c_fetch is not None
+    assert c_fetch.task_id == fetch_id
+    assert c_general_1 is not None
+    assert c_general_1.task_id == null_id
+    assert c_general_2 is not None
+    assert c_general_2.task_id == unknown_id
+    assert c_general_3 is None
+
+    # Now start manager (cleans those running rows to interrupted) and verify live 4-lane execution + null failure
+    await mgr.start()
+    try:
+        with committed_session_factory() as session:
+            live_null = models.TaskHistory(
+                name="live_null",
+                task_func=None,
+                arguments={},
+                status="pending",
+                start_time=now,
+            )
+            session.add(live_null)
+            session.commit()
+            live_null_id = live_null.id
+
+        ids = {
+            lane: mgr.run_task(f"_test_4lane_{lane}", {"value": lane.upper()}) for lane in registry.ALL_LANES
+        }
+        await asyncio.wait_for(done_event.wait(), timeout=5.0)
+
+        for _ in range(50):
+            with committed_session_factory() as session:
+                check_ids = [*ids.values(), live_null_id]
+                statuses = [session.get(models.TaskHistory, tid).status for tid in check_ids]
+                if all(s in ("success", "failed") for s in statuses):
+                    break
+            await asyncio.sleep(0.05)
+
+        with committed_session_factory() as session:
+            for lane, tid in ids.items():
+                row = session.get(models.TaskHistory, tid)
+                assert row.status == "success"
+                assert row.result["summary"] == f"{lane}:{lane.upper()}"
+            null_row = session.get(models.TaskHistory, live_null_id)
+            assert null_row.status == "failed"
+            assert "(空)" in null_row.result["summary"]
+    finally:
+        await mgr.stop()
+
+
+def test_api_rejects_non_schedulable_task_create_and_update(
+    committed_session_factory,
+):
+    mgr = TaskManagerSystem(committed_session_factory)
+    uow = SqlUnitOfWork(committed_session_factory)
+
+    # 1. Create with non-schedulable task is rejected
+    with pytest.raises(ValidationError, match="任务 batch_export 不支持配置为计划任务"):
+        task_api.create_scheduled_task(
+            BackgroundTasks(),
+            ScheduledTaskCreate(name="Bad Export", task="batch_export", cron="0 3 * * *"),
+            mgr,
+            uow,
+        )
+
+    # 2. Updating a normal scheduled task to batch_export is rejected
+    created = task_api.create_scheduled_task(
+        BackgroundTasks(),
+        ScheduledTaskCreate(name="Good", task="check_epub", cron="0 3 * * *"),
+        mgr,
+        uow,
+    )
+    with pytest.raises(ValidationError, match="任务 batch_export 不支持配置为计划任务"):
+        task_api.update_scheduled_task(
+            BackgroundTasks(),
+            created.id,
+            ScheduledTaskUpdate(task="batch_export"),
+            mgr,
+            uow,
+        )
+
+    # 3. Editing metadata of a legacy batch_export row without changing task is allowed
+    with committed_session_factory() as session:
+        legacy = models.ScheduledTask(
+            name="Legacy Export",
+            task="batch_export",
+            cron="0 3 * * *",
+            is_enabled=True,
+            notify=False,
+            sort_index=10,
+        )
+        session.add(legacy)
+        session.commit()
+        legacy_id = legacy.id
+
+    updated = task_api.update_scheduled_task(
+        BackgroundTasks(),
+        legacy_id,
+        ScheduledTaskUpdate(task="batch_export", name="Legacy Export Disabled", is_enabled=False),
+        mgr,
+        uow,
+    )
+    assert updated.name == "Legacy Export Disabled"
+    assert updated.is_enabled is False
+
+
+def test_cron_and_manual_dedup(
+    committed_session_factory,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    @registry.register("_test_dedup_task", lane="general", notify=False)
+    async def _dedup_fn(ctx: TaskContext):
+        del ctx
+        return TaskResult(summary="ok")
+
+    monkeypatch.setitem(registry._registry, "_test_dedup_task", registry._registry["_test_dedup_task"])
+
+    with committed_session_factory() as session:
+        sched = models.ScheduledTask(
+            name="Dedup Job",
+            task="_test_dedup_task",
+            cron="0 3 * * *",
+            is_enabled=True,
+            notify=False,
+            sort_index=0,
+        )
+        session.add(sched)
+        session.commit()
+        sched_id = sched.id
+
+    mgr = TaskManagerSystem(committed_session_factory)
+
+    # 1. Cron enqueues first run, then skips duplicates while pending
+    id1 = mgr._run_cron("Dedup Job", "_test_dedup_task", {})
+    assert mgr._run_cron("Dedup Job", "_test_dedup_task", {}) == id1
+
+    # 2. Manual run_task_now skips duplicate while pending
+    assert mgr.run_task_now(sched_id) == id1
+
+    # 3. Once row becomes running: cron still skips, manual allows ONE follow-up pending run
+    with committed_session_factory() as session:
+        row = session.get(models.TaskHistory, id1)
+        row.status = "running"
+        session.commit()
+
+    assert mgr._run_cron("Dedup Job", "_test_dedup_task", {}) == id1
+    id2 = mgr.run_task_now(sched_id)
+    assert id2 != id1
+    # Second manual click coalesces onto the already-pending follow-up run
+    assert mgr.run_task_now(sched_id) == id2
+
+    # 4. After both are terminal, cron enqueues a fresh row
+    with committed_session_factory() as session:
+        for tid in (id1, id2):
+            session.get(models.TaskHistory, tid).status = "success"
+        session.commit()
+
+    id3 = mgr._run_cron("Dedup Job", "_test_dedup_task", {})
+    assert id3 not in (id1, id2)
+
+
+def test_prune_history_strips_logs_and_deletes_old_terminal_rows(committed_session_factory):
+    now = datetime.now(UTC)
+    with committed_session_factory() as session:
+        old_success_1 = models.TaskHistory(
+            name="old_1",
+            task_func="check_epub",
+            status="success",
+            start_time=now - timedelta(days=120),
+            end_time=now - timedelta(days=120),
+            result={"summary": "s1", "log": "L1"},
+        )
+        old_failed_2 = models.TaskHistory(
+            name="old_2",
+            task_func="check_epub",
+            status="failed",
+            start_time=now - timedelta(days=100),
+            end_time=now - timedelta(days=100),
+            result={"summary": "s2", "log": "L2"},
+        )
+        mid_success_3 = models.TaskHistory(
+            name="mid_3",
+            task_func="check_epub",
+            status="success",
+            start_time=now - timedelta(days=45),
+            end_time=now - timedelta(days=45),
+            result={"summary": "s3", "log": "L3"},
+        )
+        old_running_4 = models.TaskHistory(
+            name="old_running_4",
+            task_func="check_epub",
+            status="running",
+            start_time=now - timedelta(days=120),
+            result={"summary": "s4", "log": "L4"},
+        )
+        recent_success_5 = models.TaskHistory(
+            name="recent_5",
+            task_func="check_epub",
+            status="success",
+            start_time=now - timedelta(days=5),
+            end_time=now - timedelta(days=5),
+            result={"summary": "s5", "log": "L5"},
+        )
+        session.add_all([old_success_1, old_failed_2, mid_success_3, old_running_4, recent_success_5])
+        session.commit()
+        ids = [old_success_1.id, old_failed_2.id, mid_success_3.id, old_running_4.id, recent_success_5.id]
+
+    # First run with keep_min_rows=5: strips logs on 3 aged terminal rows, deletes 0 rows
+    with committed_session_factory() as session:
+        logs_stripped, rows_deleted = SQLAlchemyTaskRepository(session).prune_history(
+            log_retention_days=30,
+            row_retention_days=90,
+            keep_min_rows=5,
+        )
+        session.commit()
+
+    assert logs_stripped == 3
+    assert rows_deleted == 0
+
+    with committed_session_factory() as session:
+        assert "log" not in session.get(models.TaskHistory, ids[0]).result
+        assert "log" not in session.get(models.TaskHistory, ids[1]).result
+        assert "log" not in session.get(models.TaskHistory, ids[2]).result
+        assert session.get(models.TaskHistory, ids[2]).result["summary"] == "s3"
+        assert session.get(models.TaskHistory, ids[3]).result["log"] == "L4"
+        assert session.get(models.TaskHistory, ids[4]).result["log"] == "L5"
+
+    # Second run with keep_min_rows=3: deletes the 2 oldest terminal rows (>90d), keeps newest 3 (including old_running_4)
+    with committed_session_factory() as session:
+        logs_stripped_2, rows_deleted_2 = SQLAlchemyTaskRepository(session).prune_history(
+            log_retention_days=30,
+            row_retention_days=90,
+            keep_min_rows=3,
+        )
+        session.commit()
+
+    assert logs_stripped_2 == 0
+    assert rows_deleted_2 == 2
+
+    with committed_session_factory() as session:
+        assert session.get(models.TaskHistory, ids[0]) is None
+        assert session.get(models.TaskHistory, ids[1]) is None
+        assert session.get(models.TaskHistory, ids[2]) is not None
+        assert session.get(models.TaskHistory, ids[3]) is not None
+        assert session.get(models.TaskHistory, ids[4]) is not None

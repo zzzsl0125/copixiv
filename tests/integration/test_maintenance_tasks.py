@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,16 +12,24 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import select
 from tests.factories import make_local_novel, make_test_app, seed_novels, write_epub_zip
 
 from copixiv.core.draft import build_novel
 from copixiv.db import models
+from copixiv.db.backup import backup_database_async
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.failures.repo import FailedNovelRepository
 from copixiv.features.novels.ingest import IngestOutcome
 from copixiv.features.novels.use_cases import discovery as discovery_mod
 from copixiv.features.novels.use_cases.discovery import fan_out_author_fetch, fetch_author_novels
+from copixiv.features.novels.use_cases.epub_reconcile import (
+    _sweep,
+    _SweepCancelledError,
+    reconcile_epub_status,
+)
+from copixiv.features.series.service import run_series_repair
 from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.pixiv.errors import PixivApiError
 from copixiv.sources import LocalSourcePlugin, PixivSourcePlugin, SourceRegistry
@@ -27,6 +37,7 @@ from copixiv.sources.esj import EsjSourcePlugin
 from copixiv.storage.file_storage import FileStorage
 from copixiv.tasks import registry
 from copixiv.tasks.executor import TaskContext
+from copixiv.tasks.maintenance import backup as backup_task_mod
 from copixiv.tasks.maintenance.epub import check_epub
 from copixiv.tasks.maintenance.files import PruneOrphanFilesArgs, prune_orphan_files
 from copixiv.tasks.maintenance.series import FixSeriesIndexArgs, fix_series_index
@@ -97,6 +108,10 @@ async def test_fix_series_index_args_single_multi_retirement_and_cap(uow: SqlUni
     )
     assert legacy.max_series == 200
     assert FixSeriesIndexArgs.model_validate({"max_series": ""}).max_series is None
+    with pytest.raises(ValidationError):
+        FixSeriesIndexArgs(max_series=0)
+    with pytest.raises(ValidationError):
+        FixSeriesIndexArgs(max_series=-1)
     assert registry.get_spec("fix_series_index").notify is False  # type: ignore[union-attr]
 
     with uow.begin():
@@ -142,10 +157,14 @@ async def test_fix_series_index_args_single_multi_retirement_and_cap(uow: SqlUni
     fake_pixiv_client.errors[("novel_series", 40)] = PixivApiError("gone", status_code=404)
 
     ctx = TaskContext(uow=uow, source_registry=SourceRegistry([PixivSourcePlugin(client=fake_pixiv_client)]))
-    assert "本轮达上限" in (await fix_series_index(FixSeriesIndexArgs(max_series=1), ctx)).summary
+    first_summary = (await fix_series_index(FixSeriesIndexArgs(max_series=1), ctx)).summary
+    assert "本轮达上限" in first_summary
+    assert "单本补号 1 本" in first_summary
     await fix_series_index(FixSeriesIndexArgs(), ctx)
-    await fix_series_index(FixSeriesIndexArgs(), ctx)
-    await fix_series_index(FixSeriesIndexArgs(), ctx)
+    with pytest.raises(RuntimeError, match="全部 1 个系列 API 请求失败"):
+        await fix_series_index(FixSeriesIndexArgs(), ctx)
+    with pytest.raises(RuntimeError, match="全部 1 个系列 API 请求失败"):
+        await fix_series_index(FixSeriesIndexArgs(), ctx)
     with uow.begin():
         assert (
             uow.session.get(models.Novel, 1).series_index,
@@ -470,3 +489,246 @@ async def test_retry_failed_chunk_batches(
     )
     assert chunks == [50, 10]
     assert "成功 60/60" in res.summary
+
+
+@pytest.mark.asyncio
+async def test_backup_database_async_cancel_timeout_error_and_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    secret_url = "postgresql+psycopg2://u:SUPER_SECRET_PW@127.0.0.1:5433/db"
+
+    class _FakeProc:
+        def __init__(self, *, returncode=0, stderr=b"", hang=False, ignore_terminate=False):
+            self.returncode = returncode if not hang else None
+            self._stderr = stderr
+            self._hang = hang
+            self._ignore_terminate = ignore_terminate
+            self.terminated = False
+            self.killed = False
+            self.waited = False
+            self._stopped = asyncio.Event()
+
+        async def communicate(self):
+            if self._hang:
+                await self._stopped.wait()
+            return b"", self._stderr
+
+        def terminate(self):
+            self.terminated = True
+            if not self._ignore_terminate:
+                self.returncode = -15
+                self._stopped.set()
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+            self._stopped.set()
+
+        async def wait(self):
+            await self._stopped.wait()
+            self.waited = True
+            return self.returncode
+
+    # 1. Non-zero exit redacts password and cleans temp file
+    async def _fail_exec(*cmd, **_kw):
+        tmp_file = Path(cmd[cmd.index("--file") + 1])
+        tmp_file.write_bytes(b"partial")
+        return _FakeProc(returncode=1, stderr=b"bad auth for SUPER_SECRET_PW")
+
+    monkeypatch.setattr("copixiv.db.backup.asyncio.create_subprocess_exec", _fail_exec)
+    with pytest.raises(RuntimeError, match="pg_dump failed") as ei:
+        await backup_database_async(secret_url, backup_dir=str(tmp_path))
+    assert "SUPER_SECRET_PW" not in str(ei.value)
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # 2. Cancellation terminates, escalates to kill when SIGTERM ignored, cleans temp file
+    cancel_proc = _FakeProc(hang=True, ignore_terminate=True)
+    started = asyncio.Event()
+
+    async def _hang_exec(*cmd, **_kw):
+        tmp_file = Path(cmd[cmd.index("--file") + 1])
+        tmp_file.write_bytes(b"partial")
+        started.set()
+        return cancel_proc
+
+    monkeypatch.setattr("copixiv.db.backup.asyncio.create_subprocess_exec", _hang_exec)
+    task = asyncio.create_task(backup_database_async(secret_url, backup_dir=str(tmp_path)))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancel_proc.terminated is True
+    assert cancel_proc.killed is True
+    assert cancel_proc.waited is True
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # 3. Timeout terminates and raises sanitized RuntimeError
+    timeout_proc = _FakeProc(hang=True)
+
+    async def _timeout_exec(*cmd, **_kw):
+        tmp_file = Path(cmd[cmd.index("--file") + 1])
+        tmp_file.write_bytes(b"partial")
+        return timeout_proc
+
+    monkeypatch.setattr("copixiv.db.backup.asyncio.create_subprocess_exec", _timeout_exec)
+    with pytest.raises(RuntimeError, match="timed out") as ti:
+        await backup_database_async(secret_url, backup_dir=str(tmp_path), timeout=0.05)
+    assert "SUPER_SECRET_PW" not in str(ti.value)
+    assert timeout_proc.terminated is True
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # 4. Success atomically replaces final dump file
+    async def _ok_exec(*cmd, **_kw):
+        tmp_file = Path(cmd[cmd.index("--file") + 1])
+        tmp_file.write_bytes(b"PGDMP-ok")
+        return _FakeProc(returncode=0)
+
+    monkeypatch.setattr("copixiv.db.backup.asyncio.create_subprocess_exec", _ok_exec)
+    dest = Path(await backup_database_async(secret_url, backup_dir=str(tmp_path)))
+    assert dest.read_bytes() == b"PGDMP-ok"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+@pytest.mark.asyncio
+async def test_backup_database_task_reports_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    dest = tmp_path / "2026-W52.dump"
+    dest.write_bytes(b"dump-bytes")
+    events: list[str] = []
+
+    async def _fake_dump(url: str, backup_dir: str | None = None, *, timeout: float | None = None) -> str:
+        assert timeout is None
+        assert backup_dir == str(tmp_path)
+        assert url == "postgresql+psycopg2://u:p@localhost/db"
+        events.append("dump")
+        return str(dest)
+
+    def _fake_cleanup(keep_count: int, backup_dir: str | None = None) -> list[str]:
+        assert keep_count == 4
+        assert backup_dir == str(tmp_path)
+        events.append("cleanup")
+        return []
+
+    monkeypatch.setattr(backup_task_mod, "backup_database_async", _fake_dump)
+    monkeypatch.setattr(backup_task_mod, "cleanup_old_backups", _fake_cleanup)
+    monkeypatch.setattr(
+        backup_task_mod,
+        "_database_url",
+        lambda _ctx: "postgresql+psycopg2://u:p@localhost/db",
+    )
+
+    class _ProgressCtx(TaskContext):
+        async def report_progress(self, progress) -> None:
+            events.append(f"progress:{progress}")
+
+    res = await backup_task_mod.backup_database(
+        backup_task_mod.BackupDatabaseArgs(keep_count=4),
+        _ProgressCtx(backup_dir=str(tmp_path)),
+    )
+    assert "数据库备份完成" in res.summary
+    assert events[0].startswith("progress:")
+    assert events[1] == "dump"
+    assert events[2].startswith("progress:")
+    assert events[3] == "cleanup"
+
+
+@pytest.mark.asyncio
+async def test_check_epub_cancellation_and_progress(uow: SqlUnitOfWork):
+    # Pre-set cancel_event inside _sweep
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(_SweepCancelledError):
+        _sweep([(1, None, False, False)], cancel_event=ev)
+
+    # Cancel event tripping mid-sweep (row 256)
+    class _TripAfterEvent:
+        def __init__(self):
+            self.checks = 0
+
+        def is_set(self) -> bool:
+            self.checks += 1
+            return self.checks >= 2
+
+    rows = [(i, None, False, False) for i in range(1, 260)]
+    with pytest.raises(_SweepCancelledError):
+        _sweep(rows, cancel_event=_TripAfterEvent())  # type: ignore[arg-type]
+
+    # Seed one novel so reconcile_epub_status executes a sweep chunk
+    with uow.begin():
+        seed_novels(uow, [build_novel(id=501, title="P501", author_id=1, author_name="A")])
+
+    with pytest.raises(asyncio.CancelledError):
+        await reconcile_epub_status(uow, cancel_event=ev)
+
+    progress: list[str] = []
+
+    async def _on_progress(msg: str) -> None:
+        progress.append(msg)
+
+    await reconcile_epub_status(uow, on_progress=_on_progress)
+    assert any("EPUB 状态检查：已核对 1 本" in p for p in progress)
+
+
+@pytest.mark.asyncio
+async def test_fix_series_index_all_failed_and_progress(uow: SqlUnitOfWork, fake_pixiv_client):
+    with uow.begin():
+        seed_novels(
+            uow,
+            [
+                build_novel(
+                    id=801, title="M1", author_id=1, author_name="A", series_id=80, series_name="S80"
+                ),
+                build_novel(
+                    id=802, title="M2", author_id=1, author_name="A", series_id=80, series_name="S80"
+                ),
+            ],
+        )
+    fake_pixiv_client.errors[("novel_series", 80)] = PixivApiError("down", status_code=500)
+
+    progress: list[str] = []
+
+    async def _on_progress(msg: str) -> None:
+        progress.append(msg)
+
+    with pytest.raises(RuntimeError, match="全部 1 个系列 API 请求失败"):
+        await run_series_repair(uow=uow, client=fake_pixiv_client, on_progress=_on_progress)
+    assert progress == ["系列章节号修复：正在检查第 1/1 个系列…"]
+
+    # With a single-book repair succeeding alongside a failing multi-book series, return warning summary.
+    with uow.begin():
+        seed_novels(
+            uow,
+            [
+                build_novel(
+                    id=811, title="Solo", author_id=1, author_name="A", series_id=81, series_name="S81"
+                ),
+            ],
+        )
+    res = await run_series_repair(uow=uow, client=fake_pixiv_client)
+    assert "单本系列补号 1 本" in res.summary
+    assert "1 个多本系列 API 请求全部失败" in res.summary
+
+
+@pytest.mark.asyncio
+async def test_prune_orphan_files_respects_export_retention_hours(uow: SqlUnitOfWork, tmp_path: Path):
+    dl, exp = tmp_path / "download", tmp_path / "exports"
+    dl.mkdir(parents=True)
+    exp.mkdir(parents=True)
+
+    recent_zip = exp / "batch_export_recent.zip"
+    expired_zip = exp / "batch_export_expired.zip"
+    recent_zip.write_bytes(b"recent")
+    expired_zip.write_bytes(b"expired")
+
+    now = time.time()
+    os.utime(recent_zip, (now - 3600, now - 3600))  # 1 hour old
+    os.utime(expired_zip, (now - 50 * 3600, now - 50 * 3600))  # 50 hours old
+
+    with uow.begin():
+        uow.session.merge(models.Setting(key="export_retention_hours", value="48"))
+
+    reg = SourceRegistry([PixivSourcePlugin(), LocalSourcePlugin(), EsjSourcePlugin()])
+    ctx = TaskContext(uow=uow, file_storage=FileStorage(str(dl)), exports_dir=str(exp), source_registry=reg)
+    await prune_orphan_files(PruneOrphanFilesArgs(apply=True, min_age_days=0), ctx)
+
+    assert recent_zip.exists()
+    assert not expired_zip.exists()

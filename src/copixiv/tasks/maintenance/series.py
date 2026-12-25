@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from copixiv.core.models import SOURCE_PIXIV, TaskResult
 from copixiv.features.series.service import run_series_repair
@@ -17,7 +17,11 @@ class FixSeriesIndexArgs(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    max_series: BlankToNoneInt = 200
+    max_series: BlankToNoneInt = Field(
+        default=200,
+        ge=1,
+        description="单轮最多检查系列数（留空不限）",
+    )
 
 
 @register(
@@ -42,6 +46,7 @@ async def fix_series_index(
         uow=ctx.require_uow(),
         client=client,
         max_series=args.max_series,
+        on_progress=ctx.report_progress,
     )
 
 

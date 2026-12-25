@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from copixiv.core import naming as formats
 from copixiv.core.models import TaskResult
 from copixiv.db.tx import read_transaction
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
+from copixiv.features.system.service import resolve_export_retention_hours
 from copixiv.log import logger
 from copixiv.sources import build_default_source_registry
 from copixiv.storage.orphan_cleanup import (
@@ -42,6 +44,29 @@ class PruneOrphanFilesArgs(BaseModel):
     )
 
 
+def _collect_expired_exports(
+    exports_path: Path,
+    min_age_seconds: float,
+    now: float,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> list[tuple[Path, int]]:
+    """Collect expired ``batch_export_*.zip`` files off the event loop."""
+    if not exports_path.is_dir():
+        return []
+    expired: list[tuple[Path, int]] = []
+    for entry in exports_path.glob(f"{EXPORT_FILE_PREFIX}*.zip"):
+        if cancel_event is not None and cancel_event.is_set():
+            raise CleanupCancelledError
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        if entry.is_file() and (now - st.st_mtime) >= min_age_seconds:
+            expired.append((entry, st.st_size))
+    return expired
+
+
 @register(
     "prune_orphan_files",
     description="清理磁盘上没有任何小说行指向的遗留文件（默认只统计不删）",
@@ -60,9 +85,12 @@ async def prune_orphan_files(
     if not root.is_dir():
         return TaskResult(summary=f"孤儿文件清理: 下载目录不存在 {root}")
 
-    id_paths = await read_transaction(
+    id_paths, export_retention_hours = await read_transaction(
         ctx.require_uow(),
-        lambda uw: SQLAlchemyNovelRepository(uw.session).list_all_id_paths(),
+        lambda uw: (
+            SQLAlchemyNovelRepository(uw.session).list_all_id_paths(),
+            resolve_export_retention_hours(uw.session),
+        ),
     )
     known_paths: set[Path] = set()
     for _nid, raw_path in id_paths:
@@ -84,18 +112,21 @@ async def prune_orphan_files(
     except CleanupCancelledError as exc:
         raise asyncio.CancelledError from exc
     if ctx.exports_dir:
-        exports_path = Path(ctx.exports_dir)
-        if exports_path.is_dir():
-            min_age_seconds = args.min_age_days * 86400
-            for entry in exports_path.glob(f"{EXPORT_FILE_PREFIX}*.zip"):
-                if ctx.cancel_event.is_set():
-                    raise asyncio.CancelledError
-                try:
-                    st = entry.stat()
-                except OSError:
-                    continue
-                if entry.is_file() and (now - st.st_mtime) >= min_age_seconds:
-                    orphans.append((entry, st.st_size))
+        min_age_seconds = max(
+            args.min_age_days * 86400,
+            export_retention_hours * 3600,
+        )
+        try:
+            expired_exports = await asyncio.to_thread(
+                _collect_expired_exports,
+                Path(ctx.exports_dir),
+                min_age_seconds,
+                now,
+                cancel_event=ctx.cancel_event,
+            )
+        except CleanupCancelledError as exc:
+            raise asyncio.CancelledError from exc
+        orphans.extend(expired_exports)
     registry = ctx.source_registry or build_default_source_registry()
     protected_top_dirs = {formats.source_subdir(s) for s in registry.sources()}
 

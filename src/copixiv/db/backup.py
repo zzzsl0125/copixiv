@@ -7,12 +7,14 @@ ISO week (e.g. ``2026-W27.dump``), with retention managed by
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import logging
 import os
 import shutil
 import subprocess
 import uuid
+from contextlib import suppress
 from datetime import date
 from pathlib import Path
 
@@ -133,6 +135,96 @@ def backup_database(
         tmp_dest.unlink(missing_ok=True)
         raise
 
+    return str(dest)
+
+
+async def _stop_subprocess(proc: asyncio.subprocess.Process) -> None:
+    """Terminate *proc* gracefully, escalating to ``kill()`` after 2 seconds."""
+    if proc.returncode is not None:
+        return
+    with suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except (TimeoutError, asyncio.CancelledError):
+        with suppress(ProcessLookupError):
+            proc.kill()
+        with suppress(ProcessLookupError):
+            await proc.wait()
+
+
+async def backup_database_async(
+    database_url: str,
+    backup_dir: str | None = None,
+    *,
+    timeout: float | None = None,
+) -> str:
+    """Create a ``pg_dump -Fc`` backup asynchronously with cancellation support.
+
+    Writes to a sibling temp file and atomically replaces the ISO-week dump
+    only after ``pg_dump`` exits cleanly. On cancellation or timeout the child
+    process is terminated (escalating to ``kill`` after 2s) and the temp file
+    is removed.
+    """
+    if backup_dir is None:
+        backup_dir = "backups"
+    backup_path = Path(backup_dir)
+    backup_path.mkdir(parents=True, exist_ok=True)
+
+    url = make_url(database_url)
+    safe_url = url.render_as_string(hide_password=True)
+    secret_pw = url.password or ""
+    this_week = date.today().strftime("%G-W%V")
+    dest = backup_path / f"{this_week}.dump"
+    tmp_dest = backup_path / f".{this_week}.{os.getpid()}.{uuid.uuid4().hex[:8]}.dump.tmp"
+
+    args, env = _connection_args(database_url)
+    cmd = [_pg_bin("pg_dump"), "--format=custom", "--file", str(tmp_dest), *args]
+    merged_env = {**os.environ, **env}
+
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env=merged_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        comm = proc.communicate()
+        _stdout_bytes, stderr_bytes = await (
+            asyncio.wait_for(comm, timeout=timeout) if timeout is not None else comm
+        )
+    except TimeoutError as e:
+        if proc is not None:
+            await _stop_subprocess(proc)
+        tmp_dest.unlink(missing_ok=True)
+        raise RuntimeError(f"pg_dump timed out after {timeout}s for {safe_url}") from e
+    except asyncio.CancelledError:
+        if proc is not None:
+            await _stop_subprocess(proc)
+        tmp_dest.unlink(missing_ok=True)
+        raise
+    except BaseException:
+        if proc is not None:
+            await _stop_subprocess(proc)
+        tmp_dest.unlink(missing_ok=True)
+        raise
+
+    if proc.returncode != 0:
+        tmp_dest.unlink(missing_ok=True)
+        stderr = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+        if len(secret_pw) >= 4 and secret_pw in stderr:
+            stderr = stderr.replace(secret_pw, "***")
+        msg = f"pg_dump failed (exit {proc.returncode}) for {safe_url}"
+        if stderr:
+            msg = f"{msg}: {stderr}"
+        raise RuntimeError(msg)
+
+    try:
+        tmp_dest.replace(dest)
+    except BaseException:
+        tmp_dest.unlink(missing_ok=True)
+        raise
     return str(dest)
 
 

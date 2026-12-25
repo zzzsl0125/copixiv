@@ -405,7 +405,8 @@ class PixivIngestAdapter:
         image_downloader: Any,
         on_progress: ProgressCallback = None,
     ) -> BookIngestOutcome:
-        del on_progress
+        if on_progress is not None:
+            await on_progress(f"特别关注 (Pixiv)：正在检查 {len(keys)} 位作者…")
         runtime, creds = await load_source_runtime_and_creds(
             uow,
             self._plugin.manifest.source,
@@ -415,6 +416,8 @@ class PixivIngestAdapter:
         feed_items = await self._plugin.fetch_author_feed(keys, runtime, creds)
         if not feed_items:
             return BookIngestOutcome()
+        if on_progress is not None:
+            await on_progress(f"特别关注 (Pixiv)：正在入库 {len(feed_items)} 篇作品…")
         out = await ingest(
             feed_items,
             session_factory=uow.session_factory,

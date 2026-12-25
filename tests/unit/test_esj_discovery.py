@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from contextlib import ExitStack
 from typing import Any
@@ -12,6 +13,7 @@ import pytest
 from copixiv.core.exceptions import ValidationError
 from copixiv.core.models import SOURCE_ESJ, SOURCE_PIXIV
 from copixiv.core.sources import SourceCredentialRecord, SourceRuntimeConfig
+from copixiv.db.models import Setting
 from copixiv.features.novels.ingest import BookIngestOutcome, IngestOutcome
 from copixiv.features.novels.ingest.book_types import (
     BookOutcomeAccumulator,
@@ -38,9 +40,25 @@ class _Res:
 
 
 class _DummySession:
-    def __init__(self, rows: list[Any] | None = None, existing: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        rows: list[Any] | None = None,
+        existing: set[str] | None = None,
+        settings: dict[str, str] | None = None,
+    ) -> None:
         self._rows = rows or []
         self._existing = existing
+        self._settings = settings if settings is not None else {}
+
+    def get(self, model: Any, key: Any) -> Any:
+        if model is Setting and key in self._settings:
+            return Setting(key=key, value=self._settings[key])
+        return None
+
+    def merge(self, obj: Any) -> Any:
+        if isinstance(obj, Setting):
+            self._settings[obj.key] = obj.value
+        return obj
 
     def execute(self, stmt: Any) -> _Res:
         if self._existing is None:
@@ -58,6 +76,24 @@ class _DummySession:
 
     def close(self) -> None:
         pass
+
+
+class _RoundRobinSession(_DummySession):
+    def execute(self, stmt: Any) -> _Res:
+        compiled = stmt.compile()
+        sql = str(compiled)
+        params = compiled.params
+        rows = sorted(self._rows, key=lambda r: r[0])
+        if "series.series_id >" in sql:
+            cutoff = int(params["series_id_1"])
+            rows = [r for r in rows if r[0] > cutoff]
+        elif "series.series_id <=" in sql:
+            cutoff = int(params["series_id_1"])
+            rows = [r for r in rows if r[0] <= cutoff]
+        if "LIMIT" in sql:
+            limit_val = int(params["param_1"])
+            rows = rows[:limit_val]
+        return _Res(rows)
 
 
 class _DummySourceService:
@@ -114,19 +150,19 @@ class _StubEsjPlugin(EsjSourcePlugin):
 
 class _RecordingIngestor:
     calls: list[tuple[str, str, bool]] = []
-    outcomes: dict[str, BookIngestOutcome | Exception] = {}
+    outcomes: dict[str, BookIngestOutcome | BaseException] = {}
 
     def __init__(self, **kw: Any) -> None:
         pass
 
     @classmethod
-    def reset(cls, outcomes: dict[str, BookIngestOutcome | Exception] | None = None) -> None:
+    def reset(cls, outcomes: dict[str, BookIngestOutcome | BaseException] | None = None) -> None:
         cls.calls, cls.outcomes = [], dict(outcomes or {})
 
     async def ingest_book(self, source: str, book_key: str, *, force=False, batch_size=25, on_progress=None):
         self.calls.append((source, book_key, force))
         res = self.outcomes.get(book_key)
-        if isinstance(res, Exception):
+        if isinstance(res, BaseException):
             raise res
         return res or BookIngestOutcome(
             titles=[f"Book {book_key}"], new_titles=[f"Book {book_key}"], new_count=1
@@ -514,7 +550,7 @@ async def test_esj_search_author_books_book_update_and_challenge_propagation():
         ru = await esj_uc.update_esj_library_books(
             only_favourites=False,
             limit=2,
-            session_factory=lambda: _DummySession(["1001", "1002"]),
+            session_factory=lambda: _DummySession([(1, "1001"), (2, "1002")]),
             file_storage=None,
             image_downloader=None,
             source_registry=reg,
@@ -647,3 +683,158 @@ async def test_load_source_runtime_and_creds_handles_uow_sf_and_registry_fallbac
 
     with pytest.raises(ValidationError, match="ESJ 书源未注册或类型不匹配"):
         esj_uc._resolve_esj_plugin(reg, _WrongPluginService(reg))
+
+
+@pytest.mark.asyncio
+async def test_esj_search_skip_existing_parity_and_force_override():
+    from copixiv.tasks.sources import EsjSearchArgs
+
+    assert EsjSearchArgs(query="異世界").skip_existing is False
+    assert EsjSearchArgs(query="異世界", skip_existing=True).skip_existing is True
+
+    plugin = _StubEsjPlugin(
+        tag_pages={
+            ("異世界", 1): _page(1, 2, _card("s1", "A1", 200), _card("s2", "A2", 180)),
+            ("異世界", 2): _page(2, 2, _card("s3", "A3", 160), _card("s4", "A4", 140)),
+        }
+    )
+    reg = SourceRegistry([plugin])
+    svc = _DummySourceService(reg)
+    kw: dict[str, Any] = dict(
+        query="異世界",
+        category=0,
+        sort=7,
+        pages=2,
+        expand_authors=False,
+        max_books=2,
+        session_factory=lambda: _DummySession(existing={"s1", "s2"}),
+        file_storage=None,
+        image_downloader=None,
+        source_registry=reg,
+        source_service=svc,
+    )
+
+    _RecordingIngestor.reset()
+    with patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor):
+        r_skip = await esj_uc.fetch_esj_search(skip_existing=True, force=False, **kw)
+    assert [c[1] for c in _RecordingIngestor.calls] == ["s3", "s4"]
+    assert "跳过已入库 2 本" in r_skip.summary
+
+    _RecordingIngestor.reset()
+    with patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor):
+        await esj_uc.fetch_esj_search(skip_existing=True, force=True, **kw)
+    assert _RecordingIngestor.calls == [(SOURCE_ESJ, "s1", True), (SOURCE_ESJ, "s2", True)]
+
+
+@pytest.mark.asyncio
+async def test_esj_book_update_round_robin_cursor_and_wrap_around():
+    plugin = _StubEsjPlugin()
+    reg = SourceRegistry([plugin])
+    svc = _DummySourceService(reg)
+    library = [(10, "b1"), (20, "b2"), (30, "b3"), (40, "b4")]
+    settings: dict[str, str] = {"esj_book_update_cursor": "not-an-int"}
+    fav_settings: dict[str, str] = {}
+
+    kw: dict[str, Any] = dict(
+        file_storage=None,
+        image_downloader=None,
+        source_registry=reg,
+        source_service=svc,
+    )
+
+    with patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor):
+        # Round 1: invalid cursor falls back to 0 -> [b1, b2], cursor=20.
+        _RecordingIngestor.reset({"b2": RuntimeError("transient")})
+        await esj_uc.update_esj_library_books(
+            only_favourites=False,
+            limit=2,
+            session_factory=lambda: _RoundRobinSession(library, settings=settings),
+            **kw,
+        )
+        assert [c[1] for c in _RecordingIngestor.calls] == ["b1", "b2"]
+        assert settings["esj_book_update_cursor"] == "20"
+
+        # Round 2: starts after 20 -> [b3, b4], cursor=40.
+        _RecordingIngestor.reset()
+        await esj_uc.update_esj_library_books(
+            only_favourites=False,
+            limit=2,
+            session_factory=lambda: _RoundRobinSession(library, settings=settings),
+            **kw,
+        )
+        assert [c[1] for c in _RecordingIngestor.calls] == ["b3", "b4"]
+        assert settings["esj_book_update_cursor"] == "40"
+
+        # Round 3: wraps around past 40 -> [b1, b2, b3], cursor=30.
+        _RecordingIngestor.reset()
+        await esj_uc.update_esj_library_books(
+            only_favourites=False,
+            limit=3,
+            session_factory=lambda: _RoundRobinSession(library, settings=settings),
+            **kw,
+        )
+        assert [c[1] for c in _RecordingIngestor.calls] == ["b1", "b2", "b3"]
+        assert settings["esj_book_update_cursor"] == "30"
+
+        # Round 4: wraps around mid-batch ([b4, b1, b2]), cursor=20.
+        _RecordingIngestor.reset()
+        await esj_uc.update_esj_library_books(
+            only_favourites=False,
+            limit=3,
+            session_factory=lambda: _RoundRobinSession(library, settings=settings),
+            **kw,
+        )
+        assert [c[1] for c in _RecordingIngestor.calls] == ["b4", "b1", "b2"]
+        assert settings["esj_book_update_cursor"] == "20"
+
+        # Separate cursor key for only_favourites=True.
+        _RecordingIngestor.reset()
+        await esj_uc.update_esj_library_books(
+            only_favourites=True,
+            limit=2,
+            session_factory=lambda: _RoundRobinSession([(5, "f1"), (15, "f2"), (25, "f3")], settings=fav_settings),
+            **kw,
+        )
+        assert [c[1] for c in _RecordingIngestor.calls] == ["f1", "f2"]
+        assert fav_settings["esj_book_update_fav_cursor"] == "15"
+        assert "esj_book_update_cursor" not in fav_settings
+
+
+@pytest.mark.asyncio
+async def test_esj_book_update_stops_cursor_on_challenge_or_cancel():
+    plugin = _StubEsjPlugin()
+    reg = SourceRegistry([plugin])
+    svc = _DummySourceService(reg)
+    library = [(1, "b1"), (2, "b2"), (3, "b3")]
+
+    kw: dict[str, Any] = dict(
+        only_favourites=False,
+        limit=3,
+        file_storage=None,
+        image_downloader=None,
+        source_registry=reg,
+        source_service=svc,
+    )
+
+    with patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor):
+        # SourceChallengeError on b2 leaves cursor at b1 (series_id=1).
+        settings_cf: dict[str, str] = {}
+        _RecordingIngestor.reset({"b2": EsjChallengeError("CF challenge")})
+        with pytest.raises(EsjChallengeError):
+            await esj_uc.update_esj_library_books(
+                session_factory=lambda: _RoundRobinSession(library, settings=settings_cf),
+                **kw,
+            )
+        assert [c[1] for c in _RecordingIngestor.calls] == ["b1", "b2"]
+        assert settings_cf["esj_book_update_cursor"] == "1"
+
+        # CancelledError on b3 leaves cursor at b2 (series_id=2).
+        settings_cancel: dict[str, str] = {}
+        _RecordingIngestor.reset({"b3": asyncio.CancelledError()})
+        with pytest.raises(asyncio.CancelledError):
+            await esj_uc.update_esj_library_books(
+                session_factory=lambda: _RoundRobinSession(library, settings=settings_cancel),
+                **kw,
+            )
+        assert [c[1] for c in _RecordingIngestor.calls] == ["b1", "b2", "b3"]
+        assert settings_cancel["esj_book_update_cursor"] == "2"

@@ -71,6 +71,9 @@ const groupedMethods = computed<MethodGroup[]>(() => {
   const common: TaskMethod[] = []
   const bySource = new Map<string, TaskMethod[]>()
   for (const method of availableMethods.value) {
+    if (method.schedulable === false && method.name !== props.task?.task) {
+      continue
+    }
     const src = method.source ?? ''
     if (!src) {
       common.push(method)
@@ -218,7 +221,16 @@ const coerceFormValue = (arg: TaskArgumentField, value: unknown): unknown => {
   if (arg.type === 'integer' || arg.type === 'number') {
     const parsed = arg.type === 'integer' ? parseInt(text, 10) : parseFloat(text)
     if (Number.isNaN(parsed)) throw new Error(`参数 ${arg.name} 必须是数字`)
+    if (arg.min_value != null && parsed < arg.min_value) {
+      throw new Error(`参数 ${arg.name} 不能小于 ${arg.min_value}`)
+    }
+    if (arg.max_value != null && parsed > arg.max_value) {
+      throw new Error(`参数 ${arg.name} 不能大于 ${arg.max_value}`)
+    }
     return parsed
+  }
+  if (arg.type === 'string' && arg.required && text.trim() === '') {
+    throw new Error(`参数 ${arg.name} 不能为空`)
   }
   return value ?? ''
 }
@@ -359,6 +371,8 @@ const handleSave = () => {
             v-model.number="dynamicParams[arg.name]"
             type="number"
             :step="arg.type === 'number' ? '0.1' : '1'"
+            :min="arg.min_value ?? undefined"
+            :max="arg.max_value ?? undefined"
             class="block w-full border border-gray-300 rounded-md shadow-sm py-1.5 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
           />
           <input

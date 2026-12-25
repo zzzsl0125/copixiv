@@ -139,6 +139,7 @@ class TaskMethod(BaseModel):
     description: str | None = None
     source: str | None = None
     default_notify: bool = True
+    schedulable: bool = True
     arguments: list[TaskArgumentField] = Field(default_factory=list)
 
 

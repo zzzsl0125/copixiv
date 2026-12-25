@@ -14,7 +14,8 @@ from pydantic.fields import FieldInfo
 
 from copixiv.log import logger
 
-TaskLane = Literal["fetch", "general"]
+TaskLane = Literal["pixiv", "esj", "fetch", "general"]
+ALL_LANES: tuple[TaskLane, ...] = ("pixiv", "esj", "fetch", "general")
 
 # Built-in task modules — the single source of truth for the task set.
 DEFAULT_TASK_MODULES: tuple[str, ...] = (
@@ -38,6 +39,7 @@ class TaskSpec:
     notify: bool = True
     source: str | None = None
     timeout_sources: Callable[[Any, Any], Sequence[str] | Awaitable[Sequence[str]]] | None = None
+    schedulable: bool = True
 
 
 _registry: dict[str, TaskSpec] = {}
@@ -53,6 +55,7 @@ def register(
     notify: bool = True,
     source: str | None = None,
     timeout_sources: Callable[[Any, Any], Sequence[str] | Awaitable[Sequence[str]]] | None = None,
+    schedulable: bool = True,
 ) -> Callable:
     """Register an async task function under *name* with a declarative manifest."""
 
@@ -73,6 +76,7 @@ def register(
             notify=notify,
             source=source,
             timeout_sources=timeout_sources,
+            schedulable=schedulable,
         )
         return func
 
@@ -205,6 +209,7 @@ def describe_tasks() -> list[dict[str, Any]]:
                 "description": spec.description,
                 "source": spec.source,
                 "default_notify": spec.notify,
+                "schedulable": spec.schedulable,
                 "arguments": _describe_args_model(spec.args_model) if spec.args_model is not None else [],
             }
         )

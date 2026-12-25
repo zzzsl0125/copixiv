@@ -1,14 +1,16 @@
 """Task repository — history and scheduled tasks."""
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
-from sqlalchemy import func, select, update
+from sqlalchemy import CursorResult, delete, func, select, update
 from sqlalchemy.orm import Session
 
 from copixiv.db import models
 from copixiv.db.base import delete_by_id, reorder_rows, update_attrs
+
+_TERMINAL_STATUSES: tuple[str, ...] = ("success", "failed", "interrupted", "cancelled")
 
 
 class SQLAlchemyTaskRepository:
@@ -116,7 +118,9 @@ class SQLAlchemyTaskRepository:
         if task_funcs is not None:
             subq = subq.where(models.TaskHistory.task_func.in_(task_funcs))
         if exclude_funcs:
-            subq = subq.where(models.TaskHistory.task_func.not_in(exclude_funcs))
+            subq = subq.where(
+                models.TaskHistory.task_func.is_(None) | models.TaskHistory.task_func.not_in(exclude_funcs)
+            )
 
         row = self.session.execute(
             update(models.TaskHistory)
@@ -171,6 +175,77 @@ class SQLAlchemyTaskRepository:
             select(models.TaskHistory.result["log"]).where(models.TaskHistory.id == task_id)
         ).scalar()
         return log if isinstance(log, str) else None
+
+    def find_active_task_id(
+        self,
+        *,
+        name: str,
+        task_func: str,
+        statuses: Sequence[str] = ("pending", "running"),
+    ) -> int | None:
+        """Return the oldest active task history id matching *(name, task_func)*, or ``None``."""
+        found = self.session.execute(
+            select(models.TaskHistory.id)
+            .where(
+                models.TaskHistory.name == name,
+                models.TaskHistory.task_func == task_func,
+                models.TaskHistory.status.in_(tuple(statuses)),
+            )
+            .order_by(models.TaskHistory.id)
+            .limit(1)
+        ).scalar_one_or_none()
+        return int(found) if found is not None else None
+
+    def prune_history(
+        self,
+        *,
+        log_retention_days: int = 30,
+        row_retention_days: int = 90,
+        keep_min_rows: int = 500,
+    ) -> tuple[int, int]:
+        """Strip aged logs and delete expired terminal history rows.
+
+        Returns ``(logs_stripped, rows_deleted)``. Only terminal rows are modified,
+        and the newest *keep_min_rows* rows (by ``id``) are never deleted.
+        """
+        now = datetime.now(UTC)
+        log_cutoff = now - timedelta(days=log_retention_days)
+        row_cutoff = now - timedelta(days=row_retention_days)
+        effective_ts = func.coalesce(models.TaskHistory.end_time, models.TaskHistory.start_time)
+
+        result_obj = models.TaskHistory.result
+        strip_res = self.session.execute(
+            update(models.TaskHistory)
+            .where(
+                models.TaskHistory.status.in_(_TERMINAL_STATUSES),
+                effective_ts < log_cutoff,
+                result_obj.is_not(None),
+                result_obj.has_key("log"),
+            )
+            .values(result=result_obj.op("-")("log"))
+        )
+        logs_stripped = int(cast(CursorResult[Any], strip_res).rowcount or 0)
+
+        cutoff_id: int | None = None
+        if keep_min_rows > 0:
+            cutoff_id = self.session.execute(
+                select(models.TaskHistory.id)
+                .order_by(models.TaskHistory.id.desc())
+                .offset(keep_min_rows)
+                .limit(1)
+            ).scalar_one_or_none()
+            if cutoff_id is None:
+                return logs_stripped, 0
+
+        del_stmt = delete(models.TaskHistory).where(
+            models.TaskHistory.status.in_(_TERMINAL_STATUSES),
+            effective_ts < row_cutoff,
+        )
+        if cutoff_id is not None:
+            del_stmt = del_stmt.where(models.TaskHistory.id <= cutoff_id)
+        del_res = self.session.execute(del_stmt)
+        rows_deleted = int(cast(CursorResult[Any], del_res).rowcount or 0)
+        return logs_stripped, rows_deleted
 
     def count_history(self) -> int:
         return int(self.session.execute(select(func.count()).select_from(models.TaskHistory)).scalar_one())

@@ -1,6 +1,7 @@
-"""Background task adapters for novel discovery and author removal (fetch lane)."""
+"""Background task adapters for novel discovery and author removal (pixiv / fetch lanes)."""
 
 import asyncio
+from typing import Literal
 
 from pydantic import BaseModel, Field, JsonValue
 
@@ -24,12 +25,13 @@ from copixiv.tasks.schemas import BlankToNoneInt, BlankToNoneStr
 
 
 class NovelFollowArgs(BaseModel):
-    days: int = 3
+    days: int = Field(default=3, ge=1, le=365, description="向前追溯天数")
     force: bool = False
 
 
 class AuthorFetchArgs(BaseModel):
     author_id: int = Field(gt=0, description="Pixiv 作者 UID（外部编号）")
+    auto_follow: bool = Field(default=True, description="库内无该作者时自动在 Pixiv 关注")
     force: bool = False
 
 
@@ -51,19 +53,29 @@ _PIXIV_RANKING_MODES: tuple[JsonValue, ...] = (
 
 
 class NovelRankingArgs(BaseModel):
-    mode: str = Field(
+    mode: Literal[
+        "day_r18",
+        "week_r18",
+        "day_male_r18",
+        "day_female_r18",
+        "day",
+        "week",
+        "month",
+        "day_male",
+        "day_female",
+    ] = Field(
         default="day_r18",
         description="Pixiv 排行榜模式",
         json_schema_extra={"options": list(_PIXIV_RANKING_MODES)},
     )
-    days: int = 3
+    days: int = Field(default=3, ge=1, le=365, description="抓取最近多少天的榜单")
     force: bool = False
 
 
 class NovelSearchArgs(BaseModel):
-    keyword: str = "R-18"
-    months: int = 1
-    minlike: int = 500
+    keyword: str = Field(default="R-18", min_length=1, description="搜索关键词")
+    months: int = Field(default=1, ge=1, le=60, description="向前搜索月数")
+    minlike: int = Field(default=500, ge=0, description="最低收藏数")
     force: bool = False
 
 
@@ -134,7 +146,7 @@ async def _special_follow_timeout_sources(
     "novel_follow",
     description="抓取指定pixiv账号中关注的作者的新作",
     args=NovelFollowArgs,
-    lane="fetch",
+    lane="pixiv",
     source=SOURCE_PIXIV,
 )
 async def novel_follow(args: NovelFollowArgs, ctx: TaskContext) -> TaskResult:
@@ -147,6 +159,7 @@ async def novel_follow(args: NovelFollowArgs, ctx: TaskContext) -> TaskResult:
         file_storage=ctx.file_storage,
         image_downloader=ctx.image_downloader,
         source_service=ctx.source_service,
+        on_progress=ctx.report_progress,
     )
 
 
@@ -154,7 +167,7 @@ async def novel_follow(args: NovelFollowArgs, ctx: TaskContext) -> TaskResult:
     "author_fetch",
     description="抓取指定作者的全部作品",
     args=AuthorFetchArgs,
-    lane="fetch",
+    lane="pixiv",
     source=SOURCE_PIXIV,
 )
 async def author_fetch(args: AuthorFetchArgs, ctx: TaskContext) -> TaskResult:
@@ -162,11 +175,13 @@ async def author_fetch(args: AuthorFetchArgs, ctx: TaskContext) -> TaskResult:
     return await fetch_author_novels(
         str(args.author_id),
         force=args.force,
+        auto_follow=args.auto_follow,
         uow=ctx.require_uow(),
         client=resolve_pixiv_client(ctx.source_registry, ctx.source_service),
         file_storage=ctx.file_storage,
         image_downloader=ctx.image_downloader,
         source_service=ctx.source_service,
+        on_progress=ctx.report_progress,
     )
 
 
@@ -209,7 +224,7 @@ async def author_special_follow(ctx: TaskContext) -> TaskResult:
     "novel_ranking",
     description="逐日抓取指定日期范围的日排行榜",
     args=NovelRankingArgs,
-    lane="fetch",
+    lane="pixiv",
     source=SOURCE_PIXIV,
 )
 async def novel_ranking(args: NovelRankingArgs, ctx: TaskContext) -> TaskResult:
@@ -223,6 +238,7 @@ async def novel_ranking(args: NovelRankingArgs, ctx: TaskContext) -> TaskResult:
         image_downloader=ctx.image_downloader,
         child_uow_factory=ctx.child_uow,
         source_service=ctx.source_service,
+        on_progress=ctx.report_progress,
     )
 
 
@@ -230,7 +246,7 @@ async def novel_ranking(args: NovelRankingArgs, ctx: TaskContext) -> TaskResult:
     "novel_search",
     description="搜索指定关键词与时间范围的小说",
     args=NovelSearchArgs,
-    lane="fetch",
+    lane="pixiv",
     source=SOURCE_PIXIV,
 )
 async def novel_search(args: NovelSearchArgs, ctx: TaskContext) -> TaskResult:
@@ -245,6 +261,7 @@ async def novel_search(args: NovelSearchArgs, ctx: TaskContext) -> TaskResult:
         image_downloader=ctx.image_downloader,
         child_uow_factory=ctx.child_uow,
         source_service=ctx.source_service,
+        on_progress=ctx.report_progress,
     )
 
 

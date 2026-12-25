@@ -2571,6 +2571,11 @@ export interface components {
             description?: string | null;
             /** Name */
             name: string;
+            /**
+             * Schedulable
+             * @default true
+             */
+            schedulable: boolean;
             /** Source */
             source?: string | null;
         };

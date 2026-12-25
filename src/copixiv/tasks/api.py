@@ -12,7 +12,7 @@ from copixiv.db.tx import run_write_transaction_sync
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.deps import TaskManagerDep, UowDep
 from copixiv.tasks.history_repo import SQLAlchemyTaskRepository
-from copixiv.tasks.registry import describe_tasks, discover_tasks, get_spec, get_task
+from copixiv.tasks.registry import describe_tasks, discover_tasks, get_spec
 from copixiv.tasks.schemas import (
     ScheduledTaskCreate,
     ScheduledTaskResponse,
@@ -27,11 +27,14 @@ from copixiv.tasks.schemas import (
 router = APIRouter()
 
 
-def _validate_task_function(task_name: str) -> None:
-    """Reject schedules that reference an unregistered task function."""
+def _validate_task_function(task_name: str, *, require_schedulable: bool = True) -> None:
+    """Reject schedules that reference an unregistered (or non-schedulable) task function."""
     discover_tasks()  # idempotent; also covers direct endpoint usage in tests
-    if get_task(task_name) is None:
+    spec = get_spec(task_name)
+    if spec is None:
         raise ValidationError(f"Unknown task function: {task_name}")
+    if require_schedulable and spec.schedulable is False:
+        raise ValidationError(f"任务 {task_name} 不支持配置为计划任务")
 
 
 def _validate_task_params(task_name: str, params: dict | None) -> None:
@@ -89,7 +92,7 @@ def update_scheduled_task(
     uow: UowDep,
 ):
     if task_in.task is not None:
-        _validate_task_function(task_in.task)
+        _validate_task_function(task_in.task, require_schedulable=False)
 
     def _write(tx: SqlUnitOfWork):
         repo = SQLAlchemyTaskRepository(tx.session)
@@ -103,6 +106,9 @@ def update_scheduled_task(
                 raise ValidationError(f"字段 {field_name} 不能为空")
         updates = dict(raw_updates)
         if task_in.task is not None and task_in.task != current.task:
+            spec = get_spec(task_in.task)
+            if spec is not None and spec.schedulable is False:
+                raise ValidationError(f"任务 {task_in.task} 不支持配置为计划任务")
             if "params" not in updates or updates["params"] is None:
                 updates["params"] = None
             _validate_task_params(task_in.task, updates.get("params"))

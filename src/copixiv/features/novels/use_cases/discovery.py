@@ -70,16 +70,21 @@ async def fetch_follow_feed(
     file_storage: Any,
     image_downloader: Any,
     source_service: Any | None = None,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> TaskResult:
     """Fetch new novels from followed users on Pixiv."""
     _ensure_pixiv_enabled(source_service)
     if client is None:
         raise RuntimeError("PixivClient is not configured")
+    if on_progress is not None:
+        await on_progress(f"关注更新：正在拉取最近 {days} 天动态…")
     fetch_til = datetime.now().astimezone() - timedelta(days=days)
     async with client.account_rule(force_follow=True):
         resp = await client.novel_follow(fetch_til=fetch_til)
 
     novels = filter_chinese(safe_get(resp, "novels", []))
+    if on_progress is not None and novels:
+        await on_progress(f"关注更新：正在入库 {len(novels)} 篇中文作品…")
     out = await ingest(
         novels,
         force=force,
@@ -100,11 +105,13 @@ async def fetch_author_novels(
     author_source_key: str,
     *,
     force: bool = False,
+    auto_follow: bool = True,
     uow: SqlUnitOfWork,
     client: PixivClient | None,
     file_storage: Any,
     image_downloader: Any,
     source_service: Any | None = None,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> TaskResult:
     """Fetch all novels by a Pixiv author (identified by external ``source_key``)."""
     _ensure_pixiv_enabled(source_service)
@@ -127,13 +134,17 @@ async def fetch_author_novels(
         return TaskResult(summary=f"作者 #{author_key} 今日已更新，跳过")
 
     remote_author_id = int(author_key)
-    if not author:
+    if not author and auto_follow:
         async with client.account_rule(force_follow=True):
             await client.user_follow_add(remote_author_id)
 
+    if on_progress is not None:
+        await on_progress(f"作者 #{author_key}：正在拉取作品目录…")
     resp = await client.user_novels(remote_author_id, fetch_all=True)
     raw_novels = safe_get(resp, "novels", [])
     novels = filter_chinese(raw_novels)
+    if on_progress is not None and novels:
+        await on_progress(f"作者 #{author_key}：正在入库 {len(novels)} 篇中文作品…")
 
     out = await ingest(
         novels,
@@ -248,6 +259,8 @@ async def fan_out_author_fetch(
     child_uow_factory: Callable[[], SqlUnitOfWork],
     seen_authors: set[str] | None = None,
     source_service: Any | None = None,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
+    stats: dict[str, int] | None = None,
 ) -> tuple[list[str], list[int]]:
     """Filter to Chinese novels and fan out ``fetch_author_novels`` concurrently."""
     cn = filter_chinese(novels)
@@ -261,42 +274,81 @@ async def fan_out_author_fetch(
     if not authors:
         return [], []
 
+    author_list = sorted(authors)
+    total = len(author_list)
+    completed = 0
+    if on_progress is not None:
+        await on_progress(f"正在抓取 {total} 位作者的作品…")
+
     async with client.account_rule():
         gate = asyncio.Semaphore(_FAN_OUT_LIMIT)
 
         async def _one(akey: str) -> TaskResult:
+            nonlocal completed
             async with gate:
-                return await fetch_author_novels(
-                    akey,
-                    force=force,
-                    uow=child_uow_factory(),
-                    client=client,
-                    file_storage=file_storage,
-                    image_downloader=image_downloader,
-                    source_service=source_service,
-                )
+                try:
+                    res = await fetch_author_novels(
+                        akey,
+                        force=force,
+                        uow=child_uow_factory(),
+                        client=client,
+                        file_storage=file_storage,
+                        image_downloader=image_downloader,
+                        source_service=source_service,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    completed += 1
+                    if on_progress is not None:
+                        await on_progress(f"作者抓取进度 {completed}/{total}（#{akey} 失败）")
+                    raise
+                completed += 1
+                if on_progress is not None:
+                    await on_progress(f"作者抓取进度 {completed}/{total}（#{akey}）")
+                return res
 
         results = await asyncio.gather(
-            *[_one(a) for a in authors],
+            *[_one(a) for a in author_list],
             return_exceptions=True,
         )
 
+    for r in results:
+        if isinstance(r, BaseException) and not isinstance(r, Exception):
+            raise r
+
     titles: list[str] = []
     failed_ids: list[int] = []
-    for akey, r in zip(authors, results, strict=True):
+    failed_authors = 0
+    for akey, r in zip(author_list, results, strict=True):
         if isinstance(r, TaskResult):
             titles.extend(r.new_novel_titles)
             failed_ids.extend(r.failed_ids)
         else:
+            failed_authors += 1
             logger.error(f"扇出 author_fetch 失败: 作者 #{akey}: {r!r}")
+    if stats is not None:
+        stats["attempted"] = stats.get("attempted", 0) + total
+        stats["failed_authors"] = stats.get("failed_authors", 0) + failed_authors
     return titles, failed_ids
 
 
-def _fan_out_result(prefix: str, titles: list[str], failed_ids: list[int]) -> TaskResult:
+def _fan_out_result(
+    prefix: str,
+    titles: list[str],
+    failed_ids: list[int],
+    *,
+    failed_authors: int = 0,
+    attempted_authors: int = 0,
+) -> TaskResult:
     unique_failed = list(dict.fromkeys(failed_ids))
+    if attempted_authors > 0 and failed_authors == attempted_authors and not titles:
+        raise RuntimeError(f"{prefix}: 全部 {failed_authors} 位作者抓取失败")
     summary = f"{prefix}: 新增 {len(titles)} 本小说"
     if unique_failed:
         summary += f"，失败 {len(unique_failed)} 本"
+    if failed_authors:
+        summary += f"，失败作者 {failed_authors} 位"
     return TaskResult(
         summary=summary,
         new_novel_titles=titles,
@@ -314,6 +366,7 @@ async def fetch_ranking_novels(
     image_downloader: Any,
     child_uow_factory: Callable[[], SqlUnitOfWork],
     source_service: Any | None = None,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> TaskResult:
     """Fetch novel rankings over the last *days* days."""
     _ensure_pixiv_enabled(source_service)
@@ -322,7 +375,10 @@ async def fetch_ranking_novels(
     titles: list[str] = []
     failed_ids: list[int] = []
     seen_authors: set[str] = set()
+    fan_out_stats: dict[str, int] = {"attempted": 0, "failed_authors": 0}
     for delta in range(1, days + 1):
+        if on_progress is not None:
+            await on_progress(f"排行榜 ({mode})：第 {delta}/{days} 天…")
         target = datetime.now().astimezone() - timedelta(days=delta)
         resp = await client.novel_ranking(
             mode=mode,
@@ -341,11 +397,19 @@ async def fetch_ranking_novels(
             child_uow_factory=child_uow_factory,
             seen_authors=seen_authors,
             source_service=source_service,
+            on_progress=on_progress,
+            stats=fan_out_stats,
         )
         titles.extend(t)
         failed_ids.extend(f)
 
-    return _fan_out_result(f"排行榜 ({mode})", titles, failed_ids)
+    return _fan_out_result(
+        f"排行榜 ({mode})",
+        titles,
+        failed_ids,
+        failed_authors=fan_out_stats["failed_authors"],
+        attempted_authors=fan_out_stats["attempted"],
+    )
 
 
 async def fetch_search_novels(
@@ -359,6 +423,7 @@ async def fetch_search_novels(
     image_downloader: Any,
     child_uow_factory: Callable[[], SqlUnitOfWork],
     source_service: Any | None = None,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> TaskResult:
     """Search novels by keyword over a time range and fan out author catalogues."""
     _ensure_pixiv_enabled(source_service)
@@ -367,11 +432,17 @@ async def fetch_search_novels(
     end = datetime.now().astimezone() - timedelta(days=1)
     end_date = datetime(end.year, end.month, end.day)
 
+    ranges = list(month_ranges(end_date, months))
     all_titles: list[str] = []
     failed_ids: list[int] = []
     seen_authors: set[str] = set()
+    fan_out_stats: dict[str, int] = {"attempted": 0, "failed_authors": 0}
     async with client.account_rule(need_premium=True):
-        for start_date, slice_end in month_ranges(end_date, months):
+        for idx, (start_date, slice_end) in enumerate(ranges, start=1):
+            if on_progress is not None:
+                await on_progress(
+                    f"搜索 ({keyword})：第 {idx}/{len(ranges)} 段 ({start_date.date()} ~ {slice_end.date()})…"
+                )
             logger.info(f"Searching {start_date.date()} ~ {slice_end.date()}")
             resp = await client.search_novel(
                 keyword,
@@ -393,11 +464,19 @@ async def fetch_search_novels(
                 child_uow_factory=child_uow_factory,
                 seen_authors=seen_authors,
                 source_service=source_service,
+                on_progress=on_progress,
+                stats=fan_out_stats,
             )
             all_titles.extend(t)
             failed_ids.extend(f)
 
-    return _fan_out_result(f"搜索 ({keyword})", all_titles, failed_ids)
+    return _fan_out_result(
+        f"搜索 ({keyword})",
+        all_titles,
+        failed_ids,
+        failed_authors=fan_out_stats["failed_authors"],
+        attempted_authors=fan_out_stats["attempted"],
+    )
 
 
 async def retry_failed_novels(

@@ -251,6 +251,10 @@ class EsjSearchArgs(EsjDiscoveryArgsBase, _EsjQueryArg):
         json_schema_extra={"options": list(ESJ_CATEGORY_OPTIONS)},
     )
     pages: int = Field(default=2, ge=1, le=20, description="最多抓取结果页数（每页 40 本）")
+    skip_existing: bool = Field(
+        default=False,
+        description="是否跳过本地书库中已入库的书籍（不占 max_books 配额；开启 force 时不跳过）",
+    )
 
 
 class EsjAuthorFetchArgs(BaseModel):
@@ -273,7 +277,7 @@ class EsjBookUpdateArgs(BaseModel):
     "esj_ranking",
     description="浏览 ESJZone 分类排行，筛选高赞/长篇作品并展开作者全集入库",
     args=EsjRankingArgs,
-    lane="fetch",
+    lane="esj",
     source=SOURCE_ESJ,
 )
 async def esj_ranking(args: EsjRankingArgs, ctx: TaskContext) -> TaskResult:
@@ -302,7 +306,7 @@ async def esj_ranking(args: EsjRankingArgs, ctx: TaskContext) -> TaskResult:
     "esj_search",
     description="按 ESJZone 标签/关键词搜索高赞作品，并展开达标作者全部作品",
     args=EsjSearchArgs,
-    lane="fetch",
+    lane="esj",
     source=SOURCE_ESJ,
 )
 async def esj_search(args: EsjSearchArgs, ctx: TaskContext) -> TaskResult:
@@ -317,6 +321,7 @@ async def esj_search(args: EsjSearchArgs, ctx: TaskContext) -> TaskResult:
         r18_only=args.r18_only,
         expand_authors=args.expand_authors,
         max_books=args.max_books,
+        skip_existing=args.skip_existing,
         force=args.force,
         session_factory=ctx.session_factory,
         file_storage=ctx.file_storage,
@@ -331,7 +336,7 @@ async def esj_search(args: EsjSearchArgs, ctx: TaskContext) -> TaskResult:
     "esj_author_fetch",
     description="按作者名称或 ID 抓取该作者在 ESJZone 的全部书籍",
     args=EsjAuthorFetchArgs,
-    lane="fetch",
+    lane="esj",
     source=SOURCE_ESJ,
 )
 async def esj_author_fetch(args: EsjAuthorFetchArgs, ctx: TaskContext) -> TaskResult:
@@ -353,7 +358,7 @@ async def esj_author_fetch(args: EsjAuthorFetchArgs, ctx: TaskContext) -> TaskRe
     "esj_book_update",
     description="增量检查书库内已入库 ESJ 书籍的新章节并补全入库",
     args=EsjBookUpdateArgs,
-    lane="fetch",
+    lane="esj",
     source=SOURCE_ESJ,
 )
 async def esj_book_update(args: EsjBookUpdateArgs, ctx: TaskContext) -> TaskResult:

@@ -52,6 +52,7 @@ _EXPORT_MAX_AGE_SECONDS = DEFAULT_EXPORT_RETENTION_HOURS * 3600
     description="把选中小说打包成 ZIP 导出",
     args=BatchExportArgs,
     lane="general",
+    schedulable=False,
 )
 async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
     """Build the export ZIP as a background task from typed ``{novel_ids, series_ids}``."""

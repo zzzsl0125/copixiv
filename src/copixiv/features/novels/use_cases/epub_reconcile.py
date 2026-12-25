@@ -7,7 +7,9 @@ inside :func:`_sweep`.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from copixiv.core import naming as formats
@@ -26,10 +28,23 @@ _SWEEP_CHUNK = 4000
 # How many rows one keyset page reads (~20 k tuples ≈ 6 MB peak).
 _SWEEP_READ_PAGE = 20_000
 
+# Minimum interval between progress reports.
+_PROGRESS_INTERVAL_SEC = 2.0
 
-async def reconcile_epub_status(uow: SqlUnitOfWork) -> TaskResult:
+
+class _SweepCancelledError(Exception):
+    """Internal sentinel raised when ``cancel_event`` fires inside ``_sweep``."""
+
+
+async def reconcile_epub_status(
+    uow: SqlUnitOfWork,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
+) -> TaskResult:
     """Synchronise ``(has_epub, file_missing)`` booleans with actual files on disk."""
     started = time.monotonic()
+    last_progress_at = 0.0
 
     async def _page(after_id: int | None) -> list[tuple[int, str | None, bool, bool]]:
         return await read_transaction(
@@ -65,7 +80,19 @@ async def reconcile_epub_status(uow: SqlUnitOfWork) -> TaskResult:
     examined = 0
     seen = 0
     after_id: int | None = None
+
+    async def _maybe_report_progress() -> None:
+        nonlocal last_progress_at
+        if on_progress is None:
+            return
+        now = time.monotonic()
+        if (now - last_progress_at) >= _PROGRESS_INTERVAL_SEC:
+            last_progress_at = now
+            await on_progress(f"EPUB 状态检查：已核对 {examined} 本…")
+
     while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError
         rows = await _page(after_id)
         if not rows:
             break
@@ -73,12 +100,18 @@ async def reconcile_epub_status(uow: SqlUnitOfWork) -> TaskResult:
         seen += len(rows)
 
         for start in range(0, len(rows), _SWEEP_CHUNK):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError
             chunk = rows[start : start + _SWEEP_CHUNK]
-            epub_set, epub_cleared, missing_set, missing_cleared = await asyncio.to_thread(
-                _sweep,
-                chunk,
-                examined,
-            )
+            try:
+                epub_set, epub_cleared, missing_set, missing_cleared = await asyncio.to_thread(
+                    _sweep,
+                    chunk,
+                    examined,
+                    cancel_event=cancel_event,
+                )
+            except _SweepCancelledError as exc:
+                raise asyncio.CancelledError from exc
             examined += len(chunk)
             if epub_set:
                 await _apply(epub_set, has_epub=True, file_missing=False, clear_failures=True)
@@ -92,6 +125,7 @@ async def reconcile_epub_status(uow: SqlUnitOfWork) -> TaskResult:
             if missing_cleared:
                 await _apply(missing_cleared, file_missing=False)
                 totals["missing_cleared"] += len(missing_cleared)
+            await _maybe_report_progress()
             await asyncio.sleep(0)
 
     if not seen:
@@ -120,14 +154,21 @@ async def reconcile_epub_status(uow: SqlUnitOfWork) -> TaskResult:
 def _sweep(
     rows: list[tuple[int, str | None, bool, bool]],
     offset: int = 0,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[int], list[int], list[int], list[int]]:
     """Classify *rows* against the files on disk (runs in a worker thread)."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise _SweepCancelledError
+
     epub_set: list[int] = []
     epub_cleared: list[int] = []
     missing_set: list[int] = []
     missing_cleared: list[int] = []
 
     for row_no, (novel_id, path_str, has_epub, file_missing) in enumerate(rows, 1):
+        if cancel_event is not None and row_no % 256 == 0 and cancel_event.is_set():
+            raise _SweepCancelledError
         if (offset + row_no) % 50000 == 0:
             logger.info(f"check_epub: 已检查 {offset + row_no} 行")
 
