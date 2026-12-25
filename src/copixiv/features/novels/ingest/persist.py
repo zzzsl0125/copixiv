@@ -1,6 +1,8 @@
-"""Canonical novel-persist helper — shared by the ingest pipeline and single-novel sync."""
+"""Convenience helper for persisting :class:`NovelDraft` rows inside a unit of work."""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
 
 from copixiv.core.draft import NovelDraft
 from copixiv.db.uow import SqlUnitOfWork
@@ -9,16 +11,10 @@ from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 
 def persist_novels(
     uow: SqlUnitOfWork,
-    novels: list[NovelDraft],
-    force_update: list[str] | None = None,
+    novels: Sequence[NovelDraft],
 ) -> int:
-    """Upsert *novels* (parent authors/series and display names synced via EntityResolver).
-
-    Returns the number of newly-inserted novels.
-    """
-    novels = [n for n in novels if n]
-    if not novels:
+    """Insert or update *novels* (returns the number of newly-inserted rows)."""
+    cleaned = [n for n in novels if n]
+    if not cleaned:
         return 0
-
-    novel_repo = SQLAlchemyNovelRepository(uow.session)
-    return novel_repo.upsert_novels(novels, force_update or [])
+    return SQLAlchemyNovelRepository(uow.session).persist_downloaded_novels(cleaned)

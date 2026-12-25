@@ -226,6 +226,11 @@ class NovelAssetPipeline:
             logger.exception(f"Error processing assets for novel {novel_id}")
             return "failed", f"资产处理异常: novel {novel_id}"
 
+    def _is_strict_image_epub(self, source: str) -> bool:
+        if self._source_registry is not None:
+            return bool(self._source_registry.get_manifest_or_fallback(source).strict_image_epub)
+        return source == SOURCE_PIXIV
+
     def _select_downloader(self, source: str) -> ImageDownloader | None:
         if self._http_manager is not None:
             try:
@@ -262,7 +267,7 @@ class NovelAssetPipeline:
         if not jobs:
             return None, {}
 
-        headers = self._image_headers if novel.source == SOURCE_PIXIV else None
+        headers = self._image_headers if self._is_strict_image_epub(novel.source) else None
         paths = [
             tmp_dir / f"{idx:04d}_{asset_id}{_image_suffix(url)}"
             for idx, (_kind, asset_id, url) in enumerate(jobs)
@@ -323,7 +328,7 @@ class NovelAssetPipeline:
             image_map=image_map,
         )
 
-        if novel.source != SOURCE_PIXIV:
+        if not self._is_strict_image_epub(novel.source):
             if needs_epub is False:
                 return "skipped", None
             if result.is_complete:

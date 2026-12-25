@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 
 from sqlalchemy import update
 
-from copixiv.core.draft import NovelInfoLike, safe_get
 from copixiv.core.exceptions import NotFoundError, ValidationError
-from copixiv.core.models import SOURCE_PIXIV
 from copixiv.core.models import author_id as _author_id
 from copixiv.core.sources import SourceCapability
 from copixiv.db import delta as engine_delta
@@ -17,8 +15,10 @@ from copixiv.db.tx import read_transaction, run_write_transaction, run_write_tra
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.novels import field_policy
-from copixiv.features.novels.ingest.book_chapter import BookChapterIngestor
-from copixiv.features.novels.ingest.pipeline import IngestOutcome, ingest
+from copixiv.features.novels.ingest.source_actions import (
+    get_source_ingest_adapter,
+    ingest_pixiv_series,
+)
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.novels.schemas import NovelBase
 from copixiv.features.novels.use_cases.batch_operations import delete_novel_paths
@@ -30,7 +30,6 @@ from copixiv.features.novels.use_cases.update_metadata import (
 )
 from copixiv.features.series.repo import SQLAlchemySeriesRepository
 from copixiv.features.tags.resolver import TagAliasResolver
-from copixiv.pixiv.client import PixivClient
 from copixiv.storage.file_storage import FileStorage
 
 
@@ -47,10 +46,8 @@ async def update_series_metadata(
     changes: dict[str, Any],
     *,
     uow: SqlUnitOfWork,
-    client: Any = None,
 ) -> NovelBase:
     """Edit metadata for a folded series card (pure local DB; zero network side effects)."""
-    del client
     if not changes:
         raise ValidationError("没有要更新的字段")
 
@@ -129,49 +126,10 @@ async def update_series_metadata(
     return await run_write_transaction(uow, _commit)
 
 
-async def ingest_pixiv_series(
-    series_id: int,
-    *,
-    force: bool = False,
-    session_factory: Any,
-    client: PixivClient | None,
-    file_storage: Any,
-    image_downloader: Any,
-) -> tuple[IngestOutcome, int] | None:
-    """Fetch a Pixiv series roster, ingest chapters, and persist its series title."""
-    if client is None:
-        raise ValidationError("Pixiv 客户端未配置，无法同步")
-    if series_id <= 0:
-        raise ValidationError("本地或外部系列不支持 Pixiv 同步")
-
-    resp = await client.novel_series(series_id, fetch_all=True)
-    raw_novels = safe_get(resp, "novels", []) or []
-    if not raw_novels:
-        return None
-
-    out = await ingest(
-        cast(list[NovelInfoLike], raw_novels),
-        force=force,
-        session_factory=session_factory,
-        client=client,
-        file_storage=file_storage,
-        image_downloader=image_downloader,
-    )
-    series_title = safe_get(resp, "series.title", None) or safe_get(raw_novels[0], "series.title", None)
-    if isinstance(series_title, str) and series_title.strip() and session_factory is not None:
-        cleaned_title = series_title.strip()
-        await run_write_transaction(
-            SqlUnitOfWork(session_factory),
-            lambda tx: SQLAlchemySeriesRepository(tx.session).update_series_name(series_id, cleaned_title),
-        )
-    return out, len(raw_novels)
-
-
 async def sync_series(
     series_id: int,
     *,
     uow: SqlUnitOfWork,
-    client: PixivClient | None,
     download_dir: str,
     source_registry: Any | None = None,
     source_service: Any | None = None,
@@ -187,48 +145,33 @@ async def sync_series(
     if series_meta is None and not chapters:
         raise NotFoundError(f"Series {series_id} not found")
 
-    source = (series_meta or {}).get("source") or (str(chapters[0].source) if chapters else SOURCE_PIXIV)
+    source = str((series_meta or {}).get("source") or (chapters[0].source if chapters else "")).strip()
+    if not source:
+        raise ValidationError(f"系列 #{series_id} 缺少来源类型，无法同步")
     registry = (
         source_service.registry
         if source_service is not None and getattr(source_service, "registry", None) is not None
         else source_registry
     )
-    can_sync = (
-        registry.has_capability(source, SourceCapability.SYNC_NOVEL)
-        if registry is not None
-        else source == SOURCE_PIXIV
-    )
+    can_sync = registry.has_capability(source, SourceCapability.SYNC_NOVEL) if registry is not None else False
     if not can_sync:
         raise ValidationError("本地或该书源的系列不支持同步")
     if source_service is not None and not source_service.is_enabled(source):
         raise ValidationError(f"书源 {source} 已禁用，无法同步")
 
-    storage = file_storage or FileStorage(download_dir)
-
-    if source != SOURCE_PIXIV:
-        source_key = (series_meta or {}).get("source_key")
-        if not source_key:
-            raise ValidationError(f"系列 #{series_id} 缺少来源标识，无法同步")
-        ingestor = BookChapterIngestor(
-            session_factory=uow.session_factory,
-            file_storage=storage,
-            image_downloader=image_downloader,
-            source_registry=registry,
-            source_service=source_service,
-        )
-        await ingestor.ingest_book(source, str(source_key))
-    else:
-        raw_key = str((series_meta or {}).get("source_key") or series_id)
-        remote_sid = int(raw_key) if raw_key.isdigit() else series_id
-        result = await ingest_pixiv_series(
-            remote_sid,
-            session_factory=uow.session_factory,
-            client=client,
-            file_storage=storage,
-            image_downloader=image_downloader,
-        )
-        if result is None:
-            raise NotFoundError(f"系列 #{series_id} 在 pixiv 上不存在或没有章节")
+    adapter = get_source_ingest_adapter(
+        source,
+        source_registry=registry,
+        source_service=source_service,
+    )
+    await adapter.sync_series(
+        series_id,
+        series_meta,
+        uow=uow,
+        download_dir=download_dir,
+        file_storage=file_storage,
+        image_downloader=image_downloader,
+    )
 
     card = await read_transaction(
         uow,
@@ -254,3 +197,12 @@ def delete_series(
         raise NotFoundError(f"Series {series_id} not found")
     delete_novel_paths(file_storage, paths)
     return deleted_count
+
+
+__all__ = [
+    "delete_series",
+    "ingest_pixiv_series",
+    "sync_series",
+    "toggle_series_favourite",
+    "update_series_metadata",
+]

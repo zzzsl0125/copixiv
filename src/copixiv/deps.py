@@ -17,8 +17,6 @@ from copixiv.config import AppConfig
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.sources.service import SourceService
 from copixiv.notify.telegram import RuntimeTelegramNotifier
-from copixiv.pixiv.accounts import AccountPool
-from copixiv.pixiv.client import PixivClient
 from copixiv.sources.http import SourceHttpManager
 from copixiv.sources.registry import SourceRegistry
 from copixiv.storage.file_storage import FileStorage
@@ -51,19 +49,9 @@ def get_app_config(request: Request) -> AppConfig:
     return request.app.state.config
 
 
-def get_account_pool(request: Request) -> AccountPool:
-    """The process-wide Pixiv account pool (app.state)."""
-    return request.app.state.account_pool
-
-
 def get_file_storage(request: Request) -> FileStorage:
     """The file-storage service (app.state)."""
     return request.app.state.file_storage
-
-
-def get_pixiv_client(request: Request) -> PixivClient:
-    """The shared Pixiv client (app.state)."""
-    return request.app.state.client
 
 
 def get_task_manager(request: Request) -> TaskManagerProtocol:
@@ -98,9 +86,7 @@ def get_notifier(request: Request) -> RuntimeTelegramNotifier:
 
 SessionFactoryDep = Annotated[sessionmaker[Session], Depends(get_session_factory)]
 AppConfigDep = Annotated[AppConfig, Depends(get_app_config)]
-AccountPoolDep = Annotated[AccountPool, Depends(get_account_pool)]
 FileStorageDep = Annotated[FileStorage, Depends(get_file_storage)]
-PixivClientDep = Annotated[PixivClient, Depends(get_pixiv_client)]
 TaskManagerDep = Annotated[TaskManagerProtocol, Depends(get_task_manager)]
 SourceRegistryDep = Annotated[SourceRegistry, Depends(get_source_registry)]
 SourceServiceDep = Annotated[SourceService, Depends(get_source_service)]

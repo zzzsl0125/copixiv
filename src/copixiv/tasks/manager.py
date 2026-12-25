@@ -75,7 +75,6 @@ class TaskManagerSystem:
     def __init__(
         self,
         session_factory,
-        client=None,
         file_storage=None,
         image_downloader=None,
         config=None,
@@ -94,7 +93,6 @@ class TaskManagerSystem:
         self._executor = TaskExecutor(
             session_factory,
             deps={
-                "client": client,
                 "file_storage": file_storage,
                 "image_downloader": image_downloader,
                 "backup_dir": (config.backup_dir if config is not None else "./runtime/backups"),

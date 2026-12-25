@@ -18,7 +18,6 @@ from copixiv.db.engine import (
 )
 from copixiv.db.novel_snapshot import PgSnapshotStore
 from copixiv.db.uow import SqlUnitOfWork
-from copixiv.features.novels import field_policy
 from copixiv.features.novels.ingest.asset_pipeline import NovelAssetPipeline
 from copixiv.features.sources.service import SourceService
 from copixiv.features.system.service import (
@@ -27,8 +26,6 @@ from copixiv.features.system.service import (
 )
 from copixiv.log import logger
 from copixiv.notify.telegram import RuntimeTelegramNotifier
-from copixiv.pixiv.accounts import AccountPool
-from copixiv.pixiv.client import PixivClient
 from copixiv.query_engine import attach_and_start_engine
 from copixiv.sources import (
     LocalSourcePlugin,
@@ -92,29 +89,26 @@ def create_lifespan(
             http_manager = SourceHttpManager(proxy_url)
             stack.push_async_callback(http_manager.aclose)
 
-            account_pool = AccountPool(
-                http_client=http_manager.get_client(SOURCE_PIXIV),
-                http_client_borrower=lambda: http_manager.borrow(SOURCE_PIXIV),
-            )
-            client = PixivClient(account_pool=account_pool)
+            pixiv_plugin = PixivSourcePlugin.create_default(http_manager=http_manager)
 
             source_registry = SourceRegistry(
                 [
-                    PixivSourcePlugin(
-                        http_manager=http_manager,
-                        account_pool=account_pool,
-                        client=client,
-                    ),
+                    pixiv_plugin,
                     LocalSourcePlugin(),
                     EsjSourcePlugin(http_manager=http_manager),
                 ]
             )
             source_service = SourceService(sf, source_registry, http_manager)
-            account_pool.set_on_invalid(source_service.mark_pixiv_token_invalid)
+            if pixiv_plugin.account_pool is not None:
+                pixiv_plugin.account_pool.set_on_invalid(
+                    lambda token: source_service.mark_credential_invalid(
+                        SOURCE_PIXIV,
+                        "refresh_token",
+                        token,
+                    )
+                )
             await asyncio.to_thread(source_service.bootstrap)
             await http_manager.aclose_retired()
-
-            field_policy.set_source_registry(source_registry)
 
             file_storage = FileStorage(config.download_dir)
             epub_builder = EpubBuilder()
@@ -147,7 +141,6 @@ def create_lifespan(
 
             task_manager = TaskManagerSystem(
                 session_factory=sf,
-                client=client,
                 file_storage=file_storage,
                 image_downloader=image_downloader,
                 config=config,
@@ -160,10 +153,8 @@ def create_lifespan(
 
             app.state.session_factory = sf
             app.state.config = config
-            app.state.client = client
             app.state.file_storage = file_storage
             app.state.image_downloader = image_downloader
-            app.state.account_pool = account_pool
             app.state.task_manager = task_manager
             app.state.query_engine = query_engine
             app.state.engine = owned_engine

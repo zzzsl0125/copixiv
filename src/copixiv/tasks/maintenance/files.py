@@ -9,10 +9,11 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from copixiv.core import naming as formats
-from copixiv.core.models import SOURCE_LOCAL, SOURCE_PIXIV, TaskResult
+from copixiv.core.models import TaskResult
 from copixiv.db.tx import read_transaction
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.log import logger
+from copixiv.sources import build_default_source_registry
 from copixiv.storage.orphan_cleanup import (
     EXPORT_FILE_PREFIX,
     CleanupCancelledError,
@@ -95,9 +96,8 @@ async def prune_orphan_files(
                     continue
                 if entry.is_file() and (now - st.st_mtime) >= min_age_seconds:
                     orphans.append((entry, st.st_size))
-    protected_top_dirs = {SOURCE_PIXIV, SOURCE_LOCAL}
-    if ctx.source_registry is not None:
-        protected_top_dirs.update(formats.source_subdir(s) for s in ctx.source_registry.sources())
+    registry = ctx.source_registry or build_default_source_registry()
+    protected_top_dirs = {formats.source_subdir(s) for s in registry.sources()}
 
     try:
         empty_dirs = await asyncio.to_thread(

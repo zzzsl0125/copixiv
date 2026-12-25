@@ -2,26 +2,21 @@
 
 from __future__ import annotations
 
-import asyncio
-
 from pydantic import BaseModel, Field
 
 from copixiv.core.exceptions import ValidationError
-from copixiv.core.models import SOURCE_ESJ, SOURCE_PIXIV, TaskResult
+from copixiv.core.models import SOURCE_ESJ, TaskResult
 from copixiv.core.sources import ParsedSourceRef, SourceCapability
-from copixiv.features.novels.ingest import BookChapterIngestor, BookIngestOutcome, ingest
+from copixiv.features.novels.ingest.source_actions import get_source_ingest_adapter
 from copixiv.features.novels.use_cases.esj_discovery import (
     fetch_esj_author_books,
     fetch_esj_ranking,
     fetch_esj_search,
     update_esj_library_books,
 )
-from copixiv.features.novels.use_cases.series_actions import ingest_pixiv_series
 from copixiv.log import logger
-from copixiv.sources.esj.client import ESJ_CATEGORY_OPTIONS, ESJ_SORT_OPTIONS, EsjChallengeError
-from copixiv.sources.local import LocalSourcePlugin
-from copixiv.sources.pixiv import PixivSourcePlugin
-from copixiv.sources.registry import SourceRegistry
+from copixiv.sources import SourceRegistry, build_default_source_registry
+from copixiv.sources.esj.client import ESJ_CATEGORY_OPTIONS, ESJ_SORT_OPTIONS
 from copixiv.tasks.executor import TaskContext
 from copixiv.tasks.registry import register
 from copixiv.tasks.schemas import BlankToNoneInt, BlankToNoneStr
@@ -39,11 +34,10 @@ class SourceFetchArgs(BaseModel):
 
 
 def _resolve_registry(ctx: TaskContext) -> SourceRegistry:
-    if ctx.source_service is not None and getattr(ctx.source_service, "registry", None) is not None:
-        return ctx.source_service.registry
-    if ctx.source_registry is not None:
-        return ctx.source_registry
-    return SourceRegistry([PixivSourcePlugin(), LocalSourcePlugin()])
+    registry = ctx.get_source_registry()
+    if registry is not None:
+        return registry
+    return build_default_source_registry()
 
 
 def _validate_source(
@@ -133,27 +127,9 @@ async def source_fetch(args: SourceFetchArgs, ctx: TaskContext) -> TaskResult:
             summary=f"按引用抓取: 全部 {len(invalid_refs)} 条引用无法识别",
         )
 
-    pixiv_novel_ids: list[int] = []
-    pixiv_series_ids: list[int] = []
-    external_refs: list[ParsedSourceRef] = []
+    refs_by_source: dict[str, list[ParsedSourceRef]] = {}
     for parsed in parsed_refs:
-        if parsed.source == SOURCE_PIXIV:
-            is_series = parsed.kind == "book"
-            raw_id = parsed.series_key if is_series else (parsed.chapter_key or parsed.series_key)
-            try:
-                nid = int(raw_id)
-            except (TypeError, ValueError):
-                invalid_refs.append(parsed.normalized_ref or raw_id)
-                continue
-            if nid > 0:
-                if is_series:
-                    pixiv_series_ids.append(nid)
-                else:
-                    pixiv_novel_ids.append(nid)
-            else:
-                invalid_refs.append(parsed.normalized_ref or raw_id)
-        else:
-            external_refs.append(parsed)
+        refs_by_source.setdefault(parsed.source, []).append(parsed)
 
     new_novel_titles: list[str] = []
     failed_ids: list[int] = []
@@ -166,101 +142,28 @@ async def source_fetch(args: SourceFetchArgs, ctx: TaskContext) -> TaskResult:
     book_force = args.force is True
     single_force = True if args.force is None else args.force
 
-    if pixiv_novel_ids:
-        pixiv_novel_ids = list(dict.fromkeys(pixiv_novel_ids))
-        pixiv_out = await ingest(
-            ids=pixiv_novel_ids,
-            force=single_force,
-            session_factory=ctx.session_factory,
-            client=ctx.client,
-            file_storage=ctx.file_storage,
-            image_downloader=ctx.image_downloader,
-        )
-        new_novel_titles.extend(pixiv_out.new_titles)
-        failed_ids.extend(pixiv_out.failed_ids)
-        new_count += pixiv_out.new_count
-        fetched_count += len(pixiv_out.titles)
-        failed_count += len(pixiv_out.failed_ids)
-
-    if pixiv_series_ids:
-        for sid in list(dict.fromkeys(pixiv_series_ids)):
-            await ctx.report_progress(f"抓取 Pixiv 系列 #{sid}…")
-            try:
-                series_res = await ingest_pixiv_series(
-                    sid,
-                    force=book_force,
-                    session_factory=ctx.session_factory,
-                    client=ctx.client,
-                    file_storage=ctx.file_storage,
-                    image_downloader=ctx.image_downloader,
-                )
-            except (asyncio.CancelledError, ValidationError):
-                raise
-            except Exception as exc:
-                logger.warning(f"source_fetch: 抓取 Pixiv 系列 #{sid} 失败: {exc}")
-                failed_count += 1
-                continue
-
-            if series_res is None:
-                logger.warning(f"source_fetch: Pixiv 系列 #{sid} 不存在或没有章节")
-                failed_count += 1
-                continue
-
-            series_out, total_in_series = series_res
-            new_novel_titles.extend(series_out.new_titles)
-            failed_ids.extend(series_out.failed_ids)
-            new_count += series_out.new_count
-            fetched_count += len(series_out.titles)
-            failed_count += len(series_out.failed_ids)
-            if not book_force:
-                skipped_existing += max(
-                    total_in_series - len(series_out.titles) - len(series_out.failed_ids),
-                    0,
-                )
-
-    if external_refs:
-        ingestor = BookChapterIngestor(
-            session_factory=ctx.session_factory,
-            file_storage=ctx.file_storage,
-            image_downloader=ctx.image_downloader,
+    for src, src_refs in refs_by_source.items():
+        adapter = get_source_ingest_adapter(
+            src,
             source_registry=registry,
             source_service=ctx.source_service,
         )
-        for parsed in external_refs:
-            try:
-                if parsed.kind == "book":
-                    ext_out = await ingestor.ingest_book(
-                        parsed.source,
-                        parsed.series_key,
-                        force=book_force,
-                        on_progress=ctx.report_progress,
-                    )
-                else:
-                    ext_out = await ingestor.ingest_chapter(
-                        parsed.source,
-                        parsed.series_key,
-                        parsed.chapter_key or "",
-                        force=single_force,
-                    )
-            except asyncio.CancelledError:
-                raise
-            except (EsjChallengeError, ValidationError):
-                raise
-            except Exception as exc:
-                logger.warning(f"source_fetch: 抓取 {parsed.normalized_ref or parsed.series_key} 失败: {exc}")
-                failed_count += 1
-                continue
-
-            new_novel_titles.extend(ext_out.new_titles)
-            failed_ids.extend(ext_out.failed_ids)
-            new_count += ext_out.new_count
-            fetched_count += len(ext_out.titles)
-            if isinstance(ext_out, BookIngestOutcome):
-                failed_count += ext_out.failure_count
-                skipped_external += ext_out.skipped_external
-                skipped_existing += ext_out.skipped_existing
-            else:
-                failed_count += len(ext_out.failed_ids)
+        src_out = await adapter.fetch_refs(
+            src_refs,
+            book_force=book_force,
+            single_force=single_force,
+            session_factory=ctx.session_factory,
+            file_storage=ctx.file_storage,
+            image_downloader=ctx.image_downloader,
+            on_progress=ctx.report_progress,
+        )
+        new_novel_titles.extend(src_out.new_titles)
+        failed_ids.extend(src_out.failed_ids)
+        new_count += src_out.new_count
+        fetched_count += len(src_out.titles)
+        failed_count += src_out.failure_count
+        skipped_external += src_out.skipped_external
+        skipped_existing += src_out.skipped_existing
 
     refreshed_count = max(fetched_count - new_count, 0)
     summary = _format_summary(

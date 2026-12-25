@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import select
@@ -16,6 +17,10 @@ from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.novels.ingest import BookChapterIngestor, BookIngestOutcome
+from copixiv.features.novels.ingest.book_types import (
+    BookOutcomeAccumulator,
+    load_source_runtime_and_creds,
+)
 from copixiv.features.system.service import resolve_author_cooldown_hours
 from copixiv.log import logger
 from copixiv.sources.esj.client import (
@@ -27,6 +32,67 @@ from copixiv.sources.esj.client import (
 from copixiv.sources.esj.parser import ESJ_PLACEHOLDER_AUTHORS, EsjBookCard, EsjBookListPage
 from copixiv.sources.esj.plugin import EsjSourcePlugin
 from copixiv.sources.registry import SourceRegistry
+
+
+@dataclass(frozen=True)
+class _EsjDiscoveryOptions:
+    prefix: str
+    sort: int
+    pages: int | None
+    min_like: int
+    min_words: int
+    r18_only: bool
+    expand_authors: bool
+    max_books: int
+    skip_existing: bool = False
+    force: bool = False
+
+
+@dataclass(frozen=True)
+class _EsjDiscoveryDeps:
+    plugin: EsjSourcePlugin
+    runtime: SourceRuntimeConfig
+    creds: Sequence[SourceCredentialRecord]
+    session_factory: Any
+    file_storage: Any
+    image_downloader: Any
+    source_registry: SourceRegistry | None
+    source_service: Any | None
+    on_progress: Callable[[str], Awaitable[None]] | None = None
+
+
+@dataclass
+class _EsjDiscoveryState:
+    opts: _EsjDiscoveryOptions
+    deps: _EsjDiscoveryDeps
+    uow: SqlUnitOfWork
+    ingestor: BookChapterIngestor
+    outcome: BookOutcomeAccumulator = field(default_factory=BookOutcomeAccumulator)
+    seen_card_ids: set[str] = field(default_factory=set)
+    attempted_book_ids: set[str] = field(default_factory=set)
+    skipped_existing_book_ids: set[str] = field(default_factory=set)
+    expanded_authors_lower: set[str] = field(default_factory=set)
+    matched_any_card: bool = False
+    quota_used: int = 0
+    consecutive_failures: int = 0
+    known_total_pages: int | None = None
+
+    @property
+    def page_limit(self) -> int | None:
+        return max(1, int(self.opts.pages)) if self.opts.pages is not None else None
+
+    @property
+    def effective_skip_existing(self) -> bool:
+        return bool(self.opts.skip_existing and not self.opts.force)
+
+    @property
+    def max_consecutive_failures(self) -> int:
+        return max(10, self.opts.max_books) if self.opts.max_books > 0 else 10
+
+    def budget_exhausted(self) -> bool:
+        return (self.opts.max_books > 0 and self.quota_used >= self.opts.max_books) or (
+            self.consecutive_failures >= self.max_consecutive_failures
+        )
 
 
 def _resolve_esj_plugin(
@@ -45,52 +111,26 @@ def _resolve_esj_plugin(
 
     if isinstance(plugin, EsjSourcePlugin):
         return registry, plugin
-    if registry is not None:
-        fallback = registry.get(SOURCE_ESJ)
-        if isinstance(fallback, EsjSourcePlugin):
-            return registry, fallback
     raise ValidationError("ESJ 书源未注册或类型不匹配")
-
-
-async def _load_esj_runtime_and_creds(
-    session_factory: Any,
-    source_service: Any | None,
-) -> tuple[SourceRuntimeConfig, Sequence[SourceCredentialRecord]]:
-    if source_service is None:
-        return SourceRuntimeConfig(source=SOURCE_ESJ, enabled=True), ()
-
-    uow = SqlUnitOfWork(session_factory)
-
-    def _load(uw: SqlUnitOfWork) -> tuple[SourceRuntimeConfig, Sequence[SourceCredentialRecord]]:
-        return (
-            source_service.get_runtime_config(SOURCE_ESJ, session=uw.session),
-            source_service.get_credentials(SOURCE_ESJ, session=uw.session),
-        )
-
-    return await read_transaction(uow, _load)
 
 
 def _format_discovery_summary(
     prefix: str,
+    outcome: BookOutcomeAccumulator,
     *,
-    new_count: int,
-    refreshed_count: int,
-    skipped_existing: int,
-    skipped_external: int,
-    failed_count: int,
     skipped_existing_books: int = 0,
 ) -> str:
-    parts = [f"新增 {new_count} 本小说"]
-    if refreshed_count:
-        parts.append(f"更新 {refreshed_count} 本")
+    parts = [f"新增 {outcome.new_count} 本小说"]
+    if outcome.refreshed_count:
+        parts.append(f"更新 {outcome.refreshed_count} 本")
     if skipped_existing_books:
         parts.append(f"跳过已入库 {skipped_existing_books} 本")
-    if skipped_existing:
-        parts.append(f"跳过已有 {skipped_existing} 章")
-    if skipped_external:
-        parts.append(f"跳过外链 {skipped_external} 条")
-    if failed_count:
-        parts.append(f"失败 {failed_count} 本")
+    if outcome.skipped_existing:
+        parts.append(f"跳过已有 {outcome.skipped_existing} 章")
+    if outcome.skipped_external:
+        parts.append(f"跳过外链 {outcome.skipped_external} 条")
+    if outcome.failure_count:
+        parts.append(f"失败 {outcome.failure_count} 本")
     return f"{prefix}: " + "，".join(parts)
 
 
@@ -106,11 +146,9 @@ def _find_existing_esj_book_ids(uw: SqlUnitOfWork, book_ids: Sequence[str]) -> s
     return {str(k).strip() for k in uw.session.execute(stmt).scalars().all() if str(k).strip()}
 
 
-def _book_consumed_quota(out: Any) -> bool:
+def _book_consumed_quota(out: BookIngestOutcome) -> bool:
     """Return whether ingesting one book should count against ``max_books``."""
-    if out.new_count > 0 or bool(out.titles):
-        return True
-    return isinstance(out, BookIngestOutcome) and out.skipped_existing > 0
+    return out.new_count > 0 or bool(out.titles) or out.skipped_existing > 0
 
 
 async def _ingest_esj_book_ids(
@@ -124,11 +162,12 @@ async def _ingest_esj_book_ids(
     source_registry: SourceRegistry | None,
     source_service: Any | None,
     on_progress: Callable[[str], Awaitable[None]] | None = None,
-) -> tuple[list[str], int, int, int, int, list[int], int]:
+) -> BookOutcomeAccumulator:
     """Ingest a sequence of ESJ ``book_id`` values sequentially with progress reporting."""
+    outcome = BookOutcomeAccumulator()
     unique_ids = list(dict.fromkeys(str(bid).strip() for bid in book_ids if str(bid).strip()))
     if not unique_ids:
-        return [], 0, 0, 0, 0, [], 0
+        return outcome
 
     ingestor = BookChapterIngestor(
         session_factory=session_factory,
@@ -137,13 +176,6 @@ async def _ingest_esj_book_ids(
         source_registry=source_registry,
         source_service=source_service,
     )
-    new_titles: list[str] = []
-    failed_ids: list[int] = []
-    new_count = 0
-    refreshed_count = 0
-    skipped_existing = 0
-    skipped_external = 0
-    failed_count = 0
 
     for idx, book_id in enumerate(unique_ids, start=1):
         if on_progress is not None:
@@ -158,30 +190,13 @@ async def _ingest_esj_book_ids(
         except (asyncio.CancelledError, SourceChallengeError):
             raise
         except Exception as exc:
-            logger.warning(f"{prefix} 抓取 esj:{book_id} 失败: {exc}")
-            failed_count += 1
+            reason = str(exc) or type(exc).__name__
+            logger.warning(f"{prefix} 抓取 esj:{book_id} 失败: {reason}")
+            outcome.record_failure(book_id, reason)
             continue
+        outcome.merge_outcome(out)
 
-        new_titles.extend(out.new_titles)
-        failed_ids.extend(out.failed_ids)
-        new_count += out.new_count
-        refreshed_count += max(len(out.titles) - out.new_count, 0)
-        if isinstance(out, BookIngestOutcome):
-            skipped_existing += out.skipped_existing
-            skipped_external += out.skipped_external
-            failed_count += out.failure_count
-        else:
-            failed_count += len(out.failed_ids)
-
-    return (
-        new_titles,
-        new_count,
-        refreshed_count,
-        skipped_existing,
-        skipped_external,
-        list(dict.fromkeys(failed_ids)),
-        failed_count,
-    )
+    return outcome
 
 
 def _should_early_stop(
@@ -194,316 +209,283 @@ def _should_early_stop(
     return bool(sort == 8 and min_words > 0 and all(card.word_count < min_words for card in page_items))
 
 
-async def _discover_esj_books(
-    *,
-    prefix: str,
-    fetch_page_fn: Callable[[int], Awaitable[EsjBookListPage]],
-    sort: int,
-    pages: int | None,
-    min_like: int,
-    min_words: int,
-    r18_only: bool,
-    expand_authors: bool,
-    max_books: int,
-    skip_existing: bool = False,
-    force: bool,
-    plugin: EsjSourcePlugin,
-    runtime: SourceRuntimeConfig,
-    creds: Sequence[SourceCredentialRecord],
-    session_factory: Any,
-    file_storage: Any,
-    image_downloader: Any,
-    source_registry: SourceRegistry | None,
-    source_service: Any | None,
-    on_progress: Callable[[str], Awaitable[None]] | None = None,
-) -> TaskResult:
-    """Shared pipeline: lazy list/tag pages → quality filter → optional skip/author expansion → ingest."""
-    page_limit: int | None = max(1, int(pages)) if pages is not None else None
-    effective_skip_existing = bool(skip_existing and not force)
-    max_consecutive_failures = max(10, max_books) if max_books > 0 else 10
-    uow = SqlUnitOfWork(session_factory)
-    ingestor = BookChapterIngestor(
-        session_factory=session_factory,
-        file_storage=file_storage,
-        image_downloader=image_downloader,
-        source_registry=source_registry,
-        source_service=source_service,
+async def _try_ingest_one(state: _EsjDiscoveryState, book_id: str) -> None:
+    opts = state.opts
+    deps = state.deps
+    state.attempted_book_ids.add(book_id)
+    if deps.on_progress is not None:
+        if opts.max_books > 0:
+            await deps.on_progress(
+                f"{opts.prefix}：正在抓取第 {state.quota_used + 1}/{opts.max_books} 本（esj:{book_id}）…"
+            )
+        else:
+            await deps.on_progress(f"{opts.prefix}：正在抓取 esj:{book_id}…")
+    try:
+        out = await state.ingestor.ingest_book(
+            SOURCE_ESJ,
+            book_id,
+            force=opts.force,
+            on_progress=deps.on_progress,
+        )
+    except (asyncio.CancelledError, SourceChallengeError):
+        raise
+    except Exception as exc:
+        reason = str(exc) or type(exc).__name__
+        logger.warning(f"{opts.prefix} 抓取 esj:{book_id} 失败: {reason}")
+        state.outcome.record_failure(book_id, reason)
+        state.consecutive_failures += 1
+        return
+
+    state.outcome.merge_outcome(out)
+    if _book_consumed_quota(out):
+        state.quota_used += 1
+        state.consecutive_failures = 0
+    elif out.failure_count > 0:
+        state.consecutive_failures += 1
+
+
+async def _ingest_single_card(
+    state: _EsjDiscoveryState,
+    book_id: str,
+    existing_page_books: set[str],
+) -> None:
+    if book_id in state.attempted_book_ids:
+        return
+    if state.effective_skip_existing and book_id in existing_page_books:
+        state.skipped_existing_book_ids.add(book_id)
+        return
+    await _try_ingest_one(state, book_id)
+
+
+async def _load_page_db_state(
+    state: _EsjDiscoveryState,
+    page_book_ids: list[str],
+    page_named_authors: list[str],
+) -> tuple[set[str], set[str], set[str]]:
+    if not (state.effective_skip_existing or (page_named_authors and not state.opts.force)):
+        return set(), set(), set()
+
+    def _query(uw: SqlUnitOfWork) -> tuple[set[str], set[str], set[str]]:
+        existing_books = (
+            _find_existing_esj_book_ids(uw, page_book_ids) if state.effective_skip_existing else set()
+        )
+        cooled: set[str] = set()
+        completed: set[str] = set()
+        if page_named_authors:
+            repo = SQLAlchemyAuthorRepository(uw.session)
+            if not state.opts.force:
+                cooldown = resolve_author_cooldown_hours(uw.session)
+                cooled = repo.find_updated_names_within(SOURCE_ESJ, page_named_authors, cooldown)
+            if state.effective_skip_existing:
+                completed = repo.find_names_with_last_update(SOURCE_ESJ, page_named_authors)
+        return existing_books, cooled, completed
+
+    return await read_transaction(state.uow, _query)
+
+
+async def _expand_and_ingest_author(
+    state: _EsjDiscoveryState,
+    cleaned_author: str,
+    lower_name: str,
+    page_matched_cards: list[EsjBookCard],
+    page_book_id_set: set[str],
+    existing_page_books: set[str],
+) -> None:
+    opts = state.opts
+    deps = state.deps
+    state.expanded_authors_lower.add(lower_name)
+    if deps.on_progress is not None:
+        await deps.on_progress(f"{opts.prefix}：正在展开作者 {cleaned_author} 的全部作品…")
+    try:
+        author_cards = await deps.plugin.fetch_author_books(
+            cleaned_author,
+            category=0,
+            sort=1,
+            max_pages=5,
+            runtime=deps.runtime,
+            credentials=deps.creds,
+        )
+    except (asyncio.CancelledError, SourceChallengeError):
+        raise
+    except EsjError as exc:
+        logger.warning(f"{opts.prefix} 展开作者 {cleaned_author!r} 失败: {exc}")
+        return
+
+    author_ids = list(dict.fromkeys(c.book_id for c in author_cards))
+    # Preserve seed books from the current page even if tag search omitted them.
+    for page_card in page_matched_cards:
+        if page_card.author_name.strip().lower() == lower_name and page_card.book_id not in author_ids:
+            author_ids.append(page_card.book_id)
+
+    if state.effective_skip_existing and author_ids:
+        unchecked_ids = [bid for bid in author_ids if bid not in page_book_id_set]
+        if unchecked_ids:
+
+            def _load_extra_existing(uw: SqlUnitOfWork, ids: list[str] = unchecked_ids) -> set[str]:
+                return _find_existing_esj_book_ids(uw, ids)
+
+            extra_existing = await read_transaction(state.uow, _load_extra_existing)
+        else:
+            extra_existing = set()
+        existing_author_books = (existing_page_books & set(author_ids)) | extra_existing
+    else:
+        existing_author_books = set()
+
+    to_ingest: list[str] = []
+    for bid in author_ids:
+        if bid in state.attempted_book_ids:
+            continue
+        if state.effective_skip_existing and bid in existing_author_books:
+            state.skipped_existing_book_ids.add(bid)
+            continue
+        to_ingest.append(bid)
+
+    truncated = False
+    for bid in to_ingest:
+        if state.budget_exhausted():
+            truncated = True
+            break
+        await _try_ingest_one(state, bid)
+
+    if author_ids and not truncated:
+
+        def _touch_author(uw: SqlUnitOfWork, target_author: str = cleaned_author) -> None:
+            SQLAlchemyAuthorRepository(uw.session).touch_last_update_by_source_name(SOURCE_ESJ, target_author)
+
+        await run_write_transaction(state.uow, _touch_author)
+
+
+async def _process_discovery_page(
+    state: _EsjDiscoveryState,
+    page_matched_cards: list[EsjBookCard],
+) -> None:
+    state.matched_any_card = True
+    page_book_ids = [c.book_id for c in page_matched_cards]
+    page_book_id_set = set(page_book_ids)
+    page_named_authors: list[str] = []
+    if state.opts.expand_authors:
+        seen_page_authors_lower: set[str] = set()
+        for card in page_matched_cards:
+            cleaned = card.author_name.strip()
+            if cleaned in ESJ_PLACEHOLDER_AUTHORS:
+                continue
+            lower_name = cleaned.lower()
+            if lower_name not in seen_page_authors_lower:
+                seen_page_authors_lower.add(lower_name)
+                page_named_authors.append(cleaned)
+
+    existing_page_books, cooled_lower, completed_lower = await _load_page_db_state(
+        state, page_book_ids, page_named_authors
     )
 
-    seen_card_ids: set[str] = set()
-    attempted_book_ids: set[str] = set()
-    skipped_existing_book_ids: set[str] = set()
-    expanded_authors_cf: set[str] = set()
-    matched_any_card = False
-    quota_used = 0
-    consecutive_failures = 0
-    known_total_pages: int | None = None
+    for card in page_matched_cards:
+        if state.budget_exhausted():
+            break
+        cleaned_author = card.author_name.strip()
+        if not state.opts.expand_authors or cleaned_author in ESJ_PLACEHOLDER_AUTHORS:
+            await _ingest_single_card(state, card.book_id, existing_page_books)
+            continue
 
-    new_titles: list[str] = []
-    failed_ids: list[int] = []
-    new_count = 0
-    refreshed_count = 0
-    skipped_existing = 0
-    skipped_external = 0
-    failed_count = 0
+        lower_name = cleaned_author.lower()
+        if lower_name in cooled_lower:
+            if state.effective_skip_existing and card.book_id in existing_page_books:
+                state.skipped_existing_book_ids.add(card.book_id)
+            continue
+        if lower_name in state.expanded_authors_lower:
+            await _ingest_single_card(state, card.book_id, existing_page_books)
+            continue
+        if (
+            state.effective_skip_existing
+            and card.book_id in existing_page_books
+            and lower_name in completed_lower
+        ):
+            state.skipped_existing_book_ids.add(card.book_id)
+            continue
 
-    def _budget_exhausted() -> bool:
-        return (max_books > 0 and quota_used >= max_books) or (
-            consecutive_failures >= max_consecutive_failures
+        await _expand_and_ingest_author(
+            state, cleaned_author, lower_name, page_matched_cards, page_book_id_set, existing_page_books
         )
 
-    async def _try_ingest_one(book_id: str) -> None:
-        nonlocal \
-            consecutive_failures, \
-            failed_count, \
-            new_count, \
-            quota_used, \
-            refreshed_count, \
-            skipped_existing, \
-            skipped_external
-        attempted_book_ids.add(book_id)
-        if on_progress is not None:
-            if max_books > 0:
-                await on_progress(f"{prefix}：正在抓取第 {quota_used + 1}/{max_books} 本（esj:{book_id}）…")
-            else:
-                await on_progress(f"{prefix}：正在抓取 esj:{book_id}…")
-        try:
-            out = await ingestor.ingest_book(
-                SOURCE_ESJ,
-                book_id,
-                force=force,
-                on_progress=on_progress,
-            )
-        except (asyncio.CancelledError, SourceChallengeError):
-            raise
-        except Exception as exc:
-            logger.warning(f"{prefix} 抓取 esj:{book_id} 失败: {exc}")
-            failed_count += 1
-            consecutive_failures += 1
-            return
 
-        new_titles.extend(out.new_titles)
-        failed_ids.extend(out.failed_ids)
-        new_count += out.new_count
-        refreshed_count += max(len(out.titles) - out.new_count, 0)
-        if isinstance(out, BookIngestOutcome):
-            skipped_existing += out.skipped_existing
-            skipped_external += out.skipped_external
-            book_failures = out.failure_count
-        else:
-            book_failures = len(out.failed_ids)
-        failed_count += book_failures
-
-        if _book_consumed_quota(out):
-            quota_used += 1
-            consecutive_failures = 0
-        elif book_failures > 0:
-            consecutive_failures += 1
+async def _discover_esj_books(
+    fetch_page_fn: Callable[[int], Awaitable[EsjBookListPage]],
+    opts: _EsjDiscoveryOptions,
+    deps: _EsjDiscoveryDeps,
+) -> TaskResult:
+    """Shared pipeline: lazy list/tag pages → quality filter → optional skip/author expansion → ingest."""
+    state = _EsjDiscoveryState(
+        opts=opts,
+        deps=deps,
+        uow=SqlUnitOfWork(deps.session_factory),
+        ingestor=BookChapterIngestor(
+            session_factory=deps.session_factory,
+            file_storage=deps.file_storage,
+            image_downloader=deps.image_downloader,
+            source_registry=deps.source_registry,
+            source_service=deps.source_service,
+        ),
+    )
 
     page = 1
     while True:
-        if _budget_exhausted() or (page_limit is not None and page > page_limit):
+        if state.budget_exhausted() or (state.page_limit is not None and page > state.page_limit):
             break
 
-        if on_progress is not None:
-            total_hint = page_limit if page_limit is not None else known_total_pages
+        if deps.on_progress is not None:
+            total_hint = state.page_limit if state.page_limit is not None else state.known_total_pages
             if total_hint is not None:
-                await on_progress(f"{prefix}：正在读取第 {page}/{total_hint} 页…")
+                await deps.on_progress(f"{opts.prefix}：正在读取第 {page}/{total_hint} 页…")
             else:
-                await on_progress(f"{prefix}：正在读取第 {page} 页…")
+                await deps.on_progress(f"{opts.prefix}：正在读取第 {page} 页…")
 
         page_res = await fetch_page_fn(page)
-        known_total_pages = max(1, int(page_res.total_pages))
+        state.known_total_pages = max(1, int(page_res.total_pages))
 
         new_cards_on_page = 0
         page_matched_cards: list[EsjBookCard] = []
         for card in page_res.items:
-            if card.book_id in seen_card_ids:
+            if card.book_id in state.seen_card_ids:
                 continue
-            seen_card_ids.add(card.book_id)
+            state.seen_card_ids.add(card.book_id)
             new_cards_on_page += 1
-            if card.likes < min_like or card.word_count < min_words:
+            if card.likes < opts.min_like or card.word_count < opts.min_words:
                 continue
-            if r18_only and not card.is_r18:
+            if opts.r18_only and not card.is_r18:
                 continue
             page_matched_cards.append(card)
 
         if page_matched_cards:
-            matched_any_card = True
-            page_book_ids = [c.book_id for c in page_matched_cards]
-            page_book_id_set = set(page_book_ids)
-            page_named_authors: list[str] = []
-            if expand_authors:
-                seen_page_authors_cf: set[str] = set()
-                for card in page_matched_cards:
-                    cleaned = card.author_name.strip()
-                    if cleaned in ESJ_PLACEHOLDER_AUTHORS:
-                        continue
-                    cf = cleaned.casefold()
-                    if cf not in seen_page_authors_cf:
-                        seen_page_authors_cf.add(cf)
-                        page_named_authors.append(cleaned)
+            await _process_discovery_page(state, page_matched_cards)
 
-            if effective_skip_existing or (page_named_authors and not force):
-
-                def _load_page_db_state(
-                    uw: SqlUnitOfWork,
-                    *,
-                    book_ids: list[str] = page_book_ids,
-                    author_names: list[str] = page_named_authors,
-                ) -> tuple[set[str], set[str], set[str]]:
-                    existing_books = (
-                        _find_existing_esj_book_ids(uw, book_ids) if effective_skip_existing else set()
-                    )
-                    cooled: set[str] = set()
-                    completed: set[str] = set()
-                    if author_names:
-                        repo = SQLAlchemyAuthorRepository(uw.session)
-                        if not force:
-                            cooldown = resolve_author_cooldown_hours(uw.session)
-                            cooled = repo.find_updated_names_within(SOURCE_ESJ, author_names, cooldown)
-                        if effective_skip_existing:
-                            completed = repo.find_names_with_last_update(SOURCE_ESJ, author_names)
-                    return existing_books, cooled, completed
-
-                existing_page_books, cooled_lower, completed_lower = await read_transaction(
-                    uow, _load_page_db_state
-                )
-            else:
-                existing_page_books, cooled_lower, completed_lower = set(), set(), set()
-
-            for card in page_matched_cards:
-                if _budget_exhausted():
-                    break
-                cleaned_author = card.author_name.strip()
-                if not expand_authors or cleaned_author in ESJ_PLACEHOLDER_AUTHORS:
-                    if card.book_id in attempted_book_ids:
-                        continue
-                    if effective_skip_existing and card.book_id in existing_page_books:
-                        skipped_existing_book_ids.add(card.book_id)
-                        continue
-                    await _try_ingest_one(card.book_id)
-                    continue
-
-                cf = cleaned_author.casefold()
-                lower_name = cleaned_author.lower()
-                if lower_name in cooled_lower:
-                    if effective_skip_existing and card.book_id in existing_page_books:
-                        skipped_existing_book_ids.add(card.book_id)
-                    continue
-                if cf in expanded_authors_cf:
-                    if card.book_id in attempted_book_ids:
-                        continue
-                    if effective_skip_existing and card.book_id in existing_page_books:
-                        skipped_existing_book_ids.add(card.book_id)
-                        continue
-                    await _try_ingest_one(card.book_id)
-                    continue
-                if (
-                    effective_skip_existing
-                    and card.book_id in existing_page_books
-                    and lower_name in completed_lower
-                ):
-                    skipped_existing_book_ids.add(card.book_id)
-                    continue
-
-                expanded_authors_cf.add(cf)
-                if on_progress is not None:
-                    await on_progress(f"{prefix}：正在展开作者 {cleaned_author} 的全部作品…")
-                try:
-                    author_cards = await plugin.fetch_author_books(
-                        cleaned_author,
-                        category=0,
-                        sort=1,
-                        max_pages=5,
-                        runtime=runtime,
-                        credentials=creds,
-                    )
-                except (asyncio.CancelledError, SourceChallengeError):
-                    raise
-                except EsjError as exc:
-                    logger.warning(f"{prefix} 展开作者 {cleaned_author!r} 失败: {exc}")
-                    continue
-
-                author_ids = list(dict.fromkeys(c.book_id for c in author_cards))
-                # Preserve seed books from the current page even if tag search omitted them.
-                for page_card in page_matched_cards:
-                    if page_card.author_name.strip().casefold() == cf and page_card.book_id not in author_ids:
-                        author_ids.append(page_card.book_id)
-
-                if effective_skip_existing and author_ids:
-                    unchecked_ids = [bid for bid in author_ids if bid not in page_book_id_set]
-                    if unchecked_ids:
-
-                        def _load_extra_existing(
-                            uw: SqlUnitOfWork, ids: list[str] = unchecked_ids
-                        ) -> set[str]:
-                            return _find_existing_esj_book_ids(uw, ids)
-
-                        extra_existing = await read_transaction(uow, _load_extra_existing)
-                    else:
-                        extra_existing = set()
-                    existing_author_books = (existing_page_books & set(author_ids)) | extra_existing
-                else:
-                    existing_author_books = set()
-
-                to_ingest: list[str] = []
-                for bid in author_ids:
-                    if bid in attempted_book_ids:
-                        continue
-                    if effective_skip_existing and bid in existing_author_books:
-                        skipped_existing_book_ids.add(bid)
-                        continue
-                    to_ingest.append(bid)
-
-                truncated = False
-                for bid in to_ingest:
-                    if _budget_exhausted():
-                        truncated = True
-                        break
-                    await _try_ingest_one(bid)
-
-                if author_ids and not truncated:
-
-                    def _touch_author(uw: SqlUnitOfWork, target_author: str = cleaned_author) -> None:
-                        SQLAlchemyAuthorRepository(uw.session).touch_last_update_by_source_name(
-                            SOURCE_ESJ, target_author
-                        )
-
-                    await run_write_transaction(uow, _touch_author)
-
-        if consecutive_failures >= max_consecutive_failures:
-            logger.warning(f"{prefix} 连续失败 {consecutive_failures} 本，停止继续翻页")
-            break
-        if _budget_exhausted():
+        if state.budget_exhausted():
+            if state.consecutive_failures >= state.max_consecutive_failures:
+                logger.warning(f"{opts.prefix} 连续失败 {state.consecutive_failures} 本，停止继续翻页")
             break
         if new_cards_on_page == 0:
             break
         if page >= page_res.total_pages or _should_early_stop(
-            page_res.items, sort=sort, min_like=min_like, min_words=min_words
+            page_res.items, sort=opts.sort, min_like=opts.min_like, min_words=opts.min_words
         ):
             break
         page += 1
 
-    if not matched_any_card:
-        return TaskResult(summary=f"{prefix}: 未发现符合条件的书籍")
+    if not state.matched_any_card:
+        return TaskResult(summary=f"{opts.prefix}: 未发现符合条件的书籍")
 
-    skipped_existing_books = len(skipped_existing_book_ids)
-    if not attempted_book_ids and skipped_existing_books > 0:
-        return TaskResult(summary=f"{prefix}: 符合条件的 {skipped_existing_books} 本书籍均已入库，本次无新增")
+    skipped_existing_books = len(state.skipped_existing_book_ids)
+    if not state.attempted_book_ids and skipped_existing_books > 0:
+        return TaskResult(
+            summary=f"{opts.prefix}: 符合条件的 {skipped_existing_books} 本书籍均已入库，本次无新增"
+        )
 
     return TaskResult(
         summary=_format_discovery_summary(
-            prefix,
-            new_count=new_count,
-            refreshed_count=refreshed_count,
-            skipped_existing=skipped_existing,
-            skipped_external=skipped_external,
-            failed_count=failed_count,
+            opts.prefix,
+            state.outcome,
             skipped_existing_books=skipped_existing_books,
         ),
-        new_novel_titles=new_titles,
-        failed_ids=list(dict.fromkeys(failed_ids)),
+        new_novel_titles=state.outcome.new_titles,
+        failed_ids=state.outcome.failed_ids,
     )
 
 
@@ -530,32 +512,41 @@ async def fetch_esj_ranking(
     validate_esj_list_params(category, sort)
 
     registry, plugin = _resolve_esj_plugin(source_registry, source_service)
-    runtime, creds = await _load_esj_runtime_and_creds(session_factory, source_service)
+    runtime, creds = await load_source_runtime_and_creds(
+        session_factory,
+        SOURCE_ESJ,
+        source_service=source_service,
+        source_registry=registry,
+    )
     prefix = f"ESJ 排行 ({ESJ_CATEGORY_LABELS.get(category, category)}/{ESJ_SORT_LABELS.get(sort, sort)})"
 
     return await _discover_esj_books(
-        prefix=prefix,
-        fetch_page_fn=lambda page: plugin.fetch_book_list(
+        lambda page: plugin.fetch_book_list(
             category=category, sort=sort, page=page, runtime=runtime, credentials=creds
         ),
-        sort=sort,
-        pages=pages,
-        min_like=max(0, min_like),
-        min_words=max(0, min_words),
-        r18_only=r18_only,
-        expand_authors=expand_authors,
-        max_books=max(0, max_books),
-        skip_existing=skip_existing,
-        force=force,
-        plugin=plugin,
-        runtime=runtime,
-        creds=creds,
-        session_factory=session_factory,
-        file_storage=file_storage,
-        image_downloader=image_downloader,
-        source_registry=registry,
-        source_service=source_service,
-        on_progress=on_progress,
+        _EsjDiscoveryOptions(
+            prefix=prefix,
+            sort=sort,
+            pages=pages,
+            min_like=max(0, min_like),
+            min_words=max(0, min_words),
+            r18_only=r18_only,
+            expand_authors=expand_authors,
+            max_books=max(0, max_books),
+            skip_existing=skip_existing,
+            force=force,
+        ),
+        _EsjDiscoveryDeps(
+            plugin=plugin,
+            runtime=runtime,
+            creds=creds,
+            session_factory=session_factory,
+            file_storage=file_storage,
+            image_downloader=image_downloader,
+            source_registry=registry,
+            source_service=source_service,
+            on_progress=on_progress,
+        ),
     )
 
 
@@ -585,32 +576,41 @@ async def fetch_esj_search(
     validate_esj_list_params(category, sort)
 
     registry, plugin = _resolve_esj_plugin(source_registry, source_service)
-    runtime, creds = await _load_esj_runtime_and_creds(session_factory, source_service)
+    runtime, creds = await load_source_runtime_and_creds(
+        session_factory,
+        SOURCE_ESJ,
+        source_service=source_service,
+        source_registry=registry,
+    )
     prefix = f"ESJ 搜索 ({cleaned_query})"
 
     return await _discover_esj_books(
-        prefix=prefix,
-        fetch_page_fn=lambda page: plugin.fetch_tag_books(
+        lambda page: plugin.fetch_tag_books(
             cleaned_query, category=category, sort=sort, page=page, runtime=runtime, credentials=creds
         ),
-        sort=sort,
-        pages=pages,
-        min_like=max(0, min_like),
-        min_words=max(0, min_words),
-        r18_only=r18_only,
-        expand_authors=expand_authors,
-        max_books=max(0, max_books),
-        skip_existing=False,
-        force=force,
-        plugin=plugin,
-        runtime=runtime,
-        creds=creds,
-        session_factory=session_factory,
-        file_storage=file_storage,
-        image_downloader=image_downloader,
-        source_registry=registry,
-        source_service=source_service,
-        on_progress=on_progress,
+        _EsjDiscoveryOptions(
+            prefix=prefix,
+            sort=sort,
+            pages=pages,
+            min_like=max(0, min_like),
+            min_words=max(0, min_words),
+            r18_only=r18_only,
+            expand_authors=expand_authors,
+            max_books=max(0, max_books),
+            skip_existing=False,
+            force=force,
+        ),
+        _EsjDiscoveryDeps(
+            plugin=plugin,
+            runtime=runtime,
+            creds=creds,
+            session_factory=session_factory,
+            file_storage=file_storage,
+            image_downloader=image_downloader,
+            source_registry=registry,
+            source_service=source_service,
+            on_progress=on_progress,
+        ),
     )
 
 
@@ -674,7 +674,12 @@ async def fetch_esj_author_books(
         if skipped:
             return TaskResult(summary=f"ESJ 作者 {author_name} 冷却期内已更新，跳过")
 
-    runtime, creds = await _load_esj_runtime_and_creds(session_factory, source_service)
+    runtime, creds = await load_source_runtime_and_creds(
+        session_factory,
+        SOURCE_ESJ,
+        source_service=source_service,
+        source_registry=registry,
+    )
     if on_progress is not None:
         await on_progress(f"ESJ 作者 {author_name}：正在检索全部作品…")
     cards = await plugin.fetch_author_books(
@@ -688,15 +693,7 @@ async def fetch_esj_author_books(
     if not cards:
         return TaskResult(summary=f"ESJ 作者 {author_name}: 未找到作品")
 
-    (
-        new_titles,
-        new_count,
-        refreshed_count,
-        skipped_existing,
-        skipped_external,
-        failed_ids,
-        failed_count,
-    ) = await _ingest_esj_book_ids(
+    outcome = await _ingest_esj_book_ids(
         [c.book_id for c in cards],
         prefix=f"ESJ 作者 {author_name}",
         force=force,
@@ -716,16 +713,9 @@ async def fetch_esj_author_books(
     )
 
     return TaskResult(
-        summary=_format_discovery_summary(
-            f"ESJ 作者 {author_name}",
-            new_count=new_count,
-            refreshed_count=refreshed_count,
-            skipped_existing=skipped_existing,
-            skipped_external=skipped_external,
-            failed_count=failed_count,
-        ),
-        new_novel_titles=new_titles,
-        failed_ids=failed_ids,
+        summary=_format_discovery_summary(f"ESJ 作者 {author_name}", outcome),
+        new_novel_titles=outcome.new_titles,
+        failed_ids=outcome.failed_ids,
     )
 
 
@@ -773,15 +763,7 @@ async def update_esj_library_books(
         )
         return TaskResult(summary=empty_msg)
 
-    (
-        new_titles,
-        new_count,
-        refreshed_count,
-        skipped_existing,
-        skipped_external,
-        failed_ids,
-        failed_count,
-    ) = await _ingest_esj_book_ids(
+    outcome = await _ingest_esj_book_ids(
         book_keys,
         prefix="ESJ 追更",
         force=force,
@@ -794,16 +776,9 @@ async def update_esj_library_books(
     )
 
     return TaskResult(
-        summary=_format_discovery_summary(
-            "ESJ 追更",
-            new_count=new_count,
-            refreshed_count=refreshed_count,
-            skipped_existing=skipped_existing,
-            skipped_external=skipped_external,
-            failed_count=failed_count,
-        ),
-        new_novel_titles=new_titles,
-        failed_ids=failed_ids,
+        summary=_format_discovery_summary("ESJ 追更", outcome),
+        new_novel_titles=outcome.new_titles,
+        failed_ids=outcome.failed_ids,
     )
 
 

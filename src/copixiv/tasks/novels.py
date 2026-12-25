@@ -17,6 +17,7 @@ from copixiv.features.novels.use_cases.discovery import (
     retry_failed_novels,
 )
 from copixiv.features.system.service import resolve_failed_max_retries
+from copixiv.sources import resolve_pixiv_client
 from copixiv.tasks.executor import TaskContext
 from copixiv.tasks.registry import register
 from copixiv.tasks.schemas import BlankToNoneInt, BlankToNoneStr
@@ -28,12 +29,12 @@ class NovelFollowArgs(BaseModel):
 
 
 class AuthorFetchArgs(BaseModel):
-    author_id: int
+    author_id: int = Field(gt=0, description="Pixiv 作者 UID（外部编号）")
     force: bool = False
 
 
 class AuthorDeleteArgs(BaseModel):
-    author_id: int
+    author_id: int = Field(gt=0, description="库内作者 ID")
 
 
 _PIXIV_RANKING_MODES: tuple[JsonValue, ...] = (
@@ -71,10 +72,6 @@ class FailedRetryArgs(BaseModel):
         default_factory=list,
         description="指定失败记录 ID 列表（留空时自动拉取台账中未达重试上限的记录）",
     )
-    novel_ids: list[int] = Field(
-        default_factory=list,
-        description="兼容参数：指定 Pixiv 小说 ID 列表（留空时忽略）",
-    )
     source: BlankToNoneStr = Field(
         default=None,
         description="仅重试指定书源（如 pixiv / esj；留空表示全部已启用源；自动拉取模式生效）",
@@ -90,8 +87,6 @@ async def _failed_retry_timeout_sources(
     args: FailedRetryArgs,
     ctx: TaskContext,
 ) -> tuple[str, ...]:
-    if args.novel_ids:
-        return (SOURCE_PIXIV,)
     failed_ids = list(dict.fromkeys(args.ids or ()))
     if failed_ids:
         if ctx.session_factory is None:
@@ -148,10 +143,9 @@ async def novel_follow(args: NovelFollowArgs, ctx: TaskContext) -> TaskResult:
         days=args.days,
         force=args.force,
         session_factory=ctx.session_factory,
-        client=ctx.client,
+        client=resolve_pixiv_client(ctx.source_registry, ctx.source_service),
         file_storage=ctx.file_storage,
         image_downloader=ctx.image_downloader,
-        source_registry=ctx.source_registry,
         source_service=ctx.source_service,
     )
 
@@ -166,13 +160,12 @@ async def novel_follow(args: NovelFollowArgs, ctx: TaskContext) -> TaskResult:
 async def author_fetch(args: AuthorFetchArgs, ctx: TaskContext) -> TaskResult:
     """Fetch all novels by an author."""
     return await fetch_author_novels(
-        args.author_id,
+        str(args.author_id),
         force=args.force,
         uow=ctx.require_uow(),
-        client=ctx.client,
+        client=resolve_pixiv_client(ctx.source_registry, ctx.source_service),
         file_storage=ctx.file_storage,
         image_downloader=ctx.image_downloader,
-        source_registry=ctx.source_registry,
         source_service=ctx.source_service,
     )
 
@@ -189,7 +182,6 @@ async def author_delete(args: AuthorDeleteArgs, ctx: TaskContext) -> TaskResult:
         args.author_id,
         uow=ctx.require_uow(),
         file_storage=ctx.require_file_storage(),
-        client=ctx.client,
         source_registry=ctx.source_registry,
         source_service=ctx.source_service,
     )
@@ -205,7 +197,6 @@ async def author_special_follow(ctx: TaskContext) -> TaskResult:
     """Check for new novels from specially-followed authors."""
     return await fetch_special_follow_novels(
         uow=ctx.require_uow(),
-        client=ctx.client,
         file_storage=ctx.file_storage,
         image_downloader=ctx.image_downloader,
         source_registry=ctx.source_registry,
@@ -227,11 +218,10 @@ async def novel_ranking(args: NovelRankingArgs, ctx: TaskContext) -> TaskResult:
         mode=args.mode,
         days=args.days,
         force=args.force,
-        client=ctx.client,
+        client=resolve_pixiv_client(ctx.source_registry, ctx.source_service),
         file_storage=ctx.file_storage,
         image_downloader=ctx.image_downloader,
         child_uow_factory=ctx.child_uow,
-        source_registry=ctx.source_registry,
         source_service=ctx.source_service,
     )
 
@@ -250,11 +240,10 @@ async def novel_search(args: NovelSearchArgs, ctx: TaskContext) -> TaskResult:
         months=args.months,
         minlike=args.minlike,
         force=args.force,
-        client=ctx.client,
+        client=resolve_pixiv_client(ctx.source_registry, ctx.source_service),
         file_storage=ctx.file_storage,
         image_downloader=ctx.image_downloader,
         child_uow_factory=ctx.child_uow,
-        source_registry=ctx.source_registry,
         source_service=ctx.source_service,
     )
 
@@ -269,13 +258,11 @@ async def novel_search(args: NovelSearchArgs, ctx: TaskContext) -> TaskResult:
 async def failed_retry(args: FailedRetryArgs, ctx: TaskContext) -> TaskResult:
     """Manually or automatically retry failed downloads from the 「下载失败」 ledger."""
     return await retry_failed_novels(
-        args.novel_ids or None,
         ids=args.ids or None,
         source=args.source,
         limit=args.limit,
         on_progress=ctx.report_progress,
         session_factory=ctx.session_factory,
-        client=ctx.client,
         file_storage=ctx.file_storage,
         image_downloader=ctx.image_downloader,
         source_registry=ctx.source_registry,

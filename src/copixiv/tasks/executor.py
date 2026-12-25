@@ -22,7 +22,6 @@ from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.novels.ingest.asset_pipeline import NovelAssetPipeline
 from copixiv.features.system.service import resolve_default_task_timeout_sec
 from copixiv.log import capture_logs, logger
-from copixiv.pixiv.client import PixivClient
 from copixiv.storage.file_storage import FileStorage
 from copixiv.tasks.history_repo import SQLAlchemyTaskRepository
 
@@ -35,7 +34,6 @@ class TaskContext:
 
     uow: SqlUnitOfWork | None = None
     session_factory: Any = None  # SQLAlchemy sessionmaker（tasks 层不 import app 层）
-    client: PixivClient | None = None
     file_storage: FileStorage | None = None
     image_downloader: NovelAssetPipeline | None = None
     backup_dir: str = "./runtime/backups"
@@ -64,11 +62,11 @@ class TaskContext:
             raise RuntimeError("TaskContext.uow is not set")
         return self.uow
 
-    def require_client(self) -> PixivClient:
-        """Return the PixivClient, raising loudly if absent."""
-        if self.client is None:
-            raise RuntimeError("TaskContext.client is not set")
-        return self.client
+    def get_source_registry(self) -> Any:
+        """Return the active :class:`SourceRegistry` from ``source_service`` or ``source_registry``."""
+        if self.source_service is not None and getattr(self.source_service, "registry", None) is not None:
+            return self.source_service.registry
+        return self.source_registry
 
     def require_file_storage(self) -> FileStorage:
         """Return the FileStorage, raising loudly if absent."""
@@ -385,7 +383,6 @@ class TaskExecutor:
         return TaskContext(
             uow=SqlUnitOfWork(self._session_factory),
             session_factory=self._session_factory,
-            client=self._deps.get("client"),
             file_storage=self._deps.get("file_storage"),
             image_downloader=self._deps.get("image_downloader"),
             backup_dir=self._deps.get("backup_dir", "./runtime/backups"),

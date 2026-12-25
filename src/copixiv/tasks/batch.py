@@ -16,7 +16,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from copixiv.core.exceptions import NotFoundError, ValidationError
-from copixiv.core.models import SOURCE_PIXIV, TaskResult
+from copixiv.core.models import TaskResult
 from copixiv.db.tx import read_transaction
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
 from copixiv.features.novels.use_cases.batch_operations import BATCH_ID_CHUNK_SIZE
@@ -214,7 +214,9 @@ def _build_series_export_entry(
         or rep.author_name
         or next((ch.author_name for ch in chapters if ch.author_name), None)
     )
-    source = (series_meta or {}).get("source") or str(rep.source or SOURCE_PIXIV)
+    source = str((series_meta or {}).get("source") or rep.source or "").strip()
+    if not source:
+        raise ValueError(f"Series {series_id} is missing source")
     total_text = sum(max(0, ch.char_count) for ch in chapters)
     max_like = max(ch.likes for ch in chapters)
     max_view = max(ch.views for ch in chapters)
@@ -227,7 +229,6 @@ def _build_series_export_entry(
             title=ch.title,
             series_index=ch.series_index,
             text_path=Path(ch.path),
-            has_epub=bool(ch.has_epub),
         )
         for ch in chapters
         if ch.path

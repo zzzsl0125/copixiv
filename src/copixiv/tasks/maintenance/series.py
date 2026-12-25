@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict
 
 from copixiv.core.models import SOURCE_PIXIV, TaskResult
 from copixiv.features.series.service import run_series_repair
+from copixiv.sources import resolve_pixiv_client
 from copixiv.tasks.executor import TaskContext
 from copixiv.tasks.registry import register
 from copixiv.tasks.schemas import BlankToNoneInt
@@ -34,9 +35,12 @@ async def fix_series_index(
     """Repair missing/mismatched ``series_index`` values using Pixiv series rosters."""
     if ctx.source_service is not None:
         ctx.source_service.require_enabled(SOURCE_PIXIV)
+    client = resolve_pixiv_client(ctx.source_registry, ctx.source_service)
+    if client is None:
+        raise RuntimeError("PixivClient is not configured")
     return await run_series_repair(
         uow=ctx.require_uow(),
-        client=ctx.require_client(),
+        client=client,
         max_series=args.max_series,
     )
 

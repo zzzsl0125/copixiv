@@ -3,240 +3,80 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 
-from copixiv.core.draft import NovelDraft, build_novel
 from copixiv.core.exceptions import NotFoundError, SourceChallengeError, ValidationError
 from copixiv.core.sources import (
     ExternalBookOutline,
-    ExternalChapter,
     ExternalChapterEntry,
     SourceCapability,
     SourceCredentialRecord,
     SourcePlugin,
     SourceRuntimeConfig,
 )
-from copixiv.core.text import body_unchanged, has_image_placeholders, parse_tags
+from copixiv.core.text import parse_tags
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.failures.repo import FailedNovelRepository
-from copixiv.features.novels.ingest.pipeline import IngestOutcome
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
-from copixiv.features.sources.entity_resolver import EntityResolver, lock_local_uploads
+from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.features.system.service import resolve_failed_max_retries
 from copixiv.features.tags.resolver import TagAliasResolver
 from copixiv.log import logger
 from copixiv.sources.registry import SourceRegistry
+
+from .book_persist import (
+    load_existing_rows_by_key,
+    load_series_sibling_paths,
+    persist_and_process_chapters,
+    read_existing_one,
+    record_chapter_failure,
+)
+from .book_types import (
+    DEFAULT_BOOK_BATCH_SIZE,
+    BookIngestOutcome,
+    BookOutcomeAccumulator,
+    _ExistingChapterRow,
+    _extract_retry_target,
+    _FetchedChapterItem,
+    _invoke_fetch_chapter,
+    _merge_sticky_book_author,
+    _normalize_utc_datetime,
+    _RetryTarget,
+    _split_chapter_key,
+    load_source_runtime_and_creds,
+)
 
 if TYPE_CHECKING:
     from copixiv.features.sources.service import SourceService
 
 
 @dataclass(frozen=True)
-class BookIngestOutcome(IngestOutcome):
-    """Ingest outcome extended with multi-chapter book and source-key failure metrics."""
-
-    skipped_external: int = 0
-    skipped_existing: int = 0
-    failed_keys: list[tuple[str, str]] = field(default_factory=list)
-
-    @property
-    def failure_count(self) -> int:
-        """Total number of failed chapters/items across ID and key ledgers."""
-        return max(len(self.failed_keys), len(self.failed_ids))
-
-
-@dataclass(frozen=True)
-class _ExistingChapterRow:
-    id: int
+class _ChapterFetchTarget:
     source_key: str
-    path: str | None
-    title: str
-
-
-@dataclass(frozen=True)
-class _FetchedChapterItem:
-    source_key: str
+    book_key: str
     chapter_key: str
     series_index: int | None
-    chapter: ExternalChapter
-    fallback_title: str = ""
-
-
-@dataclass(frozen=True)
-class _RetryTarget:
-    row_id: int | None
-    source_key: str
-    novel_id: int | None
-    book_id: str | None
-    chapter_id: str | None
-    title: str | None
-    extra: dict[str, Any] | None
+    fallback_title: str
+    known_novel_id: int | None = None
+    use_chapter_series_index: bool = False
 
 
 @dataclass
-class _PersistBatchResult:
-    titles: list[str] = field(default_factory=list)
-    new_titles: list[str] = field(default_factory=list)
-    new_author_ids: set[int] = field(default_factory=set)
-    new_count: int = 0
-    rewritten_ids: set[int] = field(default_factory=set)
-    failed_with_ids: list[tuple[int, str]] = field(default_factory=list)
-    failed_keys: list[tuple[str, str]] = field(default_factory=list)
-
-
-def _split_chapter_key(source_key: str, fallback_book_key: str = "") -> tuple[str, str]:
-    cleaned = source_key.strip()
-    if "/" in cleaned:
-        book_part, chapter_part = cleaned.split("/", 1)
-        return book_part.strip() or fallback_book_key, chapter_part.strip()
-    return fallback_book_key, cleaned
-
-
-def _format_create_time(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    dt = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    return dt.isoformat()
-
-
-def _normalize_utc_datetime(value: datetime | None) -> datetime | None:
-    if value is None:
-        return None
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
-def _resolve_author_attribution(
-    plugin: Any,
-    outline: ExternalBookOutline,
-    chapter: ExternalChapter | None = None,
-) -> tuple[str, str]:
-    """Delegate author attribution to *plugin* with a source-agnostic fallback."""
-    fn = getattr(plugin, "resolve_author_attribution", None)
-    if callable(fn):
-        return fn(outline, chapter)
-    if outline.author is None and chapter is not None and chapter.author is not None:
-        name = (chapter.author.name or "").strip() or "佚名"
-        return chapter.author.source_key or f"name:{name}", name
-    if outline.author is not None:
-        name = (outline.author.name or "").strip() or "佚名"
-        return outline.author.source_key or f"name:{name}", name
-    return "name:佚名", "佚名"
-
-
-def _resolve_book_author(
-    plugin: Any,
-    outline: ExternalBookOutline,
-    fetched_items: Sequence[_FetchedChapterItem],
-) -> tuple[str, str]:
-    """Delegate book/series-level author attribution to *plugin*."""
-    fn = getattr(plugin, "resolve_book_author", None)
-    if callable(fn):
-        return fn(outline, [item.chapter for item in fetched_items])
-    return _resolve_author_attribution(plugin, outline, None)
-
-
-def _merge_sticky_book_author(
-    plugin: Any,
-    current: tuple[str, str] | None,
-    outline: ExternalBookOutline,
-    batch_items: Sequence[_FetchedChapterItem],
-) -> tuple[str, str]:
-    """Delegate sticky book-author preservation across chapter flushes to *plugin*."""
-    fn = getattr(plugin, "merge_sticky_book_author", None)
-    if callable(fn):
-        return fn(current, outline, [item.chapter for item in batch_items])
-    candidate = _resolve_book_author(plugin, outline, batch_items)
-    return candidate if current is None else current
-
-
-DEFAULT_BOOK_BATCH_SIZE = 25
-
-
-def _extract_retry_target(item: Any) -> _RetryTarget:
-    """Normalise a ``FailedNovel`` object, tuple ``(id, key, nid, extra)``, or mapping."""
-    row_id: int | None = None
-    source_key = ""
-    novel_id: int | None = None
-    title: str | None = None
-    extra_raw: Any = None
-
-    if isinstance(item, (tuple, list)):
-        if len(item) >= 4:
-            row_id, source_key, novel_id, extra_raw = item[0], str(item[1] or ""), item[2], item[3]
-        elif len(item) == 3:
-            row_id, source_key, novel_id = item[0], str(item[1] or ""), item[2]
-        elif len(item) == 2:
-            row_id, source_key = item[0], str(item[1] or "")
-    elif isinstance(item, Mapping):
-        row_id = item.get("id")
-        source_key = str(item.get("source_key") or "")
-        novel_id = item.get("novel_id")
-        title = item.get("title")
-        extra_raw = item.get("extra")
-    else:
-        row_id = getattr(item, "id", None)
-        source_key = str(getattr(item, "source_key", "") or "")
-        novel_id = getattr(item, "novel_id", None)
-        title = getattr(item, "title", None)
-        extra_raw = getattr(item, "extra", None)
-
-    extra = dict(extra_raw) if isinstance(extra_raw, Mapping) else None
-    book_id_raw = extra.get("book_id") if extra else None
-    chapter_id_raw = extra.get("chapter_id") if extra else None
-    book_id = str(book_id_raw).strip() if book_id_raw is not None and str(book_id_raw).strip() else None
-    chapter_id = (
-        str(chapter_id_raw).strip() if chapter_id_raw is not None and str(chapter_id_raw).strip() else None
-    )
-
-    cleaned_key = source_key.strip()
-    if "/" in cleaned_key:
-        split_book, split_chapter = cleaned_key.split("/", 1)
-        book_id = book_id or (split_book.strip() or None)
-        chapter_id = chapter_id or (split_chapter.strip() or None)
-    elif cleaned_key and book_id is None and chapter_id is None:
-        book_id = cleaned_key
-
-    return _RetryTarget(
-        row_id=int(row_id) if row_id is not None else None,
-        source_key=cleaned_key,
-        novel_id=int(novel_id) if novel_id is not None else None,
-        book_id=book_id,
-        chapter_id=chapter_id,
-        title=str(title) if title else None,
-        extra=extra,
-    )
-
-
-async def _invoke_fetch_chapter(
-    plugin: SourcePlugin,
-    book_key: str,
-    chapter_key: str,
-    runtime: SourceRuntimeConfig,
-    creds: Sequence[SourceCredentialRecord],
-    *,
-    password: str | None = None,
-) -> ExternalChapter:
-    """Invoke ``plugin.fetch_chapter`` directly using the standard ``SourcePlugin`` signature."""
-    if password is not None:
-        return await plugin.fetch_chapter(book_key, chapter_key, runtime, creds, password=password)
-    return await plugin.fetch_chapter(book_key, chapter_key, runtime, creds)
-
-
-def _unlink_paths(paths: Sequence[Path]) -> None:
-    for path in paths:
-        with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
+class _FetchProgressState:
+    total: int
+    format_message: Callable[[int, int, int], str]
+    processed: int = 0
+    persisted: int = 0
+    last_progress_at: float = field(default_factory=time.monotonic)
 
 
 class BookChapterIngestor:
@@ -281,55 +121,179 @@ class BookChapterIngestor:
             raise ValidationError(f"书源 {plugin.manifest.display_name} 不支持该操作")
         return plugin
 
-    async def _load_runtime_and_creds(
-        self,
-        source: str,
-        uow: SqlUnitOfWork,
-    ) -> tuple[SourceRuntimeConfig, Sequence[SourceCredentialRecord]]:
-        if self._source_service is not None:
-
-            def _read(uw: SqlUnitOfWork) -> tuple[SourceRuntimeConfig, Sequence[SourceCredentialRecord]]:
-                assert self._source_service is not None
-                return (
-                    self._source_service.get_runtime_config(source, session=uw.session),
-                    self._source_service.get_credentials(source, session=uw.session),
-                )
-
-            return await read_transaction(uow, _read)
-
-        plugin = self._source_registry.get(source) if self._source_registry is not None else None
-        defaults = plugin.default_config() if plugin is not None else {}
-        return SourceRuntimeConfig.from_values(source, True, defaults), ()
-
-    async def _record_chapter_failure(
+    async def _record_failure(
         self,
         uow: SqlUnitOfWork,
         *,
+        outcome: BookOutcomeAccumulator,
         source: str,
         source_key: str,
-        novel_id: int | None,
         title: str | None,
         reason: str,
         book_id: str,
         chapter_id: str,
         series_index: int | None,
+        known_id: int | None = None,
+        log_prefix: str = "抓取",
+        log_label: str = "章节",
+        log_target: str | None = None,
+        emit_log: bool = True,
     ) -> None:
-        extra: dict[str, Any] = {"book_id": book_id, "chapter_id": chapter_id}
-        if series_index is not None:
-            extra["series_index"] = series_index
+        if emit_log:
+            logger.warning(f"{log_prefix} {source} {log_label} {log_target or source_key} 失败: {reason}")
+        await record_chapter_failure(
+            uow,
+            source=source,
+            source_key=source_key,
+            title=title,
+            reason=reason,
+            book_id=book_id,
+            chapter_id=chapter_id,
+            series_index=series_index,
+        )
+        outcome.record_failure(source_key, reason, novel_id=known_id)
 
-        def _write(tx: SqlUnitOfWork) -> None:
-            FailedNovelRepository(tx.session).record(
-                novel_id,
-                "download",
-                reason,
-                title=title,
+    async def _fetch_and_flush_chapters(
+        self,
+        *,
+        uow: SqlUnitOfWork,
+        plugin: SourcePlugin,
+        runtime: SourceRuntimeConfig,
+        creds: Sequence[SourceCredentialRecord],
+        source: str,
+        book_key: str,
+        outline: ExternalBookOutline,
+        targets: Sequence[_ChapterFetchTarget],
+        outcome: BookOutcomeAccumulator,
+        force: bool,
+        batch_size: int,
+        metadata_updates: list[tuple[ExternalChapterEntry, _ExistingChapterRow]] | None = None,
+        log_prefix: str = "抓取",
+        book_label: str | None = None,
+        on_progress: Callable[[str], Awaitable[None]] | None = None,
+        progress: _FetchProgressState | None = None,
+    ) -> None:
+        pending_meta_all = list(metadata_updates) if metadata_updates else []
+        metadata_applied = not pending_meta_all
+        fetched_buffer: list[_FetchedChapterItem] = []
+        sticky_book_author: tuple[str, str] | None = None
+        aborted_challenge: SourceChallengeError | None = None
+
+        async def _flush_batch(batch_items: list[_FetchedChapterItem]) -> None:
+            nonlocal metadata_applied, sticky_book_author
+            pending_meta = pending_meta_all if not metadata_applied else []
+            if not batch_items and not pending_meta:
+                return
+            sticky_book_author = _merge_sticky_book_author(plugin, sticky_book_author, outline, batch_items)
+            batch_res = await persist_and_process_chapters(
+                uow,
+                file_storage=self._file_storage,
+                image_downloader=self._image_downloader,
                 source=source,
-                source_key=source_key,
-                extra=extra,
+                book_key=book_key,
+                outline=outline,
+                fetched_items=batch_items,
+                metadata_updates=pending_meta,
+                force=force,
+                use_body_diff=False,
+                book_author_override=sticky_book_author,
+                plugin=plugin,
             )
+            metadata_applied = True
+            outcome.merge_batch(batch_res)
+            if progress is not None:
+                progress.persisted += len(batch_items)
+            if batch_items and book_label is not None and progress is not None:
+                logger.info(
+                    f"抓取 {source} 书本《{book_label}》({book_key}) 分批落库: "
+                    f"本批 {len(batch_items)} 章（累计 {progress.persisted}/{progress.total} 章，新增 {outcome.new_count} 本）"
+                )
 
-        await run_write_transaction(uow, _write)
+        for target in targets:
+            try:
+                chapter = await _invoke_fetch_chapter(
+                    plugin,
+                    target.book_key,
+                    target.chapter_key,
+                    runtime,
+                    creds,
+                )
+            except asyncio.CancelledError:
+                raise
+            except SourceChallengeError as exc:
+                if log_prefix == "抓取":
+                    logger.warning(f"抓取 {source} 书本 {book_key} 时触发站点验证，中止剩余章节: {exc}")
+                aborted_challenge = exc
+                break
+            except Exception as exc:
+                reason = str(exc) or type(exc).__name__
+                await self._record_failure(
+                    uow,
+                    outcome=outcome,
+                    source=source,
+                    source_key=target.source_key,
+                    title=target.fallback_title or None,
+                    reason=reason,
+                    book_id=book_key,
+                    chapter_id=target.chapter_key,
+                    series_index=target.series_index,
+                    known_id=target.known_novel_id,
+                    log_prefix=log_prefix,
+                )
+            else:
+                effective_index = (
+                    chapter.series_index
+                    if target.use_chapter_series_index and chapter.series_index is not None
+                    else target.series_index
+                )
+                fetched_buffer.append(
+                    _FetchedChapterItem(
+                        source_key=target.source_key,
+                        chapter_key=target.chapter_key,
+                        series_index=effective_index,
+                        chapter=chapter,
+                        fallback_title=target.fallback_title,
+                    )
+                )
+
+            if progress is not None:
+                progress.processed += 1
+
+            flushed = False
+            if len(fetched_buffer) >= batch_size:
+                batch = list(fetched_buffer)
+                fetched_buffer.clear()
+                await _flush_batch(batch)
+                flushed = True
+
+            if (
+                on_progress is not None
+                and progress is not None
+                and (flushed or time.monotonic() - progress.last_progress_at >= 3.0)
+            ):
+                await on_progress(
+                    progress.format_message(progress.processed, progress.total, progress.persisted)
+                )
+                progress.last_progress_at = time.monotonic()
+
+        if fetched_buffer or not metadata_applied:
+            remaining = list(fetched_buffer)
+            fetched_buffer.clear()
+            await _flush_batch(remaining)
+            if (
+                on_progress is not None
+                and progress is not None
+                and progress.total > 0
+                and remaining
+                and aborted_challenge is None
+            ):
+                await on_progress(
+                    progress.format_message(progress.processed, progress.total, progress.persisted)
+                )
+                progress.last_progress_at = time.monotonic()
+
+        if aborted_challenge is not None:
+            raise aborted_challenge
 
     async def ingest_book(
         self,
@@ -343,7 +307,12 @@ class BookChapterIngestor:
         """Fetch an external book outline and all non-external chapters needing ingest."""
         plugin = self._require_plugin(source, capability=SourceCapability.FETCH_BY_REF)
         uow = SqlUnitOfWork(self._session_factory)
-        runtime, creds = await self._load_runtime_and_creds(source, uow)
+        runtime, creds = await load_source_runtime_and_creds(
+            uow,
+            source,
+            source_service=self._source_service,
+            source_registry=self._source_registry,
+        )
 
         outline = await plugin.fetch_book_outline(book_key, runtime, creds)
 
@@ -367,21 +336,7 @@ class BookChapterIngestor:
         def _plan_read(
             uw: SqlUnitOfWork,
         ) -> tuple[dict[str, _ExistingChapterRow], set[str]]:
-            rows = uw.session.execute(
-                select(
-                    models.Novel.id,
-                    models.Novel.source_key,
-                    models.Novel.path,
-                    models.Novel.title,
-                ).where(
-                    models.Novel.source == source,
-                    models.Novel.source_key.in_(target_keys),
-                )
-            ).all()
-            existing_map = {
-                skey: _ExistingChapterRow(id=int(nid), source_key=skey, path=path, title=title)
-                for nid, skey, path, title in rows
-            }
+            existing_map = load_existing_rows_by_key(uw, source, target_keys)
             skip_keys = (
                 set()
                 if force
@@ -412,139 +367,53 @@ class BookChapterIngestor:
             f"跳过已有 {len(metadata_updates)} 章，跳过外链 {skipped_external} 条"
         )
 
-        fetched_buffer: list[_FetchedChapterItem] = []
-        all_titles: list[str] = []
-        all_new_titles: list[str] = []
-        all_author_ids: set[int] = set()
-        all_failed_with_ids: list[tuple[int, str]] = []
-        all_failed_keys: list[tuple[str, str]] = []
-        all_rewritten_ids: set[int] = set()
-        total_new_count = 0
-        persisted_count = 0
-        metadata_applied = False
-        sticky_book_author: tuple[str, str] | None = None
-        aborted_challenge: SourceChallengeError | None = None
-        last_progress_at = time.monotonic()
-
+        targets = [
+            _ChapterFetchTarget(
+                source_key=entry.source_key,
+                book_key=ch_book_key,
+                chapter_key=ch_id,
+                series_index=entry.series_index,
+                fallback_title=entry.title,
+                known_novel_id=(
+                    existing_by_key[entry.source_key].id if entry.source_key in existing_by_key else None
+                ),
+            )
+            for entry in to_fetch
+            for ch_book_key, ch_id in (_split_chapter_key(entry.source_key, book_key),)
+        ]
+        progress = _FetchProgressState(
+            total=total_to_fetch,
+            format_message=lambda processed, total, persisted: (
+                f"正在抓取《{book_label}》：{processed}/{total} 章（已入库 {persisted} 章）"
+            ),
+        )
         if on_progress is not None and total_to_fetch > 0:
             await on_progress(f"正在抓取《{book_label}》：0/{total_to_fetch} 章")
-            last_progress_at = time.monotonic()
+            progress.last_progress_at = time.monotonic()
 
-        async def _flush_batch(batch_items: list[_FetchedChapterItem]) -> None:
-            nonlocal metadata_applied, persisted_count, sticky_book_author, total_new_count
-            pending_meta = metadata_updates if not metadata_applied else []
-            if not batch_items and not pending_meta:
-                return
-            sticky_book_author = _merge_sticky_book_author(plugin, sticky_book_author, outline, batch_items)
-            batch_res = await self._persist_and_process_chapters(
-                uow,
-                source=source,
-                book_key=book_key,
-                outline=outline,
-                fetched_items=batch_items,
-                metadata_updates=pending_meta,
-                force=force,
-                use_body_diff=False,
-                book_author_override=sticky_book_author,
-                plugin=plugin,
-            )
-            metadata_applied = True
-            all_titles.extend(batch_res.titles)
-            all_new_titles.extend(batch_res.new_titles)
-            all_author_ids.update(batch_res.new_author_ids)
-            all_failed_with_ids.extend(batch_res.failed_with_ids)
-            all_failed_keys.extend(batch_res.failed_keys)
-            all_rewritten_ids.update(batch_res.rewritten_ids)
-            total_new_count += batch_res.new_count
-            persisted_count += len(batch_items)
-            if batch_items:
-                logger.info(
-                    f"抓取 {source} 书本《{book_label}》({book_key}) 分批落库: "
-                    f"本批 {len(batch_items)} 章（累计 {persisted_count}/{total_to_fetch} 章，新增 {total_new_count} 本）"
-                )
-
-        for idx, entry in enumerate(to_fetch, start=1):
-            ch_book_key, ch_id = _split_chapter_key(entry.source_key, book_key)
-            try:
-                chapter = await _invoke_fetch_chapter(
-                    plugin,
-                    ch_book_key,
-                    ch_id,
-                    runtime,
-                    creds,
-                )
-            except asyncio.CancelledError:
-                raise
-            except SourceChallengeError as exc:
-                logger.warning(f"抓取 {source} 书本 {book_key} 时触发站点验证，中止剩余章节: {exc}")
-                aborted_challenge = exc
-                break
-            except Exception as exc:
-                reason = str(exc) or type(exc).__name__
-                logger.warning(f"抓取 {source} 章节 {entry.source_key} 失败: {reason}")
-                existing = existing_by_key.get(entry.source_key)
-                known_id = existing.id if existing is not None else None
-                await self._record_chapter_failure(
-                    uow,
-                    source=source,
-                    source_key=entry.source_key,
-                    novel_id=known_id,
-                    title=entry.title,
-                    reason=reason,
-                    book_id=book_key,
-                    chapter_id=ch_id,
-                    series_index=entry.series_index,
-                )
-                all_failed_keys.append((entry.source_key, reason))
-                if known_id is not None:
-                    all_failed_with_ids.append((known_id, reason))
-            else:
-                fetched_buffer.append(
-                    _FetchedChapterItem(
-                        source_key=entry.source_key,
-                        chapter_key=ch_id,
-                        series_index=entry.series_index,
-                        chapter=chapter,
-                        fallback_title=entry.title,
-                    )
-                )
-
-            flushed = False
-            if len(fetched_buffer) >= effective_batch_size:
-                batch = list(fetched_buffer)
-                fetched_buffer.clear()
-                await _flush_batch(batch)
-                flushed = True
-
-            if on_progress is not None and (flushed or time.monotonic() - last_progress_at >= 3.0):
-                await on_progress(
-                    f"正在抓取《{book_label}》：{idx}/{total_to_fetch} 章（已入库 {persisted_count} 章）"
-                )
-                last_progress_at = time.monotonic()
-
-        if fetched_buffer or not metadata_applied:
-            remaining = list(fetched_buffer)
-            fetched_buffer.clear()
-            await _flush_batch(remaining)
-            if on_progress is not None and total_to_fetch > 0 and remaining and aborted_challenge is None:
-                await on_progress(
-                    f"正在抓取《{book_label}》：{total_to_fetch}/{total_to_fetch} 章（已入库 {persisted_count} 章）"
-                )
-
-        if aborted_challenge is not None:
-            raise aborted_challenge
-
-        return BookIngestOutcome(
-            titles=all_titles,
-            new_titles=all_new_titles,
-            new_author_ids=all_author_ids,
-            failed=all_failed_with_ids,
-            new_count=total_new_count,
-            rewritten_ids=all_rewritten_ids,
+        outcome = BookOutcomeAccumulator(
             skipped_external=skipped_external,
             skipped_existing=len(metadata_updates),
-            failed_keys=all_failed_keys,
         )
+        await self._fetch_and_flush_chapters(
+            uow=uow,
+            plugin=plugin,
+            runtime=runtime,
+            creds=creds,
+            source=source,
+            book_key=book_key,
+            outline=outline,
+            targets=targets,
+            outcome=outcome,
+            force=force,
+            batch_size=effective_batch_size,
+            metadata_updates=metadata_updates,
+            log_prefix="抓取",
+            book_label=book_label,
+            on_progress=on_progress,
+            progress=progress,
+        )
+        return outcome.to_outcome()
 
     async def ingest_chapter(
         self,
@@ -558,7 +427,12 @@ class BookChapterIngestor:
         """Fetch a single chapter alongside its book outline, persist, and process assets."""
         plugin = self._require_plugin(source, capability=SourceCapability.FETCH_BY_REF)
         uow = SqlUnitOfWork(self._session_factory)
-        runtime, creds = await self._load_runtime_and_creds(source, uow)
+        runtime, creds = await load_source_runtime_and_creds(
+            uow,
+            source,
+            source_service=self._source_service,
+            source_registry=self._source_registry,
+        )
 
         clean_book = book_key.strip()
         clean_chapter = chapter_key.split("/", 1)[1].strip() if "/" in chapter_key else chapter_key.strip()
@@ -566,9 +440,10 @@ class BookChapterIngestor:
 
         existing = await read_transaction(
             uow,
-            lambda uw: self._read_existing_one(uw, source, target_source_key),
+            lambda uw: read_existing_one(uw, source, target_source_key),
         )
         known_id = existing.id if existing is not None else None
+        outcome = BookOutcomeAccumulator()
 
         try:
             outline = await plugin.fetch_book_outline(clean_book, runtime, creds)
@@ -578,22 +453,21 @@ class BookChapterIngestor:
             raise
         except Exception as exc:
             reason = str(exc) or type(exc).__name__
-            logger.warning(f"抓取 {source} 书本目录 {clean_book} 失败: {reason}")
-            await self._record_chapter_failure(
+            await self._record_failure(
                 uow,
+                outcome=outcome,
                 source=source,
                 source_key=target_source_key,
-                novel_id=known_id,
                 title=existing.title if existing else None,
                 reason=reason,
                 book_id=clean_book,
                 chapter_id=clean_chapter,
                 series_index=None,
+                known_id=known_id,
+                log_label="书本目录",
+                log_target=clean_book,
             )
-            return BookIngestOutcome(
-                failed=[(known_id, reason)] if known_id is not None else [],
-                failed_keys=[(target_source_key, reason)],
-            )
+            return outcome.to_outcome()
 
         matched_entry = next(
             (
@@ -623,26 +497,25 @@ class BookChapterIngestor:
             raise
         except Exception as exc:
             reason = str(exc) or type(exc).__name__
-            logger.warning(f"抓取 {source} 章节 {target_source_key} 失败: {reason}")
-            await self._record_chapter_failure(
+            await self._record_failure(
                 uow,
+                outcome=outcome,
                 source=source,
                 source_key=target_source_key,
-                novel_id=known_id,
                 title=fallback_title or None,
                 reason=reason,
                 book_id=clean_book,
                 chapter_id=clean_chapter,
                 series_index=series_index,
+                known_id=known_id,
             )
-            return BookIngestOutcome(
-                failed=[(known_id, reason)] if known_id is not None else [],
-                failed_keys=[(target_source_key, reason)],
-            )
+            return outcome.to_outcome()
 
         effective_index = chapter.series_index if chapter.series_index is not None else series_index
-        batch_res = await self._persist_and_process_chapters(
+        batch_res = await persist_and_process_chapters(
             uow,
+            file_storage=self._file_storage,
+            image_downloader=self._image_downloader,
             source=source,
             book_key=clean_book,
             outline=outline,
@@ -660,23 +533,15 @@ class BookChapterIngestor:
             use_body_diff=True,
             plugin=plugin,
         )
-
-        return BookIngestOutcome(
-            titles=batch_res.titles,
-            new_titles=batch_res.new_titles,
-            new_author_ids=batch_res.new_author_ids,
-            failed=batch_res.failed_with_ids,
-            new_count=batch_res.new_count,
-            rewritten_ids=batch_res.rewritten_ids,
-            failed_keys=batch_res.failed_keys,
-        )
+        outcome.merge_batch(batch_res)
+        return outcome.to_outcome()
 
     async def sync_chapter(self, novel_id: int, *, uow: SqlUnitOfWork) -> StoredNovel:
         """Re-fetch authoritative chapter/book metadata and non-empty body for single-novel sync."""
 
         def _read_target(
             uw: SqlUnitOfWork,
-        ) -> tuple[str, str | None, str | None, int | None, str | None, int | None, list[str]] | None:
+        ) -> tuple[str, str | None, str | None, int | None, str | None, int | None, list[str], bool] | None:
             row = uw.session.get(models.Novel, novel_id)
             if row is None:
                 return None
@@ -686,18 +551,7 @@ class BookChapterIngestor:
                 series_name = uw.session.execute(
                     select(models.Series.series_name).where(models.Series.series_id == row.series_id)
                 ).scalar_one_or_none()
-                sibling_paths = [
-                    p
-                    for p in uw.session.execute(
-                        select(models.Novel.path).where(
-                            models.Novel.series_id == row.series_id,
-                            models.Novel.path.isnot(None),
-                        )
-                    )
-                    .scalars()
-                    .all()
-                    if p
-                ]
+                sibling_paths = load_series_sibling_paths(uw.session, row.series_id)
             return (
                 str(row.source),
                 row.source_key,
@@ -706,6 +560,7 @@ class BookChapterIngestor:
                 series_name,
                 row.series_index,
                 sibling_paths,
+                bool(row.body_locked),
             )
 
         target = await read_transaction(uow, _read_target)
@@ -720,12 +575,18 @@ class BookChapterIngestor:
             existing_series_name,
             existing_series_index,
             sibling_paths,
+            body_locked,
         ) = target
         plugin = self._require_plugin(novel_source, capability=SourceCapability.SYNC_NOVEL)
         if not source_key:
             raise ValidationError(f"小说 #{novel_id} 缺少来源标识 source_key，无法同步")
 
-        runtime, creds = await self._load_runtime_and_creds(novel_source, uow)
+        runtime, creds = await load_source_runtime_and_creds(
+            uow,
+            novel_source,
+            source_service=self._source_service,
+            source_registry=self._source_registry,
+        )
 
         chapter = await plugin.fetch_novel_for_sync(source_key, stored_path, runtime, creds)
         if chapter is None:
@@ -733,7 +594,7 @@ class BookChapterIngestor:
 
         anchor: str | None = None
         saved_path: Path | None = None
-        if chapter.content:
+        if chapter.content and not body_locked:
             if self._file_storage is None:
                 raise RuntimeError("FileStorage is required for sync_chapter")
             anchor = self._file_storage.adopt_anchor(stored_path)
@@ -764,24 +625,27 @@ class BookChapterIngestor:
                 raise NotFoundError(f"Novel {novel_id} not found")
 
             resolver = EntityResolver(session)
-            author_id = novel_row.author_id
+            original_author_id = novel_row.author_id
+            author_id = original_author_id
             if chapter.author is not None:
                 author_id = resolver.resolve_author(
                     novel_source,
                     chapter.author.source_key,
                     name=chapter.author.name,
                 )
+            author_changed = author_id is not None and author_id != original_author_id
 
             series_id = novel_row.series_id
             if novel_row.series_id is not None:
-                series_row = session.get(models.Series, novel_row.series_id)
-                if series_row is not None:
-                    series_id = resolver.resolve_series(
-                        novel_source,
-                        series_row.source_key,
-                        name=series_row.series_name,
-                        author_id=author_id,
-                    )
+                if chapter.author is not None:
+                    series_row = session.get(models.Series, novel_row.series_id)
+                    if series_row is not None and (author_changed or series_row.author_id != author_id):
+                        series_id = resolver.resolve_series(
+                            novel_source,
+                            series_row.source_key,
+                            name=series_row.series_name,
+                            author_id=author_id,
+                        )
             elif "/" in source_key:
                 book_key = source_key.split("/", 1)[0].strip()
                 if book_key:
@@ -806,7 +670,7 @@ class BookChapterIngestor:
                 normalized_ct = _normalize_utc_datetime(chapter.create_time)
                 if normalized_ct is not None:
                     novel_row.create_time = normalized_ct
-            if chapter.content:
+            if chapter.content and not bool(novel_row.body_locked):
                 novel_row.char_count = len(chapter.content)
                 if saved_path is not None and (not novel_row.path or anchor is None):
                     novel_row.path = str(saved_path)
@@ -844,7 +708,12 @@ class BookChapterIngestor:
 
         plugin = self._require_plugin(source, capability=SourceCapability.RETRY_FAILURE)
         uow = SqlUnitOfWork(self._session_factory)
-        runtime, creds = await self._load_runtime_and_creds(source, uow)
+        runtime, creds = await load_source_runtime_and_creds(
+            uow,
+            source,
+            source_service=self._source_service,
+            source_registry=self._source_registry,
+        )
         effective_batch_size = max(1, int(batch_size))
 
         targets = [_extract_retry_target(item) for item in items]
@@ -860,19 +729,10 @@ class BookChapterIngestor:
             else:
                 invalid_targets.append(target)
 
-        all_titles: list[str] = []
-        all_new_titles: list[str] = []
-        all_author_ids: set[int] = set()
-        all_failed_ids: list[tuple[int, str]] = []
-        all_failed_keys: list[tuple[str, str]] = []
-        all_rewritten_ids: set[int] = set()
-        total_new_count = 0
+        outcome = BookOutcomeAccumulator()
 
         for target in invalid_targets:
-            reason = f"无法解析重试目标 source_key={target.source_key!r}"
-            all_failed_keys.append((target.source_key, reason))
-            if target.novel_id is not None:
-                all_failed_ids.append((target.novel_id, reason))
+            outcome.record_failure(target.source_key, f"无法解析重试目标 source_key={target.source_key!r}")
 
         for target in book_level_targets:
             assert target.book_id is not None
@@ -887,37 +747,29 @@ class BookChapterIngestor:
             except SourceChallengeError:
                 raise
             except Exception as exc:
-                reason = str(exc) or type(exc).__name__
-                all_failed_keys.append((target.source_key, reason))
-                if target.novel_id is not None:
-                    all_failed_ids.append((target.novel_id, reason))
+                outcome.record_failure(target.source_key, str(exc) or type(exc).__name__)
                 continue
-            all_titles.extend(out.titles)
-            all_new_titles.extend(out.new_titles)
-            all_author_ids.update(out.new_author_ids)
-            all_failed_ids.extend(out.failed)
-            all_failed_keys.extend(out.failed_keys)
-            all_rewritten_ids.update(out.rewritten_ids)
-            total_new_count += out.new_count
+            outcome.merge_outcome(out)
 
-        aborted_challenge: SourceChallengeError | None = None
         total_retry_chapters = sum(len(g) for g in grouped_chapters.values())
-        processed_chapters = 0
-        persisted_chapters = 0
-        last_progress_at = time.monotonic()
+        progress = _FetchProgressState(
+            total=total_retry_chapters,
+            format_message=lambda processed, total, persisted: (
+                f"正在重试 {source} 失败章节：{processed}/{total}（已恢复 {persisted} 章）"
+            ),
+        )
 
         if on_progress is not None and total_retry_chapters > 0:
             await on_progress(f"正在重试 {source} 失败章节：0/{total_retry_chapters}")
-            last_progress_at = time.monotonic()
+            progress.last_progress_at = time.monotonic()
 
         for book_id, group in grouped_chapters.items():
             try:
                 outline = await plugin.fetch_book_outline(book_id, runtime, creds)
             except asyncio.CancelledError:
                 raise
-            except SourceChallengeError as exc:
-                aborted_challenge = exc
-                break
+            except SourceChallengeError:
+                raise
             except Exception as exc:
                 reason = str(exc) or type(exc).__name__
                 logger.warning(f"重试 {source} 书本目录 {book_id} 失败: {reason}")
@@ -926,633 +778,67 @@ class BookChapterIngestor:
                     s_key = target.source_key or f"{book_id}/{target.chapter_id}"
                     raw_idx = target.extra.get("series_index") if target.extra else None
                     series_index = int(raw_idx) if isinstance(raw_idx, int) else None
-                    await self._record_chapter_failure(
+                    await self._record_failure(
                         uow,
+                        outcome=outcome,
                         source=source,
                         source_key=s_key,
-                        novel_id=target.novel_id,
                         title=target.title,
                         reason=reason,
                         book_id=book_id,
                         chapter_id=target.chapter_id,
                         series_index=series_index,
+                        emit_log=False,
                     )
-                    all_failed_keys.append((s_key, reason))
-                    if target.novel_id is not None:
-                        all_failed_ids.append((target.novel_id, reason))
-                processed_chapters += len(group)
+                progress.processed += len(group)
                 if (
                     on_progress is not None
                     and total_retry_chapters > 0
-                    and time.monotonic() - last_progress_at >= 3.0
+                    and time.monotonic() - progress.last_progress_at >= 3.0
                 ):
                     await on_progress(
-                        f"正在重试 {source} 失败章节：{processed_chapters}/{total_retry_chapters}（已恢复 {persisted_chapters} 章）"
+                        progress.format_message(progress.processed, progress.total, progress.persisted)
                     )
-                    last_progress_at = time.monotonic()
+                    progress.last_progress_at = time.monotonic()
                 continue
 
             entry_by_key = {e.source_key: e for e in outline.chapter_entries if not e.is_external_link}
-            fetched_buffer: list[_FetchedChapterItem] = []
-            sticky_book_author: tuple[str, str] | None = None
-
-            async def _flush_retry_batch(
-                batch_items: list[_FetchedChapterItem],
-                *,
-                target_book_id: str = book_id,
-                target_outline: ExternalBookOutline = outline,
-            ) -> None:
-                nonlocal persisted_chapters, sticky_book_author, total_new_count
-                if not batch_items:
-                    return
-                sticky_book_author = _merge_sticky_book_author(
-                    plugin, sticky_book_author, target_outline, batch_items
-                )
-                batch_res = await self._persist_and_process_chapters(
-                    uow,
-                    source=source,
-                    book_key=target_book_id,
-                    outline=target_outline,
-                    fetched_items=batch_items,
-                    metadata_updates=[],
-                    force=True,
-                    use_body_diff=False,
-                    book_author_override=sticky_book_author,
-                    plugin=plugin,
-                )
-                all_titles.extend(batch_res.titles)
-                all_new_titles.extend(batch_res.new_titles)
-                all_author_ids.update(batch_res.new_author_ids)
-                all_failed_ids.extend(batch_res.failed_with_ids)
-                all_failed_keys.extend(batch_res.failed_keys)
-                all_rewritten_ids.update(batch_res.rewritten_ids)
-                total_new_count += batch_res.new_count
-                persisted_chapters += len(batch_items)
-
+            fetch_targets: list[_ChapterFetchTarget] = []
             for target in group:
                 assert target.chapter_id is not None
                 s_key = target.source_key or f"{book_id}/{target.chapter_id}"
                 entry = entry_by_key.get(s_key)
                 raw_idx = target.extra.get("series_index") if target.extra else None
                 fallback_index = int(raw_idx) if isinstance(raw_idx, int) else None
-                series_index = entry.series_index if entry is not None else fallback_index
-                fallback_title = entry.title if entry is not None else (target.title or "")
-
-                try:
-                    chapter = await _invoke_fetch_chapter(
-                        plugin,
-                        book_id,
-                        target.chapter_id,
-                        runtime,
-                        creds,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except SourceChallengeError as exc:
-                    aborted_challenge = exc
-                    break
-                except Exception as exc:
-                    reason = str(exc) or type(exc).__name__
-                    logger.warning(f"重试 {source} 章节 {s_key} 失败: {reason}")
-                    await self._record_chapter_failure(
-                        uow,
-                        source=source,
+                fetch_targets.append(
+                    _ChapterFetchTarget(
                         source_key=s_key,
-                        novel_id=target.novel_id,
-                        title=fallback_title or None,
-                        reason=reason,
-                        book_id=book_id,
-                        chapter_id=target.chapter_id,
-                        series_index=series_index,
+                        book_key=book_id,
+                        chapter_key=target.chapter_id,
+                        series_index=entry.series_index if entry is not None else fallback_index,
+                        fallback_title=entry.title if entry is not None else (target.title or ""),
+                        use_chapter_series_index=True,
                     )
-                    all_failed_keys.append((s_key, reason))
-                    if target.novel_id is not None:
-                        all_failed_ids.append((target.novel_id, reason))
-                else:
-                    effective_index = (
-                        chapter.series_index if chapter.series_index is not None else series_index
-                    )
-                    fetched_buffer.append(
-                        _FetchedChapterItem(
-                            source_key=s_key,
-                            chapter_key=target.chapter_id,
-                            series_index=effective_index,
-                            chapter=chapter,
-                            fallback_title=fallback_title,
-                        )
-                    )
+                )
 
-                processed_chapters += 1
-                flushed = False
-                if len(fetched_buffer) >= effective_batch_size:
-                    batch = list(fetched_buffer)
-                    fetched_buffer.clear()
-                    await _flush_retry_batch(batch)
-                    flushed = True
-
-                if on_progress is not None and (flushed or time.monotonic() - last_progress_at >= 3.0):
-                    await on_progress(
-                        f"正在重试 {source} 失败章节：{processed_chapters}/{total_retry_chapters}（已恢复 {persisted_chapters} 章）"
-                    )
-                    last_progress_at = time.monotonic()
-
-            if fetched_buffer:
-                remaining = list(fetched_buffer)
-                fetched_buffer.clear()
-                await _flush_retry_batch(remaining)
-                if (
-                    on_progress is not None
-                    and total_retry_chapters > 0
-                    and remaining
-                    and aborted_challenge is None
-                ):
-                    await on_progress(
-                        f"正在重试 {source} 失败章节：{processed_chapters}/{total_retry_chapters}（已恢复 {persisted_chapters} 章）"
-                    )
-                    last_progress_at = time.monotonic()
-
-            if aborted_challenge is not None:
-                break
-
-        if aborted_challenge is not None:
-            raise aborted_challenge
-
-        return BookIngestOutcome(
-            titles=all_titles,
-            new_titles=all_new_titles,
-            new_author_ids=all_author_ids,
-            failed=all_failed_ids,
-            new_count=total_new_count,
-            rewritten_ids=all_rewritten_ids,
-            failed_keys=all_failed_keys,
-        )
-
-    @staticmethod
-    def _read_existing_one(
-        uw: SqlUnitOfWork,
-        source: str,
-        source_key: str,
-    ) -> _ExistingChapterRow | None:
-        row = uw.session.execute(
-            select(models.Novel.id, models.Novel.source_key, models.Novel.path, models.Novel.title).where(
-                models.Novel.source == source,
-                models.Novel.source_key == source_key,
-            )
-        ).one_or_none()
-        if row is None:
-            return None
-        return _ExistingChapterRow(id=int(row[0]), source_key=row[1], path=row[2], title=row[3])
-
-    async def _persist_and_process_chapters(
-        self,
-        uow: SqlUnitOfWork,
-        *,
-        source: str,
-        book_key: str,
-        outline: ExternalBookOutline,
-        fetched_items: list[_FetchedChapterItem],
-        metadata_updates: list[tuple[ExternalChapterEntry, _ExistingChapterRow]],
-        force: bool,
-        use_body_diff: bool,
-        book_author_override: tuple[str, str] | None = None,
-        plugin: Any = None,
-    ) -> _PersistBatchResult:
-        """Persist fetched chapters + metadata updates in a short write tx, then run assets."""
-        if not fetched_items and not metadata_updates:
-            return _PersistBatchResult()
-
-        local_texts: dict[str, str | None] = {}
-        if use_body_diff and not force and self._file_storage is not None:
-            existing_rows = await read_transaction(
-                uow,
-                lambda uw: self._load_existing_rows_by_key(
-                    uw,
-                    source,
-                    {item.source_key for item in fetched_items},
-                ),
-            )
-            for item in fetched_items:
-                existing = existing_rows.get(item.source_key)
-                if existing is not None and existing.path:
-                    anchor = self._file_storage.adopt_anchor(existing.path)
-                    if anchor:
-                        local_texts[item.source_key] = await asyncio.to_thread(
-                            self._file_storage.read_novel_text,
-                            existing.id,
-                            existing.title,
-                            anchor=anchor,
-                            source=source,
-                        )
-
-        drafts, resolved_author_ids, new_titles, new_count = await run_write_transaction(
-            uow,
-            lambda tx: self._write_chapters_tx(
-                tx,
-                source=source,
-                book_key=book_key,
-                outline=outline,
-                fetched_items=fetched_items,
-                metadata_updates=metadata_updates,
-                force=force,
-                use_body_diff=use_body_diff,
-                local_texts=local_texts,
-                book_author_override=book_author_override,
+            await self._fetch_and_flush_chapters(
+                uow=uow,
                 plugin=plugin,
-            ),
-        )
-
-        result = _PersistBatchResult(
-            titles=[d.title for d in drafts if d.title],
-            new_titles=new_titles,
-            new_author_ids=resolved_author_ids,
-            new_count=new_count,
-            rewritten_ids={d.id for d in drafts if d.rewrote_body},
-        )
-
-        asset_drafts = [d for d in drafts if d.images or d.cover_url or has_image_placeholders(d.content)]
-        if self._image_downloader is None or not asset_drafts:
-            return result
-
-        batch = self._image_downloader.new_batch()
-        for draft in asset_drafts:
-            await self._image_downloader.process_novel_assets(
-                draft,
-                force=(force or draft.rewrote_body),
-                batch=batch,
-            )
-
-        asset_failures = await batch.await_all()
-        outcomes = batch.drain_outcomes()
-
-        done_ids = [nid for nid, out in outcomes.items() if out == "done"]
-        no_images_ids = [nid for nid, out in outcomes.items() if out == "no_images"]
-        draft_by_id = {d.id: d for d in drafts if d.id is not None}
-        for nid, out in outcomes.items():
-            if out == "skipped":
-                draft_obj = draft_by_id.get(nid)
-                if (
-                    draft_obj is not None
-                    and draft_obj.has_epub is False
-                    and not draft_obj.images
-                    and not has_image_placeholders(draft_obj.content)
-                ):
-                    no_images_ids.append(nid)
-
-        failed_asset_map: dict[int, str] = dict(asset_failures)
-        for nid, out in outcomes.items():
-            if out == "failed" and nid not in failed_asset_map:
-                failed_asset_map[nid] = f"资产处理失败: novel {nid}"
-
-        if done_ids or no_images_ids or failed_asset_map:
-
-            def _apply_asset_statuses(tx: SqlUnitOfWork) -> None:
-                novel_repo = SQLAlchemyNovelRepository(tx.session)
-                if done_ids:
-                    novel_repo.update_epub_flags(done_ids, has_epub=True, file_missing=False)
-                false_ids = list(dict.fromkeys([*no_images_ids, *failed_asset_map.keys()]))
-                if false_ids:
-                    novel_repo.update_epub_flags(false_ids, has_epub=False)
-                if failed_asset_map:
-                    failed_repo = FailedNovelRepository(tx.session)
-                    for nid, reason in failed_asset_map.items():
-                        d = draft_by_id.get(nid)
-                        skey = d.source_key if d and d.source_key else str(nid)
-                        b_id, c_id = _split_chapter_key(skey, book_key)
-                        failed_repo.record(
-                            nid,
-                            "asset",
-                            reason,
-                            title=d.title if d else None,
-                            source=source,
-                            source_key=skey,
-                            extra={
-                                "book_id": b_id,
-                                "chapter_id": c_id,
-                                "series_index": d.series_index if d else None,
-                            },
-                        )
-
-            await run_write_transaction(uow, _apply_asset_statuses)
-
-        for nid, reason in failed_asset_map.items():
-            d = draft_by_id.get(nid)
-            result.failed_with_ids.append((nid, reason))
-            if d and d.source_key:
-                result.failed_keys.append((d.source_key, reason))
-
-        return result
-
-    @staticmethod
-    def _load_existing_rows_by_key(
-        uw: SqlUnitOfWork,
-        source: str,
-        source_keys: set[str],
-    ) -> dict[str, _ExistingChapterRow]:
-        if not source_keys:
-            return {}
-        rows = uw.session.execute(
-            select(models.Novel.id, models.Novel.source_key, models.Novel.path, models.Novel.title).where(
-                models.Novel.source == source,
-                models.Novel.source_key.in_(source_keys),
-            )
-        ).all()
-        return {
-            skey: _ExistingChapterRow(id=int(nid), source_key=skey, path=path, title=title)
-            for nid, skey, path, title in rows
-        }
-
-    def _write_chapters_tx(
-        self,
-        tx: SqlUnitOfWork,
-        *,
-        source: str,
-        book_key: str,
-        outline: ExternalBookOutline,
-        fetched_items: list[_FetchedChapterItem],
-        metadata_updates: list[tuple[ExternalChapterEntry, _ExistingChapterRow]],
-        force: bool,
-        use_body_diff: bool,
-        local_texts: dict[str, str | None],
-        book_author_override: tuple[str, str] | None = None,
-        plugin: Any = None,
-    ) -> tuple[list[NovelDraft], set[int], list[str], int]:
-        """Short synchronous write callback: resolve entities, write files, upsert, refresh metadata."""
-        session = tx.session
-        resolver = EntityResolver(session)
-        novel_repo = SQLAlchemyNovelRepository(session)
-        failed_repo = FailedNovelRepository(session)
-        tag_resolver = TagAliasResolver(session)
-
-        # 1. Determine unique authors and resolve in deterministic key order.
-        book_author_key, book_author_name = (
-            book_author_override
-            if book_author_override is not None
-            else _resolve_book_author(plugin, outline, fetched_items)
-        )
-        author_pairs: dict[str, str] = {book_author_key: book_author_name}
-        item_author_keys: list[str] = []
-        for item in fetched_items:
-            akey, aname = _resolve_author_attribution(plugin, outline, item.chapter)
-            item_author_keys.append(akey)
-            if akey not in author_pairs or (aname and aname != "佚名"):
-                author_pairs[akey] = aname
-
-        author_ids_by_key = {
-            akey: resolver.resolve_author(source, akey, name=author_pairs[akey])
-            for akey in sorted(author_pairs)
-        }
-        book_author_id = author_ids_by_key[book_author_key]
-
-        # 2. Resolve series row.
-        series_key = outline.series.source_key or book_key
-        series_name = outline.series.title
-        series_id = resolver.resolve_series(
-            source,
-            series_key,
-            name=series_name,
-            author_id=book_author_id,
-        )
-
-        # 3. Re-query existing chapters inside write tx (serialize new ID allocation if needed).
-        fetched_keys = {item.source_key for item in fetched_items}
-        existing_by_key: dict[str, tuple[int, str | None]] = {}
-        if fetched_keys:
-            for nid, skey, spath in session.execute(
-                select(models.Novel.id, models.Novel.source_key, models.Novel.path).where(
-                    models.Novel.source == source,
-                    models.Novel.source_key.in_(fetched_keys),
-                )
-            ).all():
-                existing_by_key[skey] = (int(nid), spath)
-
-            missing_keys = fetched_keys - set(existing_by_key)
-            if missing_keys:
-                lock_local_uploads(session)
-                for nid, skey, spath in session.execute(
-                    select(models.Novel.id, models.Novel.source_key, models.Novel.path).where(
-                        models.Novel.source == source,
-                        models.Novel.source_key.in_(missing_keys),
-                    )
-                ).all():
-                    existing_by_key[skey] = (int(nid), spath)
-
-        # 4. Write novel text files and assemble drafts.
-        if fetched_items and self._file_storage is None:
-            raise RuntimeError("FileStorage is required when persisting fetched chapters")
-
-        series_dir: Path | None = None
-        if fetched_items and self._file_storage is not None:
-            series_sibling_paths = [
-                p
-                for p in session.execute(
-                    select(models.Novel.path).where(
-                        models.Novel.series_id == series_id,
-                        models.Novel.path.isnot(None),
-                    )
-                )
-                .scalars()
-                .all()
-                if p
-            ]
-            series_dir = self._file_storage.find_existing_series_dir(series_sibling_paths, source)
-
-        created_files: list[Path] = []
-        drafts: list[NovelDraft] = []
-        force_groups: dict[tuple[str, ...], list[NovelDraft]] = {}
-        existing_ids_before: set[int] = set()
-        resolved_author_ids: set[int] = set()
-
-        try:
-            for item, akey in zip(fetched_items, item_author_keys, strict=True):
-                ch_author_id = author_ids_by_key[akey]
-                ch_author_name = author_pairs[akey]
-                resolved_author_ids.add(ch_author_id)
-
-                existing_info = existing_by_key.get(item.source_key)
-                if existing_info is not None:
-                    novel_id, stored_path = existing_info
-                    existing_ids_before.add(novel_id)
-                else:
-                    novel_id = resolver.next_novel_id()
-                    stored_path = None
-
-                title = item.chapter.title.strip() or item.fallback_title or f"第{item.chapter_key}章"
-                anchor = self._file_storage.adopt_anchor(stored_path) if stored_path else None
-
-                if existing_info is not None and use_body_diff and not force:
-                    local_body = local_texts.get(item.source_key)
-                    unchanged = body_unchanged(local_body, item.chapter.content)
-                    rewrote = bool(item.chapter.content) and not unchanged
-                else:
-                    rewrote = True
-
-                if rewrote:
-                    target_path = (
-                        Path(anchor)
-                        if anchor
-                        else self._file_storage.novel_text_path(
-                            novel_id,
-                            title,
-                            source=source,
-                            series_id=series_id,
-                            series_name=series_name,
-                            series_index=item.series_index,
-                            series_dir=series_dir,
-                        )
-                    )
-                    existed_before = target_path.exists()
-                    saved_path = self._file_storage.save_novel_text(
-                        novel_id,
-                        title,
-                        item.chapter.content,
-                        anchor=anchor,
-                        source=source,
-                        series_id=series_id,
-                        series_name=series_name,
-                        series_index=item.series_index,
-                        series_dir=series_dir,
-                    )
-                    if not existed_before:
-                        created_files.append(saved_path)
-                    if anchor is None and series_dir is None:
-                        series_dir = saved_path.parent
-                else:
-                    saved_path = Path(
-                        anchor
-                        or self._file_storage.novel_text_path(
-                            novel_id,
-                            title,
-                            source=source,
-                            series_id=series_id,
-                            series_name=series_name,
-                            series_index=item.series_index,
-                            series_dir=series_dir,
-                        )
-                    )
-
-                if existing_info is not None and not rewrote and anchor is not None:
-                    has_epub: bool | None = None
-                else:
-                    has_epub = False
-
-                combined_tags: list[str | dict[Any, Any]] = list(
-                    dict.fromkeys([*(outline.tags or ()), *(item.chapter.tags or ())])
-                )
-                like_val = item.chapter.like if item.chapter.like else outline.like
-                view_val = item.chapter.view if item.chapter.view else outline.view
-                create_time_str = _format_create_time(item.chapter.create_time)
-
-                draft = build_novel(
-                    id=novel_id,
-                    title=title,
-                    author_id=ch_author_id,
-                    author_name=ch_author_name,
-                    author_source_key=akey,
-                    path=str(saved_path),
-                    likes=like_val,
-                    views=view_val,
-                    char_count=len(item.chapter.content),
-                    series_id=series_id,
-                    series_name=series_name,
-                    series_source_key=series_key,
-                    series_index=item.series_index,
-                    create_time=create_time_str,
-                    has_epub=has_epub,
-                    file_missing=False,
-                    tags=combined_tags,
-                    content=item.chapter.content,
-                    images=dict(item.chapter.images) if item.chapter.images else None,
-                    cover_url=item.chapter.cover_url or outline.series.cover_url,
-                    source=source,
-                    source_key=item.source_key,
-                    download_dir=self._file_storage.download_dir,
-                )
-                draft = replace(draft, rewrote_body=rewrote)
-                drafts.append(draft)
-
-                force_fields = ["author_id", "series_id"]
-                if rewrote or anchor is None:
-                    force_fields.append("path")
-                if draft.series_index is not None:
-                    force_fields.append("series_index")
-                if draft.create_time is not None:
-                    force_fields.append("create_time")
-                force_groups.setdefault(tuple(sorted(force_fields)), []).append(draft)
-
-            new_count = 0
-            for force_tuple, group_drafts in force_groups.items():
-                new_count += novel_repo.upsert_novels(group_drafts, list(force_tuple))
-
-            succeeded_keys = {d.source_key for d in drafts if d.source_key}
-            if succeeded_keys:
-                failed_repo.forget_by_source_keys(source, succeeded_keys)
-        except BaseException:
-            _unlink_paths(created_files)
-            raise
-
-        new_titles = [d.title for d in drafts if d.title and d.id not in existing_ids_before]
-
-        # 5. Targeted metadata update for existing chapters NOT re-downloaded (force=False).
-        if metadata_updates:
-            self._update_existing_metadata_rows(
-                session=session,
-                tag_resolver=tag_resolver,
+                runtime=runtime,
+                creds=creds,
+                source=source,
+                book_key=book_id,
                 outline=outline,
-                series_id=series_id,
-                series_name=series_name,
-                metadata_updates=metadata_updates,
+                targets=fetch_targets,
+                outcome=outcome,
+                force=True,
+                batch_size=effective_batch_size,
+                log_prefix="重试",
+                on_progress=on_progress,
+                progress=progress,
             )
 
-        return drafts, resolved_author_ids, new_titles, new_count
-
-    @staticmethod
-    def _update_existing_metadata_rows(
-        *,
-        session: Any,
-        tag_resolver: TagAliasResolver,
-        outline: ExternalBookOutline,
-        series_id: int,
-        series_name: str | None,
-        metadata_updates: list[tuple[ExternalChapterEntry, _ExistingChapterRow]],
-    ) -> None:
-        ids_to_update = [row.id for _, row in metadata_updates]
-        orm_rows = {
-            int(obj.id): obj
-            for obj in session.execute(select(models.Novel).where(models.Novel.id.in_(ids_to_update)))
-            .scalars()
-            .all()
-        }
-        incoming_tags = tag_resolver.resolve_set(parse_tags(outline.tags or ()))
-        changed_ids: list[int] = []
-
-        for entry, old_row in metadata_updates:
-            orm_row = orm_rows.get(old_row.id)
-            if orm_row is None:
-                continue
-            row_changed = False
-            if orm_row.series_index != entry.series_index:
-                orm_row.series_index = entry.series_index
-                row_changed = True
-            if orm_row.series_id != series_id:
-                orm_row.series_id = series_id
-                row_changed = True
-            if orm_row.likes != int(outline.like):
-                orm_row.likes = int(outline.like)
-                row_changed = True
-            if orm_row.views != int(outline.view):
-                orm_row.views = int(outline.view)
-                row_changed = True
-            if incoming_tags:
-                current_tags = set(orm_row.tags or [])
-                if incoming_tags - current_tags:
-                    orm_row.tags = sorted(current_tags | incoming_tags)
-                    row_changed = True
-            if row_changed:
-                changed_ids.append(int(orm_row.id))
-
-        if changed_ids:
-            session.flush()
-            engine_delta.record_novel_upserts(session, changed_ids)
+        return outcome.to_outcome()
 
 
 __all__ = ["BookChapterIngestor", "BookIngestOutcome"]
