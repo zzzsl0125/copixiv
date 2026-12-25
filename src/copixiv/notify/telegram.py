@@ -8,8 +8,9 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from tenacity import (
@@ -20,7 +21,7 @@ from tenacity import (
 )
 
 from copixiv.core.models import TaskResult
-from copixiv.core.settings import is_masked_secret
+from copixiv.core.settings import is_masked_secret, mask_secret_value
 from copixiv.log import logger
 
 TELEGRAM_MAX_MESSAGE_LEN = 4096
@@ -42,6 +43,63 @@ def _truncate(text: str, limit: int) -> str:
         return text
     keep = max(limit - len(_TRUNCATED_NOTE), 0)
     return text[:keep] + _TRUNCATED_NOTE
+
+
+def _truncate_html(text: str, limit: int) -> str:
+    """Truncate Telegram HTML to at most *limit* chars without splitting tags or entities."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    out: list[str] = []
+    out_len = 0
+    open_tags: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        closing_len = sum(len(t) + 3 for t in open_tags)
+        if text[i] == "<":
+            end = text.find(">", i + 1)
+            if end == -1:
+                break
+            token = text[i : end + 1]
+            is_close = token.startswith("</")
+            tag_body = token[2:-1] if is_close else token[1:-1]
+            tag_name = tag_body.split()[0].rstrip("/").lower() if tag_body.strip() else ""
+            if is_close:
+                if out_len + len(token) > limit:
+                    break
+                out.append(token)
+                out_len += len(token)
+                if open_tags and open_tags[-1] == tag_name:
+                    open_tags.pop()
+                elif tag_name in open_tags:
+                    while open_tags and open_tags.pop() != tag_name:
+                        pass
+            else:
+                self_closing = token.endswith("/>") or tag_name in ("br",)
+                extra_close = 0 if self_closing else len(tag_name) + 3
+                if out_len + len(token) + closing_len + extra_close > limit:
+                    break
+                out.append(token)
+                out_len += len(token)
+                if tag_name and not self_closing:
+                    open_tags.append(tag_name)
+            i = end + 1
+            continue
+        if text[i] == "&":
+            semi = text.find(";", i + 1)
+            token = text[i : semi + 1] if (semi != -1 and semi - i <= 10) else text[i]
+        else:
+            token = text[i]
+        if out_len + len(token) + closing_len > limit:
+            break
+        out.append(token)
+        out_len += len(token)
+        i += len(token)
+    for tag_name in reversed(open_tags):
+        out.append(f"</{tag_name}>")
+    return "".join(out)
 
 
 @dataclass(frozen=True)
@@ -96,7 +154,7 @@ def format_task_notification(
             from copixiv.core.naming import safe_filename
 
             file_content = "\n".join(titles)
-            file_name = safe_filename(f"{task_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}") + ".txt"
+            file_name = safe_filename(f"{task_name}_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}") + ".txt"
             return TelegramMessagePayload(
                 text=text,
                 document_content=file_content,
@@ -150,40 +208,11 @@ class TelegramNotifier:
         max_attempts: int = 3,
     ) -> None:
         self._token: str = token
-        self._chat_id: str = str(chat_id) if chat_id else ""
+        self._chat_id: str = str(chat_id).strip() if chat_id is not None else ""
         self._message_url = f"https://api.telegram.org/bot{self._token}/sendMessage"
         self._document_url = f"https://api.telegram.org/bot{self._token}/sendDocument"
         self._client = http_client
         self._max_attempts = max(max_attempts, 1)
-
-    @classmethod
-    def from_config(
-        cls,
-        config: Any,
-        http_client: httpx.AsyncClient,
-    ) -> TelegramNotifier | None:
-        """Build a :class:`TelegramNotifier` from a notifications sequence if present."""
-        entries = getattr(config, "notifications", None) or []
-        if not entries:
-            return None
-
-        if len(entries) > 1:
-            logger.warning(
-                "Multiple notification entries configured ({}) — only the first "
-                "Telegram entry is used; the list shape is retained for future "
-                "channels.",
-                len(entries),
-            )
-
-        entry = entries[0]
-        if not entry.token or not entry.chat_id:
-            return None
-
-        return cls(
-            token=entry.token,
-            chat_id=entry.chat_id,
-            http_client=http_client,
-        )
 
     async def send_task_result(
         self,
@@ -207,13 +236,13 @@ class TelegramNotifier:
         )
         if payload.document_content is not None and payload.document_name is not None:
             await self._send_document(
-                payload.text[:TELEGRAM_MAX_CAPTION_LEN],
+                _truncate_html(payload.text, TELEGRAM_MAX_CAPTION_LEN),
                 payload.document_content,
                 payload.document_name,
             )
             return
 
-        await self._send_message(payload.text[:TELEGRAM_MAX_MESSAGE_LEN])
+        await self._send_message(_truncate_html(payload.text, TELEGRAM_MAX_MESSAGE_LEN))
 
     async def _post_with_retry(
         self,
@@ -309,7 +338,14 @@ class TelegramNotifier:
             )
 
     def _redact(self, message: str) -> str:
-        return message.replace(self._token, "***") if self._token else message
+        if not self._token:
+            return message
+        mask = mask_secret_value(self._token)
+        redacted = message.replace(self._token, mask)
+        encoded = quote(self._token, safe="")
+        if encoded != self._token:
+            redacted = redacted.replace(encoded, mask)
+        return redacted
 
     async def send_test_message(self) -> tuple[bool, str, int]:
         """Send a single unretried test notification and return ``(ok, message, latency_ms)``."""
@@ -363,7 +399,7 @@ class RuntimeTelegramNotifier:
         self._http_client_getter = http_client_getter
         self._lock = threading.Lock()
         self._enabled = bool(enabled)
-        self._token = token.strip()
+        self._token = token.strip() if isinstance(token, str) else ""
         self._chat_id = str(chat_id).strip() if chat_id is not None else ""
 
     def reconfigure(self, *, enabled: bool, token: str, chat_id: str) -> None:

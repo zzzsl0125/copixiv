@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from copixiv.core.exceptions import NotFoundError, ValidationError
 from copixiv.core.models import TaskResult
+from copixiv.core.settings import DEFAULT_EXPORT_RETENTION_HOURS
 from copixiv.db.tx import read_transaction
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
 from copixiv.features.novels.use_cases.batch_operations import BATCH_ID_CHUNK_SIZE
@@ -24,11 +25,11 @@ from copixiv.features.system.service import (
     resolve_effective_export_format,
     resolve_export_retention_hours,
 )
-from copixiv.log import logger
 from copixiv.storage.epub.builder import SeriesBookSpec, SeriesChapterSource
 from copixiv.storage.orphan_cleanup import EXPORT_FILE_PREFIX
 from copixiv.storage.zip import ExportCancelledError, SeriesExportEntry, build_batch_zip_to_file
 from copixiv.tasks.executor import TaskContext
+from copixiv.tasks.manager import _sweep_expired_exports_sync
 from copixiv.tasks.registry import register
 
 EXPORT_TASK_NAME = "batch_export"
@@ -43,7 +44,7 @@ class BatchExportArgs(BaseModel):
     merge_series: bool = True
 
 
-_EXPORT_MAX_AGE_SECONDS = 24 * 3600
+_EXPORT_MAX_AGE_SECONDS = DEFAULT_EXPORT_RETENTION_HOURS * 3600
 
 
 @register(
@@ -62,16 +63,14 @@ async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
     if ctx.task_id is None:
         raise ValidationError("导出任务缺少 task_id，无法生成可下载的文件")
 
-    if ctx.uow is not None:
-        retention_hours, default_fmt = await read_transaction(
-            ctx.uow,
-            lambda uw: (
-                resolve_export_retention_hours(uw.session),
-                resolve_effective_export_format(uw.session),
-            ),
-        )
-    else:
-        retention_hours, default_fmt = 24, "txt"
+    uow = ctx.require_uow()
+    retention_hours, default_fmt = await read_transaction(
+        uow,
+        lambda uw: (
+            resolve_export_retention_hours(uw.session),
+            resolve_effective_export_format(uw.session),
+        ),
+    )
     effective_format_mode = args.format_mode or default_fmt
 
     export_dir = Path(ctx.exports_dir)
@@ -93,7 +92,7 @@ async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
             def _read_explicit_series(uw, chunk: list[int] = sid_chunk):
                 return SQLAlchemyNovelRepository(uw.session).get_series_book_bundles(chunk)
 
-            bundles = await read_transaction(ctx.uow, _read_explicit_series)
+            bundles = await read_transaction(uow, _read_explicit_series)
             for sid in sid_chunk:
                 series_meta, chapters = bundles.get(sid, (None, []))
                 if chapters:
@@ -107,19 +106,22 @@ async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
             def _read_chunk(uw, chunk: list[int] = chunk) -> list[StoredNovel]:
                 return SQLAlchemyNovelRepository(uw.session).get_novels_by_ids(chunk)
 
-            novels.extend(await read_transaction(ctx.uow, _read_chunk))
+            novels.extend(await read_transaction(uow, _read_chunk))
 
+        overlap_count = 0
         for novel in novels:
-            if novel.series_id is None or novel.series_id not in explicit_series_set:
+            if novel.series_id is not None and novel.series_id in explicit_series_set:
+                overlap_count += 1
+            else:
                 export_items.append(novel)
 
-        total = len(series_ids) + len(novel_ids)
+        total = len(series_ids) + len(novel_ids) - overlap_count
     else:
         # Unmerged export: expand explicit series_ids to individual chapters
         all_nids = set(novel_ids)
         if series_ids:
             expanded = await read_transaction(
-                ctx.uow,
+                uow,
                 lambda uw: SQLAlchemyNovelRepository(uw.session).list_novel_ids_by_series(series_ids),
             )
             all_nids.update(expanded)
@@ -131,7 +133,7 @@ async def batch_export(args: BatchExportArgs, ctx: TaskContext) -> TaskResult:
             def _read_unmerged_chunk(uw, chunk: list[int] = chunk) -> list[StoredNovel]:
                 return SQLAlchemyNovelRepository(uw.session).get_novels_by_ids(chunk)
 
-            export_items.extend(await read_transaction(ctx.uow, _read_unmerged_chunk))
+            export_items.extend(await read_transaction(uow, _read_unmerged_chunk))
 
     if not export_items:
         raise ValidationError("所选小说均不存在")
@@ -261,19 +263,4 @@ def _prepare_export_dir(
     max_age_seconds: int = _EXPORT_MAX_AGE_SECONDS,
 ) -> None:
     export_dir.mkdir(parents=True, exist_ok=True)
-    _sweep_old_exports(export_dir, max_age_seconds=max_age_seconds)
-
-
-def _sweep_old_exports(
-    export_dir: Path,
-    *,
-    max_age_seconds: int = _EXPORT_MAX_AGE_SECONDS,
-) -> None:
-    """Delete export files older than *max_age_seconds* so the download dir never fills up."""
-    now = time.time()
-    for p in export_dir.glob(f"{EXPORT_FILE_PREFIX}*.zip"):
-        try:
-            if now - p.stat().st_mtime > max_age_seconds:
-                p.unlink(missing_ok=True)
-        except OSError:
-            logger.exception("清理旧导出文件失败: {}", p)
+    _sweep_expired_exports_sync(export_dir, max_age_seconds)

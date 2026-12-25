@@ -100,12 +100,15 @@ class InterceptHandler(logging.Handler):
         logger.opt(depth=depth, exception=record.exc_info).log(level, record.getMessage())
 
 
-def _log_dir(log_dir: str | None) -> Path:
+def resolve_log_dir(log_dir: str | None = None, *, default_dir: str | None = None) -> Path:
+    """Resolve the active log directory (explicit arg > ``COPIXIV_LOG_DIR`` > default > runtime)."""
     if log_dir:
         return Path(log_dir)
     env_dir = os.environ.get(LOG_DIR_ENV)
     if env_dir:
         return Path(env_dir)
+    if default_dir:
+        return Path(default_dir)
     return Path(os.environ.get("COPIXIV_DATA_DIR") or "./runtime") / "log"
 
 
@@ -121,9 +124,9 @@ def _prune_old_logs(directory: Path, pattern: str, days: int) -> None:
             continue
 
 
-def setup_logging(log_dir: str | None = None) -> None:
+def setup_logging(log_dir: str | None = None, *, default_dir: str | None = None) -> None:
     """Configure loguru sinks (console + rotating files) and intercept stdlib."""
-    directory = _log_dir(log_dir)
+    directory = resolve_log_dir(log_dir, default_dir=default_dir)
     directory.mkdir(parents=True, exist_ok=True)
 
     for stem in ("backend", "access"):

@@ -257,6 +257,8 @@ class TaskManagerSystem:
                 pending.task_id,
                 summary,
             )
+            with self._state_lock:
+                self._cancelled_ids.discard(pending.task_id)
             await self._recorder.update(
                 pending.task_id,
                 "failed",
@@ -273,6 +275,8 @@ class TaskManagerSystem:
                 pending.task_id,
                 summary,
             )
+            with self._state_lock:
+                self._cancelled_ids.discard(pending.task_id)
             await self._recorder.update(
                 pending.task_id,
                 "failed",
@@ -376,9 +380,7 @@ class TaskManagerSystem:
     def run_task_now(self, task_id: int) -> None:
         """Look up a scheduled task by DB id and run it immediately."""
         with self._session_factory() as session:
-            repo = SQLAlchemyTaskRepository(session)
-            tasks = repo.get_scheduled_tasks()
-            task = next((t for t in tasks if t.id == task_id), None)
+            task = SQLAlchemyTaskRepository(session).get_scheduled_task(task_id)
             if task is None:
                 raise NotFoundError(f"Scheduled task id={task_id} not found.")
             display_name = task.name

@@ -98,7 +98,10 @@ def update_scheduled_task(
             raise NotFoundError(f"Task {task_id} not found")
 
         raw_updates = task_in.model_dump(exclude_unset=True)
-        updates = {k: v for k, v in raw_updates.items() if k == "params" or v is not None}
+        for field_name, value in raw_updates.items():
+            if field_name != "params" and value is None:
+                raise ValidationError(f"字段 {field_name} 不能为空")
+        updates = dict(raw_updates)
         if task_in.task is not None and task_in.task != current.task:
             if "params" not in updates or updates["params"] is None:
                 updates["params"] = None

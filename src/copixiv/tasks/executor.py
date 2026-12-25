@@ -9,6 +9,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -16,6 +17,7 @@ from typing import Any
 from sqlalchemy import update
 
 from copixiv.core.models import TaskResult
+from copixiv.core.settings import DEFAULT_TASK_TIMEOUT_SEC
 from copixiv.db import models
 from copixiv.db.tx import run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
@@ -225,7 +227,7 @@ def _resolve_source_timeout(
 class TaskExecutor:
     """Executes task functions with context injection and a timeout."""
 
-    TIMEOUT_SECONDS = 1800  # 30 minutes
+    TIMEOUT_SECONDS: float = DEFAULT_TASK_TIMEOUT_SEC  # 30 minutes
 
     def __init__(self, session_factory, deps: dict):
         self._session_factory = session_factory
@@ -431,7 +433,26 @@ class TaskExecutor:
         coro = spec.func(ctx=ctx) if args_obj is None else spec.func(args_obj, ctx=ctx)
         if timeout is None:
             return await coro
-        return await asyncio.wait_for(coro, timeout=timeout)
+
+        async def _invoke() -> Any:
+            return await coro
+
+        task = asyncio.create_task(_invoke())
+        try:
+            done, _pending = await asyncio.wait({task}, timeout=timeout)
+        except asyncio.CancelledError:
+            ctx.cancel_event.set()
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            raise
+        if task in done:
+            return task.result()
+        ctx.cancel_event.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        raise TimeoutError
 
     async def _execute(self, spec: TaskSpec, params: dict, ctx: TaskContext) -> Any:
         """Validate params against the args model and run the function."""

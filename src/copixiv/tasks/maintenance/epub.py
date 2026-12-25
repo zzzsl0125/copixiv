@@ -3,12 +3,7 @@
 from __future__ import annotations
 
 from copixiv.core.models import TaskResult
-from copixiv.features.novels.use_cases.epub_reconcile import (
-    _SWEEP_CHUNK,
-    _SWEEP_READ_PAGE,
-    _sweep,
-    reconcile_epub_status,
-)
+from copixiv.features.novels.use_cases.epub_reconcile import reconcile_epub_status
 from copixiv.tasks.executor import TaskContext
 from copixiv.tasks.registry import register
 
@@ -20,8 +15,5 @@ async def check_epub(ctx: TaskContext) -> TaskResult:
 
 
 __all__ = [
-    "_SWEEP_CHUNK",
-    "_SWEEP_READ_PAGE",
-    "_sweep",
     "check_epub",
 ]

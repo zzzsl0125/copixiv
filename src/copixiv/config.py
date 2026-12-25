@@ -190,8 +190,17 @@ class AppConfig(BaseSettings):
 
 
 def load_config(config_path: str | Path | None = None) -> AppConfig:
-    """Load deployment configuration from YAML file (if present) merged with ``COPIXIV_`` env vars."""
-    path = Path(config_path or _DEFAULT_CONFIG_PATH)
+    """Load deployment configuration from YAML file (if present) merged with ``COPIXIV_`` env vars.
+
+    When an explicit *config_path* is supplied and does not exist, raises :class:`FileNotFoundError`
+    instead of silently falling back to environment defaults.
+    """
+    if config_path is not None:
+        path = Path(config_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Config file not found: {path}")
+    else:
+        path = _DEFAULT_CONFIG_PATH
     token = _yaml_path_ctx.set(path)
     try:
         return AppConfig()

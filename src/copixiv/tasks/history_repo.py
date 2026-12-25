@@ -137,24 +137,6 @@ class SQLAlchemyTaskRepository:
             return None
         return (int(row[0]), str(row[1]), row[2], row[3], row[4])
 
-    def get_next_pending(
-        self,
-        task_funcs: Sequence[str] | None = None,
-        exclude_funcs: Sequence[str] | None = None,
-    ) -> models.TaskHistory | None:
-        """Oldest pending queue row (FIFO) for one queue lane."""
-        stmt = (
-            select(models.TaskHistory)
-            .where(models.TaskHistory.status == "pending")
-            .order_by(models.TaskHistory.id)
-            .limit(1)
-        )
-        if task_funcs is not None:
-            stmt = stmt.where(models.TaskHistory.task_func.in_(task_funcs))
-        if exclude_funcs:
-            stmt = stmt.where(models.TaskHistory.task_func.not_in(exclude_funcs))
-        return self.session.execute(stmt).scalar_one_or_none()
-
     def get_history_rows(
         self,
         limit: int = 50,

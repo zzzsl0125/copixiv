@@ -61,7 +61,7 @@ class _CronEntry:
 
 
 class CronTicker:
-    """In-memory cron ticker driven by ``scheduled_tasks`` rows.
+    """In-memory cron ticker driven by ``scheduled_task`` rows.
 
     All synchronous PostgreSQL reads and enqueues execute off the asyncio event loop
     via ``asyncio.to_thread``.
@@ -139,7 +139,7 @@ class CronTicker:
         self._signal_reload()
 
     def load_cron_jobs(self, enqueue: Callable[..., Any], *, now: datetime | None = None) -> None:
-        """Read ``scheduled_tasks`` and rebuild the in-memory entry map."""
+        """Read ``scheduled_task`` and rebuild the in-memory entry map."""
         if now is None:
             now = datetime.now(CRON_TIMEZONE)
         elif now.tzinfo is None:
@@ -188,7 +188,7 @@ class CronTicker:
                     params=task.params or {},
                     cron=task.cron,
                     next_run=next_run,
-                    notify=bool(getattr(task, "notify", True)),
+                    notify=bool(task.notify),
                 )
                 logger.info(
                     "Registered cron job: {} (id={}, cron='{}', next_run={})",

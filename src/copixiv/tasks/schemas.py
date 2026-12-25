@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 
 def blank_to_none(value: object) -> object:
@@ -139,7 +139,7 @@ class TaskMethod(BaseModel):
     description: str | None = None
     source: str | None = None
     default_notify: bool = True
-    arguments: list[TaskArgumentField] = []
+    arguments: list[TaskArgumentField] = Field(default_factory=list)
 
 
 class TaskCancelResponse(BaseModel):

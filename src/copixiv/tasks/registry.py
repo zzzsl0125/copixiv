@@ -218,6 +218,7 @@ def discover_tasks() -> None:
             importlib.import_module(module_name)
         except Exception:
             logger.exception(
-                "Failed to import task module '%s' — task(s) not registered.",
+                "Failed to import task module '{}' — aborting task discovery.",
                 module_name,
             )
+            raise

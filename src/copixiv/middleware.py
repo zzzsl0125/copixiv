@@ -85,6 +85,16 @@ def _parse_host_and_port(raw: str) -> tuple[str, int | None] | None:
     return host, None
 
 
+def _format_origin(scheme: str, host: str, port: int | None) -> str:
+    """Format a normalized ``scheme://host[:non_default_port]`` origin string."""
+    lowered = host.lower()
+    if ":" in lowered and not lowered.startswith("["):
+        lowered = f"[{lowered}]"
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{lowered}"
+    return f"{scheme}://{lowered}:{port}"
+
+
 def _normalize_origin(raw: str) -> str | None:
     """Normalize an ``Origin`` header to ``scheme://host[:non_default_port]``."""
     cleaned = raw.strip()
@@ -100,12 +110,7 @@ def _normalize_origin(raw: str) -> str | None:
         return None
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         return None
-    hostname = parsed.hostname.lower()
-    if ":" in hostname and not hostname.startswith("["):
-        hostname = f"[{hostname}]"
-    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
-        return f"{scheme}://{hostname}"
-    return f"{scheme}://{hostname}:{port}"
+    return _format_origin(scheme, parsed.hostname, port)
 
 
 def _same_origin_from_scope(scope: Scope) -> str | None:
@@ -119,12 +124,7 @@ def _same_origin_from_scope(scope: Scope) -> str | None:
     scheme = str(scope.get("scheme") or "http").lower()
     if scheme not in ("http", "https"):
         scheme = "http"
-    lowered = host.lower()
-    if ":" in lowered and not lowered.startswith("["):
-        lowered = f"[{lowered}]"
-    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
-        return f"{scheme}://{lowered}"
-    return f"{scheme}://{lowered}:{port}"
+    return _format_origin(scheme, host, port)
 
 
 class AccessLogMiddleware:
@@ -175,7 +175,11 @@ class AllowedCidrMiddleware:
 
         client = scope.get("client")
         peer_host = client[0] if client else None
-        if peer_host in (None, "", "testclient"):
+        if peer_host in (None, ""):
+            await _send_json_error(send, 403, "Client IP not allowed")
+            return
+        # Starlette TestClient supplies literal "testclient" as peer host.
+        if peer_host == "testclient":
             peer_host = "127.0.0.1"
 
         ip = _unwrap_ip(str(peer_host))
@@ -264,11 +268,9 @@ class CsrfProtectionMiddleware:
             await self.app(scope, receive, send)
             return
 
-        if fetch_sites:
-            site = fetch_sites[0].strip().lower()
-            if site not in _ALLOWED_FETCH_SITES:
-                await _send_json_error(send, 403, "Cross-site mutating request blocked")
-                return
+        if fetch_sites and any(v.strip().lower() not in _ALLOWED_FETCH_SITES for v in fetch_sites):
+            await _send_json_error(send, 403, "Cross-site mutating request blocked")
+            return
 
         await self.app(scope, receive, send)
 

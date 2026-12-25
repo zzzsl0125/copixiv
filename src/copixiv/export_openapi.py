@@ -6,7 +6,7 @@ import json
 
 from fastapi import FastAPI
 
-from copixiv.app import mount_routers
+from copixiv.app import API_TITLE, mount_routers
 
 
 def build_openapi() -> dict:
@@ -17,7 +17,7 @@ def build_openapi() -> dict:
     app startup.  Only the route declarations (and their Pydantic models)
     matter for the generated client types.
     """
-    app = FastAPI(title="Novel Database API")
+    app = FastAPI(title=API_TITLE)
     mount_routers(app)
     return app.openapi()
 

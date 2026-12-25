@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
     from copixiv.config import AppConfig
 
+API_TITLE = "Novel Database API"
 _FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 _ASSET_CACHE = {"Cache-Control": "public, max-age=31536000, immutable"}
 _INDEX_CACHE = {"Cache-Control": "no-cache"}
@@ -142,7 +143,7 @@ def create_app(
 ):
     """Build the FastAPI app; DB/HTTP/Rust singletons start inside lifespan."""
     resolved_config = resolve_config(config)
-    setup_logging(log_dir or resolved_config.log_dir)
+    setup_logging(log_dir, default_dir=resolved_config.log_dir)
 
     from fastapi import FastAPI
     from fastapi.middleware.cors import CORSMiddleware
@@ -188,7 +189,7 @@ def create_app(
     ]
 
     app = FastAPI(
-        title="Novel Database API",
+        title=API_TITLE,
         lifespan=create_lifespan(
             resolved_config,
             session_factory=session_factory,
@@ -215,8 +216,8 @@ def main() -> None:
     import uvicorn
 
     cfg = resolve_config(None)
-    host = os.environ.get("HOST") or cfg.server.bind_host
-    port = int(os.environ.get("PORT") or cfg.server.port)
+    host = cfg.server.bind_host
+    port = cfg.server.port
 
     try:
         uvicorn.run(
