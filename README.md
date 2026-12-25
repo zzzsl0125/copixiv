@@ -9,7 +9,7 @@
 | 后端 | Python 3.12+，FastAPI + SQLAlchemy 2.0 + Pydantic v2 + Alembic + `httpx` + Loguru |
 | 检索引擎 | Rust 进程内引擎 (`crates/copixiv_rs`，PyO3 + `DocKey::Novel/Series` + `lasso` + `roaring` + `memchr` + `rayon` + `parking_lot`) |
 | 前端 | Vue 3 + Vite + TypeScript + Tailwind CSS v4 + `@tanstack/vue-query` + `@tanstack/vue-virtual` + `reka-ui` |
-| 数据库 | 系统原生 PostgreSQL 16（纯正数 `IDENTITY` 主键、`UNIQUE(source, source_key)`、Alembic 迁移链 `0001..0009_v3_schema`） |
+| 数据库 | 系统原生 PostgreSQL 16（纯正数 `IDENTITY` 主键、`UNIQUE(source, source_key)`、Alembic 迁移链 `0001..0012_drop_novel_ingested_at`） |
 | 磁盘与导出 | 统一运行目录 `COPIXIV_DATA_DIR`（默认 `./runtime/{download,backups,exports,log}`）+ 唯一流式 EPUB3 构建器 |
 | 安全模型 | Localhost + EasyTier 网段白名单（`allowed_cidrs`）+ `HostValidationMiddleware` + `Origin`/`Sec-Fetch-Site` CSRF 防护 + `esj.base_url` SSRF 校验 |
 

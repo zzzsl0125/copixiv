@@ -34,6 +34,7 @@ runtime/
 
 # === Downloaded novels (legacy local data, not source) ===
 download/
+download.bak*/
 
 # === Sensitive configuration ===
 config.yaml
