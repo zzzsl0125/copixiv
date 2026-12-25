@@ -50,11 +50,30 @@ class SQLAlchemySeriesRepository:
             return None
         return model_to_dict(series)
 
-    def get_name_fallback(self, series_id: int) -> str | None:
-        """Look up series name from the ``series`` row."""
-        row = self.get_by_id(series_id)
-        name = (row or {}).get("series_name")
-        return str(name) if name else None
+    def get_by_source_key(self, source: str, source_key: str) -> dict | None:
+        """Look up a series row strictly by ``(source, source_key)``."""
+        series = self.session.execute(
+            _select(models.Series).where(
+                models.Series.source == source,
+                models.Series.source_key == source_key,
+            )
+        ).scalar_one_or_none()
+        if series is None:
+            return None
+        return model_to_dict(series)
+
+    def get_ids_by_source_keys(self, source: str, source_keys: Iterable[str]) -> dict[str, int]:
+        """Return ``{source_key: series_id}`` for existing series under *source*."""
+        unique = sorted({str(k) for k in source_keys if k})
+        if not unique:
+            return {}
+        rows = self.session.execute(
+            _select(models.Series.source_key, models.Series.series_id).where(
+                models.Series.source == source,
+                models.Series.source_key.in_(unique),
+            )
+        ).all()
+        return {str(skey): int(sid) for skey, sid in rows if skey}
 
     def get_source_keys_by_ids(self, series_ids: Iterable[int]) -> dict[int, str]:
         """Return ``{series_id: source_key}`` for existing series in *series_ids*."""

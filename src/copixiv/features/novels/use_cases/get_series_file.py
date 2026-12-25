@@ -8,7 +8,6 @@ from pathlib import Path
 
 from copixiv.core import naming as formats
 from copixiv.core.exceptions import NotFoundError
-from copixiv.core.models import SOURCE_PIXIV
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.storage.epub.builder import (
     SeriesBookSpec,
@@ -42,7 +41,9 @@ def build_series_download(
         or f"系列 #{series_id}"
     )
     author_name = ((series_meta or {}).get("author_name") or "").strip() or (first.author_name or None)
-    source = (series_meta or {}).get("source") or str(first.source or SOURCE_PIXIV)
+    source = str((series_meta or {}).get("source") or first.source or "").strip()
+    if not source:
+        raise ValueError(f"Series {series_id} is missing source")
     series_key = (series_meta or {}).get("source_key") or str(series_id)
 
     chapter_sources = [
@@ -51,7 +52,6 @@ def build_series_download(
             title=ch.title,
             series_index=ch.series_index,
             text_path=Path(ch.path),
-            has_epub=bool(ch.has_epub),
         )
         for ch in chapters
         if ch.path

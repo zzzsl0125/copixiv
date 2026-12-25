@@ -6,7 +6,6 @@ from copixiv.db.tx import read_transaction
 from copixiv.deps import (
     FileStorageDep,
     ImageDownloaderDep,
-    PixivClientDep,
     SourceRegistryDep,
     SourceServiceDep,
     UowDep,
@@ -62,7 +61,6 @@ async def update_series_metadata(
 async def sync_series(
     series_id: int,
     uow: UowDep,
-    client: PixivClientDep,
     file_storage: FileStorageDep,
     image_downloader: ImageDownloaderDep,
     source_registry: SourceRegistryDep,
@@ -71,7 +69,6 @@ async def sync_series(
     updated = await _sync_series(
         series_id,
         uow=uow,
-        client=client,
         download_dir=file_storage.download_dir,
         file_storage=file_storage,
         image_downloader=image_downloader,

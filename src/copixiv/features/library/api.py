@@ -1,37 +1,8 @@
-"""「我的上传」API —— ``POST /api/library/uploads``（docs/LIBRARY_DESIGN.md §4）。
+"""Local library upload API (``POST /api/library/uploads``).
 
-multipart，字段名 ``files``（可重复，承载多文件）；可选表单字段 ``author_id``
-（**整批共用**：一次上传的这批书挂同一位作者）。
-
-收 **TXT 与 EPUB** 两种本地文件（同一批可以混着来）：分派与解析在
-``ingest.py`` / ``storage.epub.reader``，本端点对格式无感知——
-多文件时按文件逐个分派，TXT 走解码管线、EPUB 走抽取管线（§4.1）。
-
-**写事务纪律（本端点的形状由它决定）：名字解析必须在写事务之前完成。**
-``ingest_uploads`` 一进去就拿事务级咨询锁（``pg_advisory_xact_lock``），而作者名
-解析可能要问一次 pixiv（``lookup_author_profile``：本地表优先、pixiv 兜底）。
-如果把网络调用留在写事务里，等于拿着咨询锁 + 一个开着的事务等外部 HTTP。
-所以这里用单个 ``uow: UowDep`` 明确分两阶段执行：
-
-1. 若提供了 ``author_id``，先在写事务外调用 ``lookup_author_profile``
-   解析一次名字（整批共用，本地表命中时零网络，只在未命中时请求 pixiv）；
-2. 再通过 ``run_write_transaction(uow, ...)`` 在独立写事务中调用
-   ``ingest_uploads`` 落库（写事务内无网络调用）。
-
-响应契约（前端 ``frontend/src/types/uploads.ts`` 已按此实现）：
-
-* ``200`` + 逐条结果 —— 部分成功（有的入库、有的重复、有的失败）也是 200；
-* ``400`` —— 一个文件都没带；单个文件超过 :data:`MAX_UPLOAD_BYTES` 或整批
-  总大小超过 :data:`MAX_BATCH_UPLOAD_BYTES`；``author_id`` 不是正整数（0 / 负数）；
-* ``422`` —— ``author_id`` 不是整数（``"abc"``，FastAPI 类型转换阶段）。
-
-**体积上限在这一层拦**（:func:`_read_capped`）：``ingest`` 拿到的已经是完整
-bytes，而 ``storage.epub.reader`` 的容器上限只对「按 EPUB 处理」的文件生效 ——
-一个超大 ``.txt`` 会先被整个读进内存再解码。上传是同步请求，它不该有能力把进程
-的内存打满。
-
-上传失败**只**出现在响应体里：绝不写 ``failed_novel``（§4-7），绝不走抓取侧的
-``_upsert_rows``（§4 硬边界）——两条都由测试钉住。
+Accepts multipart ``files`` (TXT/EPUB) and optional ``author_id`` (must already
+exist in DB). Enforces upload size caps before ingest, never writes to
+``failed_novel``, and performs zero network calls.
 """
 
 from __future__ import annotations
@@ -45,14 +16,13 @@ from pydantic import BaseModel
 from copixiv.core.exceptions import ValidationError
 from copixiv.core.models import SOURCE_LOCAL, UNKNOWN_AUTHOR
 from copixiv.core.models import author_id as _author_id
-from copixiv.db.tx import run_write_transaction
+from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.deps import (
     FileStorageDep,
-    PixivClientDep,
     SourceServiceDep,
     UowDep,
 )
-from copixiv.features.authors.service import lookup_author_profile
+from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.library.ingest import (
     STATUS_CREATED,
     STATUS_DUPLICATE,
@@ -135,7 +105,6 @@ async def _read_capped(upload: UploadFile) -> bytes:
 async def upload_novels(
     file_storage: FileStorageDep,
     uow: UowDep,
-    client: PixivClientDep,
     source_service: SourceServiceDep,
     files: Annotated[list[UploadFile] | None, File()] = None,
     # ``int | None``：multipart 送来的是字符串，由 FastAPI 转换 —— ``"abc"``
@@ -179,13 +148,13 @@ async def upload_novels(
     if author_id is not None:
         # 0 / 负数 / 布尔 → 400，文案来自 ``_author_id``（唯一所有者）。
         preset_author_id = _author_id(author_id)
-
-        profile = await lookup_author_profile(
-            preset_author_id,
-            uow=uow,
-            client=client,
+        author_row = await read_transaction(
+            uow,
+            lambda tx: SQLAlchemyAuthorRepository(tx.session).get_by_id(preset_author_id),
         )
-        preset_author_name = profile.author_name
+        if author_row is None:
+            raise ValidationError("作者不存在，请先从搜索结果中选择或新建/导入")
+        preset_author_name = author_row.get("author_name")
 
     runtime = source_service.get_runtime_config(SOURCE_LOCAL)
     parse_filename_metadata = bool(runtime.values.get("parse_filename_metadata", True))

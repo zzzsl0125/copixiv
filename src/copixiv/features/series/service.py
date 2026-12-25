@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Literal
 
 from sqlalchemy import case, func, update
 from sqlalchemy import select as _select
 
 from copixiv.core.draft import NovelDraft, safe_get
-from copixiv.core.models import SOURCE_PIXIV, TaskResult
+from copixiv.core.models import TaskResult
 from copixiv.db import models
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
@@ -106,72 +105,6 @@ def tracked_series_ids(session) -> set[int]:
 
 
 # ---------------------------------------------------------------------------
-# Name resolution (read-only)
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class SeriesProfile:
-    """Resolved series metadata alongside its lookup origin."""
-
-    series_id: int
-    series_name: str | None
-    source: Literal["local", "pixiv", "unknown"]
-
-
-async def lookup_series_profile(
-    series_id: int,
-    *,
-    uow: SqlUnitOfWork,
-    client: PixivClient | None,
-) -> SeriesProfile:
-    """Resolve one series id → name. Read-only, never raises."""
-    row = await read_transaction(
-        uow,
-        lambda tx: SQLAlchemySeriesRepository(tx.session).get_by_id(series_id),
-    )
-    if row is not None:
-        local_name = row.get("series_name")
-        if local_name:
-            return SeriesProfile(series_id, str(local_name), "local")
-        src = str(row.get("source") or SOURCE_PIXIV)
-        if src != SOURCE_PIXIV:
-            return SeriesProfile(series_id, None, "unknown")
-        raw_key = str(row.get("source_key") or "")
-        remote_id = int(raw_key) if raw_key.isdigit() else series_id
-    else:
-        remote_id = series_id
-
-    name = await fetch_series_name(client, remote_id)
-    if name:
-        return SeriesProfile(series_id, name, "pixiv")
-    return SeriesProfile(series_id, None, "unknown")
-
-
-async def fetch_series_name(
-    client: PixivClient | None,
-    series_id: int,
-) -> str | None:
-    """Ask Pixiv what one series is called, degrading to ``None`` on error."""
-    if client is None or series_id <= 0:
-        return None
-    try:
-        resp = await client.novel_series(series_id)
-    except Exception as exc:  # noqa: BLE001 — any transport/auth error degrades
-        logger.warning(f"Failed to fetch name for series #{series_id}: {exc}")
-        return None
-
-    name = safe_get(resp, "series.title") or safe_get(resp, "series_name")
-    if name:
-        return name
-    for novel in safe_get(resp, "novels", []) or []:
-        title = safe_get(novel, "series.title")
-        if title:
-            return title
-    return None
-
-
-# ---------------------------------------------------------------------------
 # Ingest-time chapter index resolution
 # ---------------------------------------------------------------------------
 
@@ -179,7 +112,7 @@ async def fetch_series_name(
 def _positions_by_series(drafts: list[NovelDraft]) -> dict[str, list[int]]:
     needs: dict[str, list[int]] = {}
     for index, draft in enumerate(drafts):
-        s_key = draft.series_source_key or (str(draft.series_id) if draft.series_id else None)
+        s_key = draft.series_source_key
         if s_key and draft.series_index is None and s_key.isdigit():
             needs.setdefault(s_key, []).append(index)
     return needs
@@ -230,7 +163,7 @@ async def resolve_series_indices(drafts: list[NovelDraft], client) -> list[Novel
             continue
         for index in needs[series_key]:
             d = drafts[index]
-            raw_key = d.source_key or (str(d.id) if d.id is not None else "")
+            raw_key = d.source_key or ""
             if not raw_key.isdigit():
                 continue
             want = authority.get(int(raw_key))
@@ -314,8 +247,9 @@ async def run_series_repair(
             logger.exception(f"fix_series_index: 系列 {series_id} 台账清理失败（不影响本轮）")
 
     async def _fetch_roster(series_id: int) -> list | None:
-        raw_key = series_keys.get(series_id, str(series_id))
-        if not raw_key.isdigit():
+        raw_key = series_keys.get(series_id)
+        if not raw_key or not raw_key.isdigit():
+            logger.warning(f"fix_series_index: 系列 {series_id} 缺少有效的 source_key（{raw_key!r}），跳过")
             return None
         try:
             resp = await client.novel_series(int(raw_key), fetch_all=True)
@@ -343,7 +277,7 @@ async def run_series_repair(
         has_unresolvable_missing = False
         for columns in stored:
             novel_id = int(columns["id"])
-            raw_key = str(columns.get("source_key") or novel_id)
+            raw_key = str(columns.get("source_key") or "")
             want = authority.get(int(raw_key)) if raw_key.isdigit() else None
             if want is None or not columns.get("author_id"):
                 if columns["series_index"] is None:
@@ -399,10 +333,7 @@ async def run_series_repair(
 __all__ = [
     "DEFINITIVE_STATUSES",
     "RETIRE_AFTER_FAILURES",
-    "SeriesProfile",
-    "fetch_series_name",
     "is_definitive_error",
-    "lookup_series_profile",
     "note_failure",
     "note_success",
     "resolve_series_indices",

@@ -1,468 +1,89 @@
-"""Novel read repository backed exclusively by the in-process Rust query engine."""
+"""Novel read repository backed by the in-process Rust query engine + PG lookups."""
 
 from __future__ import annotations
 
 import functools
 import secrets
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Sequence
+from typing import Any, cast
 
-from sqlalchemy import any_, exists, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import any_, exists, func, select
 
 from copixiv.core.exceptions import ValidationError
-from copixiv.core.models import SOURCE_LOCAL
 from copixiv.core.search import (
     EXCLUDE_BLOCKED_SETTING_KEY,
     QuerySpec,
     normalize_search_segments,
     resolve_exclude_blocked,
 )
-from copixiv.core.snapshot_types import SlimNovelRecord
-from copixiv.core.sources import SourceCapability, SourceRuntimeConfig
-from copixiv.core.time import datetime_to_us, us_to_datetime
+from copixiv.core.time import datetime_to_us
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
-from copixiv.db.novel_snapshot import fold_series_rows
-from copixiv.features.novels import field_policy
 from copixiv.features.novels.schemas import NovelBase
 from copixiv.query_engine.adapter import RustNovelQueryEngine
 from copixiv.query_engine.port import EngineCursor, EngineQuery
 
-if TYPE_CHECKING:
-    import copixiv_rs
-
-# Bounded count cap for list/count endpoints.
-COUNT_CAP = 5000
-
-_INT_FILTER_COLS = frozenset(
-    {
-        "id",
-        "author_id",
-        "series_id",
-        "like",
-        "view",
-        "text",
-        "series_index",
-        "has_epub",
-    }
-)
-_STR_FILTER_COLS = frozenset(
-    {
-        "title",
-        "author_name",
-        "series_name",
-        "source",
-        "source_key",
-    }
-)
-_FILTERABLE_NOVEL_FIELDS = _INT_FILTER_COLS | _STR_FILTER_COLS
-_SORTABLE_NOVEL_FIELDS = _INT_FILTER_COLS | frozenset(
-    {
-        "create_time",
-        "title",
-        "author_name",
-        "series_name",
-        "random",
-    }
-)
-_VALID_CONDITION_FIELDS = _FILTERABLE_NOVEL_FIELDS | frozenset(
-    {
-        "tags",
-        "keyword",
-        "is_favourite",
-        "is_special_follow",
-    }
+from .lookup_repo import SQLAlchemyNovelLookupRepository
+from .mapping import (
+    _INT_FILTER_COLS,
+    _MASK64,
+    _SORTABLE_NOVEL_FIELDS,
+    _VALID_CONDITION_FIELDS,
+    COUNT_CAP,
+    NovelCount,
+    StoredNovel,
+    _ascii_lower,
+    _categorize_conditions,
+    _chapter_id_sort_key,
+    _compare_field_tie,
+    _novel_base_from_orm,
+    _novel_from_record,
+    _novel_with_names_select,
+    _parse_cursor_val,
+    _parse_query_int,
+    _slim_sort_value,
+    _splitmix64,
 )
 
-
-@dataclass(frozen=True)
-class NovelCount:
-    """Bounded count result: ``value`` paired with truncation flag."""
-
-    value: int
-    truncated: bool = False
-
-
-@dataclass(slots=True)
-class StoredNovel:
-    """Stored novel row materialized from PostgreSQL with joined author/series names."""
-
-    id: int
-    title: str
-    author_id: int | None = None
-    author_name: str | None = None
-    path: str | None = None
-    likes: int = 0
-    views: int = 0
-    char_count: int = 0
-    series_id: int | None = None
-    series_name: str | None = None
-    series_index: int | None = None
-    create_time: datetime | None = None
-    ingested_at: datetime | None = None
-    has_epub: bool = False
-    file_missing: bool = False
-    source: str = "pixiv"
-    source_key: str = ""
-    external_url: str | None = None
-    can_sync: bool = False
-    tags: list[str] = field(default_factory=list)
-    is_favourite: bool = False
-    is_special_follow: bool = False
-
-    @property
-    def like(self) -> int:
-        return self.likes
-
-    @property
-    def view(self) -> int:
-        return self.views
-
-    @property
-    def text(self) -> int:
-        return self.char_count
+_ParsedConditions = tuple[
+    list[str],
+    list[str],
+    list[tuple[str, int]],
+    list[tuple[str, str]],
+    bool,
+    bool,
+]
 
 
-def _parse_query_int(raw: Any, label: str) -> int:
-    if isinstance(raw, bool):
-        raise ValidationError(f"Invalid integer for {label}: {raw!r}")
-    try:
-        return int(raw)
-    except (ValueError, TypeError) as exc:
-        raise ValidationError(f"Invalid integer for {label}: {raw!r}") from exc
-
-
-def _parse_cursor_val(order_by: str, raw: Any) -> Any:
-    if raw is None:
-        if order_by == "create_time":
-            return None
-        raise ValidationError(f"Cursor missing non-null value for {order_by}")
-    if order_by in _INT_FILTER_COLS:
-        return _parse_query_int(raw, f"cursor.{order_by}")
-    if order_by == "create_time":
-        if isinstance(raw, datetime):
-            return raw
-        if isinstance(raw, str):
-            try:
-                return datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            except ValueError as exc:
-                raise ValidationError(f"Invalid datetime cursor for {order_by}: {raw!r}") from exc
-        raise ValidationError(f"Invalid datetime cursor for {order_by}: {raw!r}")
-    if not isinstance(raw, str):
-        raise ValidationError(f"Invalid string cursor for {order_by}: {raw!r}")
-    return raw
-
-
-_ASCII_LOWER_TRANS = str.maketrans(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-    "abcdefghijklmnopqrstuvwxyz",
-)
-_MASK64 = (1 << 64) - 1
-
-
-def _ascii_lower(text: str) -> str:
-    return text.translate(_ASCII_LOWER_TRANS)
-
-
-def _splitmix64(x: int) -> int:
-    x = (x + 0x9E37_79B9_7F4A_7C15) & _MASK64
-    x = ((x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9) & _MASK64
-    x = ((x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB) & _MASK64
-    return x ^ (x >> 31)
-
-
-def _compare_field_tie(va: Any, aid: int, vb: Any, bid: int, *, descending: bool) -> int:
-    """Compare two sort keys matching Rust's ``CanonNumKey`` NULL and tie-break order."""
-    if (va is None) != (vb is None):
-        if descending:
-            return -1 if va is None else 1
-        return 1 if va is None else -1
-    if va is not None and va != vb:
-        if descending:
-            return -1 if va > vb else 1
-        return -1 if va < vb else 1
-    if aid == bid:
-        return 0
-    if descending:
-        return -1 if aid > bid else 1
-    return -1 if aid < bid else 1
-
-
-def _chapter_id_sort_key(
-    series_index: int | None, novel_id: int, *, descending: bool
-) -> tuple[bool, int, int]:
-    """Series chapter order: ``series_index ASC NULLS LAST, id ASC`` (mirrored for DESC)."""
-    idx = int(series_index) if series_index is not None else 0
-    if descending:
-        return (series_index is None, -idx, -novel_id)
-    return (series_index is None, idx, novel_id)
-
-
-def _slim_sort_value(obj: Any, order_by: str) -> Any:
-    if order_by == "id":
-        return int(obj.id)
-    if order_by == "create_time":
-        val = getattr(obj, "create_time", None)
-        if val is not None:
-            return datetime_to_us(val)
-        return getattr(obj, "create_time_us", None)
-    return getattr(obj, order_by, None)
-
-
-def _categorize_conditions(conditions) -> tuple[set[str], set[str], dict[str, str]]:
-    """Split an ordered condition list into ``(tags, keywords, field_filters)``."""
-    tags: set[str] = set()
-    keywords: set[str] = set()
-    field_filters: dict[str, str] = {}
-    for qtype, value in conditions:
-        if not isinstance(value, str) or value.strip() == "":
-            continue
-        if qtype == "tags":
-            tags.add(value)
-        elif qtype == "keyword":
-            keywords.add(value)
-        else:
-            field_filters[qtype] = value
-    return tags, keywords, field_filters
-
-
-def _novel_from_record(rec: copixiv_rs.NovelRecord | SlimNovelRecord) -> NovelBase:
-    """Materialize a card-projection :class:`NovelBase` directly from Rust ``NovelRecord`` or ``SlimNovelRecord``."""
-    card = NovelBase.model_construct(
-        id=rec.id,
-        title=rec.title,
-        author_id=rec.author_id,
-        author_name=rec.author_name,
-        like=rec.like,
-        view=rec.view,
-        text=rec.text,
-        create_time=us_to_datetime(rec.create_time_us),
-        has_epub=bool(rec.has_epub),
-        file_missing=bool(rec.file_missing),
-        tags=list(rec.tags),
-        is_favourite=rec.is_favourite,
-        is_special_follow=rec.is_special_follow,
-        series_id=rec.series_id,
-        series_name=rec.series_name,
-        series_index=rec.series_index,
-        source=str(rec.source),
-        external_url=None,
-        can_sync=False,
-        is_series=bool(getattr(rec, "is_series", False)),
-        chapter_count=int(getattr(rec, "chapter_count", 1)),
-    )
-    card._source_key = str(getattr(rec, "source_key", "") or "")
-    return card
-
-
-def _novel_with_names_select():
+def _series_chapter_base_select(*columns: Any):
     return (
-        select(
-            models.Novel,
-            models.Author.author_name,
-            models.Series.series_name,
-            func.coalesce(models.Author.is_special_follow, False),
-        )
+        select(*columns)
         .select_from(models.Novel)
         .outerjoin(models.Author, models.Author.author_id == models.Novel.author_id)
         .outerjoin(models.Series, models.Series.series_id == models.Novel.series_id)
     )
 
 
-def _novel_base_from_orm(
-    obj: models.Novel,
-    *,
-    author_name: str | None = None,
-    series_name: str | None = None,
-    is_special_follow: bool = False,
-) -> NovelBase:
-    """Convert an ORM ``Novel`` row into an un-folded chapter :class:`NovelBase`."""
-    card = NovelBase.model_construct(
-        id=int(obj.id),
-        title=obj.title,
-        author_id=obj.author_id,
-        author_name=author_name,
-        like=int(obj.likes),
-        view=int(obj.views),
-        text=int(obj.char_count),
-        create_time=obj.create_time,
-        has_epub=bool(obj.has_epub),
-        file_missing=bool(obj.file_missing),
-        tags=list(obj.tags) if obj.tags else [],
-        is_favourite=bool(obj.is_favourite),
-        is_special_follow=bool(is_special_follow),
-        series_id=obj.series_id,
-        series_name=series_name,
-        series_index=obj.series_index,
-        source=str(obj.source),
-        external_url=None,
-        can_sync=False,
-        is_series=False,
-        chapter_count=1,
-    )
-    card._source_key = str(obj.source_key or "")
-    return card
+def _row_matches_keywords(
+    title: str,
+    author_name: str | None,
+    series_name: str | None,
+    tags: Sequence[str] | None,
+    low_segments: list[str],
+) -> bool:
+    if not low_segments:
+        return True
+    fields = [
+        _ascii_lower(title),
+        _ascii_lower(author_name or ""),
+        _ascii_lower(series_name or ""),
+        *(_ascii_lower(t) for t in (tags or ())),
+    ]
+    return all(any(seg in f for f in fields) for seg in low_segments)
 
 
-def _novel_from_orm(
-    obj: models.Novel,
-    *,
-    author_name: str | None = None,
-    series_name: str | None = None,
-    is_special_follow: bool = False,
-) -> StoredNovel:
-    """Convert an ORM ``Novel`` row into a lightweight :class:`StoredNovel`."""
-    return StoredNovel(
-        id=int(obj.id),
-        title=obj.title,
-        author_id=obj.author_id,
-        author_name=author_name,
-        path=obj.path,
-        likes=int(obj.likes),
-        views=int(obj.views),
-        char_count=int(obj.char_count),
-        series_id=obj.series_id,
-        series_name=series_name,
-        series_index=obj.series_index,
-        create_time=obj.create_time,
-        ingested_at=obj.ingested_at,
-        has_epub=bool(obj.has_epub),
-        file_missing=bool(obj.file_missing),
-        source=str(obj.source),
-        source_key=str(obj.source_key or ""),
-        tags=list(obj.tags) if obj.tags else [],
-        is_favourite=bool(obj.is_favourite),
-        is_special_follow=bool(is_special_follow),
-    )
-
-
-def _embedded_source_key(novel: NovelBase | StoredNovel) -> str | None:
-    if isinstance(novel, StoredNovel):
-        return novel.source_key
-    return getattr(novel, "_source_key", None)
-
-
-def hydrate_novel_links(
-    session: Session,
-    novels: Sequence[NovelBase | StoredNovel],
-    *,
-    source_service: Any | None = None,
-    source_registry: Any | None = None,
-) -> None:
-    """Populate ``external_url`` and ``can_sync`` on materialized novels in-place.
-
-    Uses the ``source_key`` already carried by Rust ``NovelRecord`` / ORM rows for
-    zero-PG-query hydration, falling back to PG only for bare ``NovelBase`` objects.
-    """
-    if not novels:
-        return
-
-    registry = (
-        source_service.registry
-        if source_service is not None and getattr(source_service, "registry", None) is not None
-        else (source_registry or field_policy._get_registry())
-    )
-
-    fallback_novel_ids = sorted(
-        {
-            int(novel.id)
-            for novel in novels
-            if _embedded_source_key(novel) is None
-            and not (getattr(novel, "is_series", False) and novel.series_id is not None)
-            and str(novel.source) != SOURCE_LOCAL
-        }
-    )
-    novel_source_keys: dict[int, str] = {}
-    if fallback_novel_ids:
-        rows = session.execute(
-            select(models.Novel.id, models.Novel.source_key).where(
-                models.Novel.id == any_(cast(Any, fallback_novel_ids))
-            )
-        ).all()
-        novel_source_keys = {int(nid): str(skey) for nid, skey in rows if skey}
-
-    fallback_series_ids = sorted(
-        {
-            int(novel.series_id)
-            for novel in novels
-            if _embedded_source_key(novel) is None
-            and getattr(novel, "is_series", False)
-            and novel.series_id is not None
-            and str(novel.source) != SOURCE_LOCAL
-        }
-    )
-    series_source_keys: dict[int, str] = {}
-    if fallback_series_ids:
-        srows = session.execute(
-            select(models.Series.series_id, models.Series.source_key).where(
-                models.Series.series_id == any_(cast(Any, fallback_series_ids))
-            )
-        ).all()
-        series_source_keys = {int(sid): str(skey) for sid, skey in srows if skey}
-
-    runtime_cache: dict[str, SourceRuntimeConfig] = {}
-    for novel in novels:
-        src = str(novel.source)
-        if src not in runtime_cache:
-            if source_service is not None:
-                runtime_cache[src] = source_service.get_runtime_config(src)
-            else:
-                runtime_cache[src] = SourceRuntimeConfig(
-                    source=src,
-                    enabled=registry.get(src) is not None,
-                )
-        runtime = runtime_cache[src]
-
-        embedded = _embedded_source_key(novel)
-        is_series_card = bool(getattr(novel, "is_series", False) and novel.series_id is not None)
-        if src == SOURCE_LOCAL:
-            novel.external_url = None
-        elif is_series_card and novel.series_id is not None:
-            skey: str | None = (
-                embedded if embedded is not None else series_source_keys.get(int(novel.series_id))
-            )
-            novel.external_url = registry.build_external_url(src, "series", skey, runtime) if skey else None
-        else:
-            skey = embedded if embedded is not None else novel_source_keys.get(int(novel.id))
-            novel.external_url = registry.build_external_url(src, "novel", skey, runtime) if skey else None
-
-        novel.can_sync = bool(
-            registry.has_capability(src, SourceCapability.SYNC_NOVEL)
-            and (source_service is None or source_service.is_enabled(src))
-        )
-
-
-class SQLAlchemyNovelReadRepository:
-    """Read-only repository for novel queries and scope filtering."""
-
-    def __init__(
-        self,
-        session: Session,
-        *,
-        query_engine: RustNovelQueryEngine | None = None,
-    ):
-        self.session = session
-        self._query_engine: RustNovelQueryEngine | None = (
-            query_engine if query_engine is not None else session.info.get(engine_delta.SESSION_ENGINE_KEY)
-        )
-
-    def hydrate_links(
-        self,
-        novels: Sequence[NovelBase | StoredNovel],
-        *,
-        source_service: Any | None = None,
-        source_registry: Any | None = None,
-    ) -> None:
-        """Populate ``external_url`` and ``can_sync`` on materialized novels."""
-        hydrate_novel_links(
-            self.session,
-            novels,
-            source_service=source_service,
-            source_registry=source_registry,
-        )
+class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
+    """Read-only repository for novel queries, sorting, counting, and scope filtering."""
 
     def _require_engine(self) -> RustNovelQueryEngine:
         eng = self._query_engine
@@ -472,9 +93,12 @@ class SQLAlchemyNovelReadRepository:
         return eng
 
     @staticmethod
-    def _parse_spec_conditions(
-        spec: QuerySpec,
-    ) -> tuple[list[str], list[str], list[tuple[str, int]], list[tuple[str, str]], bool, bool]:
+    def _validate_order_direction(order_direction: str) -> None:
+        if order_direction.upper() not in ("ASC", "DESC"):
+            raise ValidationError(f"Invalid order_direction: {order_direction} (expected ASC/DESC)")
+
+    @staticmethod
+    def _parse_spec_conditions(spec: QuerySpec) -> _ParsedConditions:
         for q_type, _qvalue in spec.conditions:
             if q_type not in _VALID_CONDITION_FIELDS:
                 raise ValidationError(f"Invalid query field: {q_type}")
@@ -509,8 +133,9 @@ class SQLAlchemyNovelReadRepository:
             kw_segments.extend(normalize_search_segments(kw))
         return list(tags), kw_segments, int_filters, str_filters, only_fav, only_sf
 
-    def _extract_explicit_series_id(self, spec: QuerySpec) -> int | None:
-        _, _, int_filters, _, _, _ = self._parse_spec_conditions(spec)
+    @staticmethod
+    def _extract_explicit_series_id(parsed: _ParsedConditions) -> int | None:
+        _, _, int_filters, _, _, _ = parsed
         for qtype, val in int_filters:
             if qtype == "series_id":
                 return val
@@ -520,12 +145,14 @@ class SQLAlchemyNovelReadRepository:
         self,
         spec: QuerySpec,
         *,
+        parsed: _ParsedConditions | None = None,
         count_blocked: bool = False,
         restrict_ids: list[int] | None = None,
     ) -> EngineQuery:
-        tags, kw_segments, int_filters, str_filters, only_fav, only_sf = self._parse_spec_conditions(spec)
+        effective_parsed = parsed if parsed is not None else self._parse_spec_conditions(spec)
+        tags, kw_segments, int_filters, str_filters, only_fav, only_sf = effective_parsed
 
-        # Redirect explicit ``id:<non-rep-chapter>`` search to its folded series card.
+        # Redirect explicit id/source_key searches for non-representative chapters to their folded series.
         has_series_filter = any(k == "series_id" for k, _ in int_filters)
         if not has_series_filter and self._query_engine is not None and self._query_engine.ready():
             redirected: list[tuple[str, int]] = []
@@ -536,9 +163,25 @@ class SQLAlchemyNovelReadRepository:
                     ).scalar_one_or_none()
                     if sid is not None:
                         redirected.append(("series_id", int(sid)))
+                        has_series_filter = True
                         continue
                 redirected.append((k, val))
             int_filters = redirected
+
+            if not has_series_filter:
+                skey_val = next((fv for fk, fv in str_filters if fk == "source_key"), None)
+                if skey_val:
+                    probe_filters = [(fk, fv) for fk, fv in str_filters if fk in ("source", "source_key")]
+                    probe = EngineQuery(str_filters=tuple(probe_filters), exclude_blocked_tags=False)
+                    if self._query_engine.count_novels(probe, cap=1).count == 0:
+                        stmt = select(models.Novel.series_id).where(models.Novel.source_key == skey_val)
+                        src_val = next((fv for fk, fv in str_filters if fk == "source"), None)
+                        if src_val:
+                            stmt = stmt.where(models.Novel.source == src_val)
+                        sid = self.session.execute(stmt.limit(1)).scalar_one_or_none()
+                        if sid is not None:
+                            str_filters = [(fk, fv) for fk, fv in str_filters if fk != "source_key"]
+                            int_filters = [*int_filters, ("series_id", int(sid))]
 
         return EngineQuery(
             tags=tuple(tags),
@@ -556,32 +199,50 @@ class SQLAlchemyNovelReadRepository:
         )
 
     @staticmethod
-    def _compile_engine_cursor(
-        cursor: dict | None,
-        order_by: str,
-    ) -> EngineCursor | None:
+    def _validate_cursor_id(cursor: dict | None) -> int | None:
         if not cursor:
             return None
         if not isinstance(cursor, dict):
             raise ValidationError("Invalid cursor format")
         if "id" not in cursor:
             raise ValidationError("Cursor missing 'id'")
-        cursor_id = _parse_query_int(cursor["id"], "cursor.id")
+        return _parse_query_int(cursor["id"], "cursor.id")
+
+    @staticmethod
+    def _validate_random_cursor(cursor: dict) -> tuple[str, str]:
+        if "seed" not in cursor or "h" not in cursor:
+            raise ValidationError("Cursor missing 'seed'/'h' for random ordering")
+        return str(cursor["seed"]), str(cursor["h"])
+
+    @staticmethod
+    def _validate_field_cursor_val(cursor: dict, order_by: str) -> Any:
+        if order_by not in _SORTABLE_NOVEL_FIELDS:
+            raise ValidationError(f"Invalid order_by for cursor pagination: {order_by}")
+        if order_by not in cursor:
+            raise ValidationError(f"Cursor missing '{order_by}'")
+        return _parse_cursor_val(order_by, cursor[order_by])
+
+    @classmethod
+    def _compile_engine_cursor(
+        cls,
+        cursor: dict | None,
+        order_by: str,
+    ) -> EngineCursor | None:
+        cursor_id = cls._validate_cursor_id(cursor)
+        if cursor_id is None or cursor is None:
+            return None
         if order_by == "random":
-            if "seed" not in cursor or "h" not in cursor:
-                raise ValidationError("Cursor missing 'seed'/'h' for random ordering")
+            seed_hex, h_hex = cls._validate_random_cursor(cursor)
             return EngineCursor(
                 cursor_id=cursor_id,
-                random_seed_hex=str(cursor["seed"]),
-                random_h_hex=str(cursor["h"]),
+                random_seed_hex=seed_hex,
+                random_h_hex=h_hex,
             )
         if order_by not in _SORTABLE_NOVEL_FIELDS:
             raise ValidationError(f"Invalid order_by for cursor pagination: {order_by}")
         if order_by == "id":
             return EngineCursor(cursor_id=cursor_id, cursor_int=cursor_id)
-        if order_by not in cursor:
-            raise ValidationError(f"Cursor missing '{order_by}'")
-        raw_val = _parse_cursor_val(order_by, cursor[order_by])
+        raw_val = cls._validate_field_cursor_val(cursor, order_by)
         if order_by == "create_time":
             return EngineCursor(
                 cursor_id=cursor_id,
@@ -590,177 +251,6 @@ class SQLAlchemyNovelReadRepository:
         if order_by in _INT_FILTER_COLS:
             return EngineCursor(cursor_id=cursor_id, cursor_int=int(raw_val))
         return EngineCursor(cursor_id=cursor_id, cursor_str=str(raw_val))
-
-    def get_by_id(self, novel_id: int) -> StoredNovel | None:
-        row = self.session.execute(
-            _novel_with_names_select().where(models.Novel.id == novel_id)
-        ).one_or_none()
-        if row is None:
-            return None
-        obj, author_name, series_name, is_sf = row
-        return _novel_from_orm(
-            obj,
-            author_name=author_name,
-            series_name=series_name,
-            is_special_follow=bool(is_sf),
-        )
-
-    def get_existing_by_source_keys(
-        self,
-        source: str,
-        source_keys: Iterable[str],
-    ) -> dict[str, StoredNovel]:
-        """Return ``{source_key: StoredNovel}`` for existing novels in *source*."""
-        keys = sorted({str(k) for k in source_keys if k})
-        if not keys:
-            return {}
-        rows = self.session.execute(
-            _novel_with_names_select().where(
-                models.Novel.source == source,
-                models.Novel.source_key == any_(cast(Any, keys)),
-            )
-        ).all()
-        return {
-            str(obj.source_key): _novel_from_orm(
-                obj,
-                author_name=author_name,
-                series_name=series_name,
-                is_special_follow=bool(is_sf),
-            )
-            for obj, author_name, series_name, is_sf in rows
-        }
-
-    def get_series_paths_by_source_keys(
-        self,
-        source: str,
-        series_keys: Iterable[str],
-    ) -> dict[str, list[str]]:
-        """Return ``{series_source_key: [path, ...]}`` for resolving existing series directories."""
-        keys = sorted({str(k) for k in series_keys if k})
-        if not keys:
-            return {}
-        rows = self.session.execute(
-            select(models.Series.source_key, models.Novel.path)
-            .select_from(models.Novel)
-            .join(models.Series, models.Series.series_id == models.Novel.series_id)
-            .where(
-                models.Series.source == source,
-                models.Series.source_key == any_(cast(Any, keys)),
-                models.Novel.path.isnot(None),
-            )
-        ).all()
-        grouped: dict[str, list[str]] = {}
-        for skey, path in rows:
-            if skey and path:
-                grouped.setdefault(str(skey), []).append(path)
-        return grouped
-
-    def get_existing_ids(self, novel_ids: set[int]) -> set[int]:
-        if not novel_ids:
-            return set()
-        stmt = select(models.Novel.id).where(models.Novel.id.in_(novel_ids))
-        return set(self.session.execute(stmt).scalars().all())
-
-    def get_ids_missing_series_index(self, novel_ids: set[int]) -> set[int]:
-        """Return *novel_ids* whose stored ``series_index`` is NULL (excluding retired series)."""
-        if not novel_ids:
-            return set()
-        stmt = (
-            select(models.Novel.id)
-            .select_from(models.Novel)
-            .outerjoin(models.Series, models.Series.series_id == models.Novel.series_id)
-            .where(
-                models.Novel.id.in_(novel_ids),
-                models.Novel.series_index.is_(None),
-                or_(
-                    models.Novel.series_id.is_(None),
-                    models.Series.index_sync_retired_at.is_(None),
-                ),
-            )
-        )
-        return set(self.session.execute(stmt).scalars().all())
-
-    def get_stored_paths(self, novel_ids: set[int]) -> dict[int, str]:
-        """``{id: path}`` for the given ids — the on-disk anchor of each row."""
-        if not novel_ids:
-            return {}
-        stmt = select(models.Novel.id, models.Novel.path).where(
-            models.Novel.id.in_(novel_ids),
-            models.Novel.path.isnot(None),
-        )
-        return {nid: path for nid, path in self.session.execute(stmt).all() if path}
-
-    def get_series_paths(self, series_ids: set[int]) -> dict[int, list[str]]:
-        """``{series_id: [path, ...]}`` for resolving existing series directories."""
-        if not series_ids:
-            return {}
-        stmt = select(models.Novel.series_id, models.Novel.path).where(
-            models.Novel.series_id.in_(series_ids),
-            models.Novel.path.isnot(None),
-        )
-        grouped: dict[int, list[str]] = {}
-        for sid, path in self.session.execute(stmt).all():
-            if sid is not None and path:
-                grouped.setdefault(int(sid), []).append(path)
-        return grouped
-
-    def sort_novel_ids(
-        self,
-        novel_ids: list[int],
-        order_by: str = "like",
-        order_direction: str = "DESC",
-    ) -> list[int]:
-        """Return *novel_ids* ordered by a novel column (id / like / view / text / create_time)."""
-        if not novel_ids or order_by not in (
-            "id",
-            "like",
-            "view",
-            "text",
-            "create_time",
-        ):
-            return list(novel_ids)
-        descending = order_direction.upper() == "DESC"
-        eng = self._require_engine()
-        unique_ids = list(dict.fromkeys(int(nid) for nid in novel_ids))
-        rust_recs = eng.get_novel_rows_by_ids(unique_ids)
-        if len(rust_recs) == len(unique_ids):
-            return eng.sort_ids(novel_ids, order_by=order_by, descending=descending)
-
-        sort_vals: dict[int, Any] = {rec.id: _slim_sort_value(rec, order_by) for rec in rust_recs}
-        missing_ids = [nid for nid in unique_ids if nid not in sort_vals]
-        if missing_ids:
-            cols: dict[str, Any] = {
-                "id": models.Novel.id,
-                "like": models.Novel.likes,
-                "view": models.Novel.views,
-                "text": models.Novel.char_count,
-                "create_time": models.Novel.create_time,
-            }
-            col = cols[order_by]
-            rows = self.session.execute(
-                select(models.Novel.id, col).where(models.Novel.id == any_(cast(Any, missing_ids)))
-            ).all()
-            for nid, raw_val in rows:
-                nid_int = int(nid)
-                if order_by == "id":
-                    sort_vals[nid_int] = nid_int
-                elif order_by == "create_time":
-                    sort_vals[nid_int] = datetime_to_us(raw_val) if raw_val is not None else None
-                else:
-                    sort_vals[nid_int] = raw_val
-
-        def _cmp_ids(a: int, b: int) -> int:
-            return _compare_field_tie(
-                sort_vals[a],
-                a,
-                sort_vals[b],
-                b,
-                descending=descending,
-            )
-
-        existing = [nid for nid in unique_ids if nid in sort_vals]
-        existing.sort(key=functools.cmp_to_key(_cmp_ids))
-        return existing
 
     def sort_selection_keys(
         self,
@@ -784,7 +274,6 @@ class SQLAlchemyNovelReadRepository:
         if len(rust_novels) == len(unique_nids) and len(rust_series) == len(unique_sids):
             return eng.sort_keys(unique_nids, unique_sids, order_by=order_by, descending=descending)
 
-        # Fallback merge for items not indexed as top-level docs (e.g., chapters of a folded series)
         sort_vals: dict[tuple[bool, int], tuple[Any, int]] = {}
         for rec in rust_novels:
             sort_vals[(False, int(rec.id))] = (_slim_sort_value(rec, order_by), int(rec.id))
@@ -801,9 +290,10 @@ class SQLAlchemyNovelReadRepository:
                 "text": models.Novel.char_count,
                 "create_time": models.Novel.create_time,
             }
-            col = cols[order_by]
             rows = self.session.execute(
-                select(models.Novel.id, col).where(models.Novel.id == any_(cast(Any, missing_nids)))
+                select(models.Novel.id, cols[order_by]).where(
+                    models.Novel.id == any_(cast(Any, missing_nids))
+                )
             ).all()
             for nid, raw_val in rows:
                 nid_int = int(nid)
@@ -816,9 +306,8 @@ class SQLAlchemyNovelReadRepository:
                 sort_vals[(False, nid_int)] = (val, nid_int)
 
         missing_sids = [sid for sid in unique_sids if (True, sid) not in sort_vals]
-        for sid in missing_sids:
-            card = self.get_folded_series_card(sid)
-            if card is not None:
+        if missing_sids:
+            for sid, card in self.get_folded_series_cards_by_ids(missing_sids).items():
                 if order_by == "create_time":
                     val = datetime_to_us(card.create_time) if card.create_time is not None else None
                 else:
@@ -838,20 +327,18 @@ class SQLAlchemyNovelReadRepository:
         keys.sort(key=functools.cmp_to_key(_cmp_keys))
         return keys
 
-    def _query_series_chapters_pg(
+    def _build_series_chapter_stmt(
         self,
         spec: QuerySpec,
         series_id: int,
+        parsed: _ParsedConditions,
+        base_stmt: Any,
         *,
         only_blocked: bool = False,
         restrict_ids: list[int] | None = None,
-    ) -> list[NovelBase]:
-        """Return filtered individual chapter cards for *series_id* via minimal PG SQL.
-
-        Tag and blocked-tag matching uses PostgreSQL ``LOWER()`` so case-insensitive
-        semantics strictly match the in-process Rust engine.
-        """
-        tags, kw_segments, int_filters, str_filters, only_fav, only_sf = self._parse_spec_conditions(spec)
+    ) -> tuple[Any, list[str]] | None:
+        """Apply explicit-series PG chapter filters onto *base_stmt*; return ``None`` when trivially empty."""
+        tags, kw_segments, int_filters, str_filters, only_fav, only_sf = parsed
 
         setting_row = self.session.execute(
             select(models.Setting.value).where(models.Setting.key == EXCLUDE_BLOCKED_SETTING_KEY)
@@ -872,12 +359,12 @@ class SQLAlchemyNovelReadRepository:
         )
 
         if only_blocked and (not exclude_active or not blocked_lower):
-            return []
+            return None
 
-        stmt = _novel_with_names_select().where(models.Novel.series_id == series_id)
+        stmt = base_stmt.where(models.Novel.series_id == series_id)
         if restrict_ids is not None:
             if not restrict_ids:
-                return []
+                return None
             stmt = stmt.where(models.Novel.id == any_(cast(Any, list(restrict_ids))))
         if spec.exclude_ids:
             stmt = stmt.where(~(models.Novel.id == any_(cast(Any, list(spec.exclude_ids)))))
@@ -902,11 +389,11 @@ class SQLAlchemyNovelReadRepository:
         for field_name, val in int_filters:
             if field_name == "has_epub":
                 if val not in (0, 1):
-                    return []
+                    return None
                 stmt = stmt.where(models.Novel.has_epub.is_(val == 1))
             elif field_name == "series_id":
                 if val != series_id:
-                    return []
+                    return None
             else:
                 stmt = stmt.where(int_col_map[field_name] == val)
 
@@ -932,27 +419,118 @@ class SQLAlchemyNovelReadRepository:
             elif exclude_active:
                 stmt = stmt.where(~has_blocked_expr)
 
-        rows = self.session.execute(stmt).all()
         low_segments = [_ascii_lower(seg) for seg in dict.fromkeys(kw_segments) if seg]
+        return stmt, low_segments
+
+    def _query_series_chapters_pg(
+        self,
+        spec: QuerySpec,
+        series_id: int,
+        *,
+        parsed: _ParsedConditions | None = None,
+        only_blocked: bool = False,
+        restrict_ids: list[int] | None = None,
+    ) -> list[NovelBase]:
+        """Return filtered individual chapter cards for *series_id* via PostgreSQL."""
+        effective_parsed = parsed if parsed is not None else self._parse_spec_conditions(spec)
+        built = self._build_series_chapter_stmt(
+            spec,
+            series_id,
+            effective_parsed,
+            _novel_with_names_select(),
+            only_blocked=only_blocked,
+            restrict_ids=restrict_ids,
+        )
+        if built is None:
+            return []
+        stmt, low_segments = built
+        rows = self.session.execute(stmt).all()
         matched: list[NovelBase] = []
         for obj, author_name, series_name, is_sf in rows:
-            card = _novel_base_from_orm(
-                obj,
-                author_name=author_name,
-                series_name=series_name,
-                is_special_follow=bool(is_sf),
+            if not _row_matches_keywords(obj.title, author_name, series_name, obj.tags, low_segments):
+                continue
+            matched.append(
+                _novel_base_from_orm(
+                    obj,
+                    author_name=author_name,
+                    series_name=series_name,
+                    is_special_follow=bool(is_sf),
+                )
             )
-            if low_segments:
-                fields = [
-                    _ascii_lower(card.title),
-                    _ascii_lower(card.author_name or ""),
-                    _ascii_lower(card.series_name or ""),
-                    *(_ascii_lower(t) for t in card.tags),
-                ]
-                if not all(any(seg in f for f in fields) for seg in low_segments):
-                    continue
-            matched.append(card)
         return matched
+
+    def _count_series_chapters_pg(
+        self,
+        spec: QuerySpec,
+        series_id: int,
+        parsed: _ParsedConditions,
+    ) -> NovelCount:
+        """Count matching chapters for *series_id* without hydrating ``NovelBase`` cards."""
+        _, kw_segments, _, _, _, _ = parsed
+        has_kw = any(kw_segments)
+        base_stmt = (
+            _series_chapter_base_select(
+                models.Novel.title,
+                models.Author.author_name,
+                models.Series.series_name,
+                models.Novel.tags,
+            )
+            if has_kw
+            else _series_chapter_base_select(models.Novel.id)
+        )
+        built = self._build_series_chapter_stmt(spec, series_id, parsed, base_stmt)
+        if built is None:
+            return NovelCount(0, truncated=False)
+        stmt, low_segments = built
+        if not low_segments:
+            subq = stmt.limit(COUNT_CAP + 1).subquery()
+            total = int(self.session.execute(select(func.count()).select_from(subq)).scalar() or 0)
+            return NovelCount(min(total, COUNT_CAP), truncated=total > COUNT_CAP)
+        total = 0
+        for title, author_name, series_name, tags in self.session.execute(stmt):
+            if _row_matches_keywords(title, author_name, series_name, tags, low_segments):
+                total += 1
+                if total > COUNT_CAP:
+                    return NovelCount(COUNT_CAP, truncated=True)
+        return NovelCount(total, truncated=False)
+
+    def _has_series_chapter_pg(
+        self,
+        spec: QuerySpec,
+        series_id: int,
+        parsed: _ParsedConditions,
+        *,
+        only_blocked: bool = False,
+    ) -> bool:
+        """Check whether at least one chapter matches *spec* without hydrating ``NovelBase`` cards."""
+        _, kw_segments, _, _, _, _ = parsed
+        has_kw = any(kw_segments)
+        base_stmt = (
+            _series_chapter_base_select(
+                models.Novel.title,
+                models.Author.author_name,
+                models.Series.series_name,
+                models.Novel.tags,
+            )
+            if has_kw
+            else _series_chapter_base_select(models.Novel.id)
+        )
+        built = self._build_series_chapter_stmt(
+            spec,
+            series_id,
+            parsed,
+            base_stmt,
+            only_blocked=only_blocked,
+        )
+        if built is None:
+            return False
+        stmt, low_segments = built
+        if not low_segments:
+            return self.session.execute(stmt.limit(1)).first() is not None
+        return any(
+            _row_matches_keywords(title, author_name, series_name, tags, low_segments)
+            for title, author_name, series_name, tags in self.session.execute(stmt)
+        )
 
     def _paginate_series_chapters(
         self,
@@ -963,22 +541,14 @@ class SQLAlchemyNovelReadRepository:
         descending = spec.order_direction.upper() == "DESC"
         cursor = spec.cursor
 
-        if cursor is not None:
-            if not isinstance(cursor, dict):
-                raise ValidationError("Invalid cursor format")
-            if "id" not in cursor:
-                raise ValidationError("Cursor missing 'id'")
-            cursor_id = _parse_query_int(cursor["id"], "cursor.id")
-        else:
-            cursor_id = None
+        cursor_id = self._validate_cursor_id(cursor)
 
         if order_by == "random":
             if cursor is not None and cursor_id is not None:
-                if "seed" not in cursor or "h" not in cursor:
-                    raise ValidationError("Cursor missing 'seed'/'h' for random ordering")
+                seed_hex, h_hex = self._validate_random_cursor(cursor)
                 try:
-                    seed = int(str(cursor["seed"]), 16)
-                    cursor_pair: tuple[int, int] | None = (int(str(cursor["h"]), 16), cursor_id)
+                    seed = int(seed_hex, 16)
+                    cursor_pair: tuple[int, int] | None = (int(h_hex, 16), cursor_id)
                 except ValueError as exc:
                     raise ValidationError("Invalid random cursor hex") from exc
             else:
@@ -1041,19 +611,11 @@ class SQLAlchemyNovelReadRepository:
             return getattr(c, order_by, None)
 
         def _cmp_cards(a: NovelBase, b: NovelBase) -> int:
-            return _compare_field_tie(
-                _field_val(a),
-                a.id,
-                _field_val(b),
-                b.id,
-                descending=descending,
-            )
+            return _compare_field_tie(_field_val(a), a.id, _field_val(b), b.id, descending=descending)
 
         ordered = sorted(matched, key=functools.cmp_to_key(_cmp_cards))
         if cursor_id is not None and cursor is not None:
-            if order_by not in cursor:
-                raise ValidationError(f"Cursor missing '{order_by}'")
-            raw_val = _parse_cursor_val(order_by, cursor[order_by])
+            raw_val = self._validate_field_cursor_val(cursor, order_by)
             cval = (
                 (datetime_to_us(raw_val) if raw_val is not None else None)
                 if order_by == "create_time"
@@ -1078,13 +640,19 @@ class SQLAlchemyNovelReadRepository:
             raise ValidationError(f"Invalid order_by field: {spec.order_by}")
         self._validate_order_direction(spec.order_direction)
 
-        explicit_sid = self._extract_explicit_series_id(spec)
+        parsed = self._parse_spec_conditions(spec)
+        explicit_sid = self._extract_explicit_series_id(parsed)
         if explicit_sid is not None:
-            matched = self._query_series_chapters_pg(spec, explicit_sid, only_blocked=only_blocked)
+            matched = self._query_series_chapters_pg(
+                spec,
+                explicit_sid,
+                parsed=parsed,
+                only_blocked=only_blocked,
+            )
             return self._paginate_series_chapters(matched, spec)
 
         eng = self._require_engine()
-        query = self._compile_engine_query(spec, count_blocked=only_blocked)
+        query = self._compile_engine_query(spec, parsed=parsed, count_blocked=only_blocked)
         order_by = spec.order_by or "id"
         parsed_cursor = self._compile_engine_cursor(spec.cursor, order_by)
         descending = spec.order_direction.upper() == "DESC"
@@ -1102,62 +670,37 @@ class SQLAlchemyNovelReadRepository:
                 cursor_out = page.random_cursor
             else:
                 last = novels[-1]
-                cursor_out = {
-                    "id": last.id,
-                    order_by: getattr(last, order_by, None),
-                }
+                cursor_out = {"id": last.id, order_by: getattr(last, order_by, None)}
         return {"novels": novels, "cursor": cursor_out}
 
     def count_novels(self, spec: QuerySpec) -> NovelCount:
-        """Count VISIBLE novels matching *spec* (bounded)."""
+        """Count visible novels matching *spec* (bounded by ``COUNT_CAP``)."""
         self._validate_order_direction(spec.order_direction)
-        explicit_sid = self._extract_explicit_series_id(spec)
+        parsed = self._parse_spec_conditions(spec)
+        explicit_sid = self._extract_explicit_series_id(parsed)
         if explicit_sid is not None:
-            total = len(self._query_series_chapters_pg(spec, explicit_sid))
-            return NovelCount(min(total, COUNT_CAP), truncated=total > COUNT_CAP)
+            return self._count_series_chapters_pg(spec, explicit_sid, parsed)
         eng = self._require_engine()
-        res = eng.count_novels(self._compile_engine_query(spec), cap=COUNT_CAP)
+        res = eng.count_novels(self._compile_engine_query(spec, parsed=parsed), cap=COUNT_CAP)
         return NovelCount(res.count, truncated=res.truncated)
 
     def has_excluded_novels(self, spec: QuerySpec) -> bool:
         """Whether any novel matching *spec* carries blocked tags."""
-        explicit_sid = self._extract_explicit_series_id(spec)
+        parsed = self._parse_spec_conditions(spec)
+        explicit_sid = self._extract_explicit_series_id(parsed)
         if explicit_sid is not None:
-            return bool(self._query_series_chapters_pg(spec, explicit_sid, only_blocked=True))
+            return self._has_series_chapter_pg(spec, explicit_sid, parsed, only_blocked=True)
         eng = self._require_engine()
-        return eng.has_match(self._compile_engine_query(spec, count_blocked=True))
-
-    def list_matching_ids(self, spec: QuerySpec) -> list[int]:
-        """Return every VISIBLE novel ID matching *spec*, unpaginated."""
-        explicit_sid = self._extract_explicit_series_id(spec)
-        if explicit_sid is not None:
-            return sorted(c.id for c in self._query_series_chapters_pg(spec, explicit_sid))
-        eng = self._require_engine()
-        return eng.list_matching_ids(self._compile_engine_query(spec))
+        return eng.has_match(self._compile_engine_query(spec, parsed=parsed, count_blocked=True))
 
     def list_matching_keys(self, spec: QuerySpec) -> tuple[list[int], list[int]]:
         """Return visible ``(novel_ids, series_ids)`` matching *spec*, unpaginated."""
-        explicit_sid = self._extract_explicit_series_id(spec)
+        parsed = self._parse_spec_conditions(spec)
+        explicit_sid = self._extract_explicit_series_id(parsed)
         if explicit_sid is not None:
-            return sorted(c.id for c in self._query_series_chapters_pg(spec, explicit_sid)), []
+            return sorted(c.id for c in self._query_series_chapters_pg(spec, explicit_sid, parsed=parsed)), []
         eng = self._require_engine()
-        return eng.list_matching_keys(self._compile_engine_query(spec))
-
-    def filter_ids_in_scope(
-        self,
-        novel_ids: list[int],
-        spec: QuerySpec,
-    ) -> list[int]:
-        """Return the subset of *novel_ids* matching *spec*."""
-        if not novel_ids:
-            return []
-        explicit_sid = self._extract_explicit_series_id(spec)
-        if explicit_sid is not None:
-            return sorted(
-                c.id for c in self._query_series_chapters_pg(spec, explicit_sid, restrict_ids=novel_ids)
-            )
-        eng = self._require_engine()
-        return eng.list_matching_ids(self._compile_engine_query(spec, restrict_ids=novel_ids))
+        return eng.list_matching_keys(self._compile_engine_query(spec, parsed=parsed))
 
     def filter_keys_in_scope(
         self,
@@ -1168,7 +711,8 @@ class SQLAlchemyNovelReadRepository:
         """Intersect explicit ``(novel_ids, series_ids)`` with *spec*."""
         if not novel_ids and not series_ids:
             return [], []
-        explicit_sid = self._extract_explicit_series_id(spec)
+        parsed = self._parse_spec_conditions(spec)
+        explicit_sid = self._extract_explicit_series_id(parsed)
         if explicit_sid is not None:
             matched_novels = (
                 sorted(
@@ -1176,6 +720,7 @@ class SQLAlchemyNovelReadRepository:
                     for c in self._query_series_chapters_pg(
                         spec,
                         explicit_sid,
+                        parsed=parsed,
                         restrict_ids=list(novel_ids),
                     )
                 )
@@ -1184,21 +729,7 @@ class SQLAlchemyNovelReadRepository:
             )
             return matched_novels, []
         eng = self._require_engine()
-        return eng.filter_matching_keys(novel_ids, series_ids, self._compile_engine_query(spec))
-
-    def list_novel_ids_by_series(self, series_ids: Sequence[int]) -> list[int]:
-        """Return every novel ID belonging to any series in *series_ids*."""
-        unique_sids = sorted({int(sid) for sid in series_ids})
-        if not unique_sids:
-            return []
-        rows = (
-            self.session.execute(
-                select(models.Novel.id).where(models.Novel.series_id == any_(cast(Any, unique_sids)))
-            )
-            .scalars()
-            .all()
-        )
-        return sorted(int(nid) for nid in rows)
+        return eng.filter_matching_keys(novel_ids, series_ids, self._compile_engine_query(spec, parsed=parsed))
 
     def get_novel_cards_by_ids(self, novel_ids: list[int]) -> list[NovelBase]:
         """Return card-projection novel models for the given IDs, in caller order."""
@@ -1249,11 +780,9 @@ class SQLAlchemyNovelReadRepository:
             for rec in eng.get_series_rows_by_ids(unique_sids):
                 if rec.series_id is not None:
                     series_by_id[int(rec.series_id)] = _novel_from_record(rec)
-            for sid in unique_sids:
-                if sid not in series_by_id:
-                    folded_card = self.get_folded_series_card(sid)
-                    if folded_card is not None:
-                        series_by_id[sid] = folded_card
+            missing_sids = [sid for sid in unique_sids if sid not in series_by_id]
+            if missing_sids:
+                series_by_id.update(self.get_folded_series_cards_by_ids(missing_sids))
 
         if items is not None:
             out: list[NovelBase] = []
@@ -1268,256 +797,10 @@ class SQLAlchemyNovelReadRepository:
         out.extend(novels_by_id[nid] for nid in req_nids if nid in novels_by_id)
         return out
 
-    def get_series_chapters(self, series_id: int) -> list[StoredNovel]:
-        """Return all chapters of *series_id* ordered by chapter index then ID."""
-        rows = self.session.execute(
-            _novel_with_names_select()
-            .where(models.Novel.series_id == series_id)
-            .order_by(
-                models.Novel.series_index.asc().nulls_last(),
-                models.Novel.id.asc(),
-            )
-        ).all()
-        return [
-            _novel_from_orm(
-                obj,
-                author_name=author_name,
-                series_name=series_name,
-                is_special_follow=bool(is_sf),
-            )
-            for obj, author_name, series_name, is_sf in rows
-        ]
 
-    def get_series_book_bundle(self, series_id: int) -> tuple[dict[str, Any] | None, list[StoredNovel]]:
-        """Return ``(series_meta, ordered_chapters)`` for *series_id*."""
-        srow = self.session.execute(
-            select(models.Series, models.Author.author_name)
-            .outerjoin(models.Author, models.Author.author_id == models.Series.author_id)
-            .where(models.Series.series_id == series_id)
-        ).one_or_none()
-        series_meta: dict[str, Any] | None = None
-        if srow is not None:
-            s_obj, author_name = srow
-            series_meta = {
-                "series_id": int(s_obj.series_id),
-                "series_name": s_obj.series_name,
-                "source": str(s_obj.source),
-                "source_key": str(s_obj.source_key) if s_obj.source_key else None,
-                "author_id": int(s_obj.author_id) if s_obj.author_id is not None else None,
-                "author_name": author_name,
-            }
-        chapters = self.get_series_chapters(series_id)
-        return series_meta, chapters
-
-    def get_series_book_bundles(
-        self,
-        series_ids: Sequence[int],
-    ) -> dict[int, tuple[dict[str, Any] | None, list[StoredNovel]]]:
-        """Batch-fetch ``{series_id: (series_meta, ordered_chapters)}`` in 2 queries (no N+1)."""
-        unique_sids = list(dict.fromkeys(int(sid) for sid in series_ids))
-        if not unique_sids:
-            return {}
-
-        srows = self.session.execute(
-            select(models.Series, models.Author.author_name)
-            .outerjoin(models.Author, models.Author.author_id == models.Series.author_id)
-            .where(models.Series.series_id == any_(cast(Any, unique_sids)))
-        ).all()
-        meta_by_sid: dict[int, dict[str, Any]] = {}
-        for s_obj, author_name in srows:
-            sid = int(s_obj.series_id)
-            meta_by_sid[sid] = {
-                "series_id": sid,
-                "series_name": s_obj.series_name,
-                "source": str(s_obj.source),
-                "source_key": str(s_obj.source_key) if s_obj.source_key else None,
-                "author_id": int(s_obj.author_id) if s_obj.author_id is not None else None,
-                "author_name": author_name,
-            }
-
-        crows = self.session.execute(
-            _novel_with_names_select()
-            .where(models.Novel.series_id == any_(cast(Any, unique_sids)))
-            .order_by(
-                models.Novel.series_id.asc(),
-                models.Novel.series_index.asc().nulls_last(),
-                models.Novel.id.asc(),
-            )
-        ).all()
-        chapters_by_sid: dict[int, list[StoredNovel]] = {sid: [] for sid in unique_sids}
-        for obj, author_name, series_name, is_sf in crows:
-            if obj.series_id is not None:
-                chapters_by_sid.setdefault(int(obj.series_id), []).append(
-                    _novel_from_orm(
-                        obj,
-                        author_name=author_name,
-                        series_name=series_name,
-                        is_special_follow=bool(is_sf),
-                    )
-                )
-
-        return {sid: (meta_by_sid.get(sid), chapters_by_sid.get(sid, [])) for sid in unique_sids}
-
-    def get_series_sources(self, series_ids: Iterable[int]) -> dict[int, str]:
-        """Return ``{series_id: source}`` for each existing series in *series_ids*."""
-        unique_sids = sorted({int(sid) for sid in series_ids})
-        if not unique_sids:
-            return {}
-        rows = self.session.execute(
-            select(models.Series.series_id, models.Series.source).where(
-                models.Series.series_id == any_(cast(Any, unique_sids))
-            )
-        ).all()
-        return {int(sid): str(src) for sid, src in rows}
-
-    def get_folded_series_card(self, series_id: int) -> NovelBase | None:
-        """Return the folded ``NovelBase`` card for *series_id* directly from PostgreSQL."""
-        srow = self.session.execute(
-            select(
-                models.Series.series_name,
-                models.Series.author_id,
-                models.Author.author_name,
-                func.coalesce(models.Author.is_special_follow, False),
-                models.Series.source_key,
-            )
-            .select_from(models.Series)
-            .outerjoin(models.Author, models.Author.author_id == models.Series.author_id)
-            .where(models.Series.series_id == series_id)
-        ).one_or_none()
-
-        rows = self.session.execute(
-            select(
-                models.Novel.id,
-                models.Novel.title,
-                models.Novel.author_id,
-                models.Author.author_name,
-                models.Novel.series_id,
-                models.Series.series_name,
-                models.Novel.series_index,
-                models.Novel.char_count,
-                models.Novel.likes,
-                models.Novel.views,
-                models.Novel.has_epub,
-                models.Novel.file_missing,
-                models.Novel.create_time,
-                models.Novel.source,
-                models.Novel.source_key,
-                models.Novel.is_favourite,
-                func.coalesce(models.Author.is_special_follow, False),
-                models.Novel.tags,
-            )
-            .select_from(models.Novel)
-            .outerjoin(models.Author, models.Author.author_id == models.Novel.author_id)
-            .outerjoin(models.Series, models.Series.series_id == models.Novel.series_id)
-            .where(models.Novel.series_id == series_id)
-            .order_by(models.Novel.id)
-        ).all()
-        if not rows:
-            return None
-
-        chapter_records = [
-            SlimNovelRecord(
-                id=int(r[0]),
-                title=r[1],
-                author_id=r[2],
-                author_name=r[3],
-                series_id=r[4],
-                series_name=r[5],
-                series_index=r[6],
-                text=int(r[7]),
-                like=int(r[8]),
-                view=int(r[9]),
-                has_epub=bool(r[10]),
-                file_missing=bool(r[11]),
-                create_time_us=int(datetime_to_us(r[12]) or 0),
-                source=str(r[13]),
-                source_key=str(r[14] or ""),
-                is_favourite=bool(r[15]),
-                is_special_follow=bool(r[16]),
-                tags=list(r[17]) if r[17] else [],
-                chapter_count=1,
-                is_series=False,
-            )
-            for r in rows
-        ]
-        folded = fold_series_rows(
-            series_id,
-            chapter_records,
-            series_name=srow[0] if srow is not None else None,
-            series_author_id=srow[1] if srow is not None else None,
-            series_author_name=srow[2] if srow is not None else None,
-            series_author_sf=bool(srow[3]) if srow is not None else None,
-            series_source_key=str(srow[4]) if srow is not None and srow[4] else None,
-        )
-        return _novel_from_record(folded)
-
-    def get_novels_by_ids(self, novel_ids: list[int]) -> list[StoredNovel]:
-        """Return stored novel projections for the given IDs, in the given order."""
-        if not novel_ids:
-            return []
-        rows = self.session.execute(_novel_with_names_select().where(models.Novel.id.in_(novel_ids))).all()
-        novels = [
-            _novel_from_orm(
-                obj,
-                author_name=author_name,
-                series_name=series_name,
-                is_special_follow=bool(is_sf),
-            )
-            for obj, author_name, series_name, is_sf in rows
-        ]
-        by_id = {n.id: n for n in novels}
-        return [by_id[nid] for nid in novel_ids if nid in by_id]
-
-    def get_latest_novel_by_ids(self, novel_ids: list[int]) -> StoredNovel | None:
-        """Return the highest-ID stored novel among *novel_ids*."""
-        if not novel_ids:
-            return None
-        row = self.session.execute(
-            _novel_with_names_select()
-            .where(models.Novel.id.in_(novel_ids))
-            .order_by(models.Novel.id.desc())
-            .limit(1)
-        ).one_or_none()
-        if row is None:
-            return None
-        obj, author_name, series_name, is_sf = row
-        return _novel_from_orm(
-            obj,
-            author_name=author_name,
-            series_name=series_name,
-            is_special_follow=bool(is_sf),
-        )
-
-    @staticmethod
-    def _validate_order_direction(order_direction: str) -> None:
-        if order_direction.upper() not in ("ASC", "DESC"):
-            raise ValidationError(f"Invalid order_direction: {order_direction} (expected ASC/DESC)")
-
-    def list_all_ids(self) -> set[int]:
-        """Return every novel ID currently stored in PostgreSQL."""
-        rows = self.session.execute(select(models.Novel.id)).scalars().all()
-        return {int(nid) for nid in rows}
-
-    def list_all_id_paths(self) -> list[tuple[int, str | None]]:
-        """Return ``(id, path)`` for every novel currently stored in PostgreSQL."""
-        rows = self.session.execute(select(models.Novel.id, models.Novel.path)).all()
-        return [(int(nid), path) for nid, path in rows]
-
-    def iter_epub_sweep_page(
-        self, after_id: int | None, limit: int
-    ) -> list[tuple[int, str | None, bool, bool]]:
-        """Return one keyset page of ``(id, path, has_epub, file_missing)`` ordered by ``id``."""
-        stmt = select(
-            models.Novel.id,
-            models.Novel.path,
-            models.Novel.has_epub,
-            models.Novel.file_missing,
-        )
-        if after_id is not None:
-            stmt = stmt.where(models.Novel.id > after_id)
-        return [
-            (int(nid), path, bool(has_e), bool(missing))
-            for nid, path, has_e, missing in self.session.execute(
-                stmt.order_by(models.Novel.id).limit(limit)
-            ).fetchall()
-        ]
+__all__ = [
+    "COUNT_CAP",
+    "NovelCount",
+    "SQLAlchemyNovelReadRepository",
+    "StoredNovel",
+]

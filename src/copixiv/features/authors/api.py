@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated
 
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict, Field
 
-from copixiv.core.draft import safe_get
 from copixiv.core.exceptions import NotFoundError, ValidationError
 from copixiv.core.models import SOURCE_LOCAL, SOURCE_PIXIV
-from copixiv.db.tx import read_transaction, run_write_transaction, run_write_transaction_sync
-from copixiv.deps import PixivClientDep, SourceServiceDep, UowDep
+from copixiv.core.sources import local_name_key
+from copixiv.db.tx import run_write_transaction, run_write_transaction_sync
+from copixiv.deps import SourceRegistryDep, SourceServiceDep, UowDep
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
-from copixiv.features.authors.service import lookup_author_profile
 from copixiv.features.sources.entity_resolver import EntityResolver
+from copixiv.sources.pixiv import PixivSourcePlugin
 
 
 class AuthorSearchItem(BaseModel):
@@ -41,15 +41,6 @@ class AuthorImportPixivRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     pixiv_uid: int = Field(gt=0)
-
-
-class AuthorLookupResponse(BaseModel):
-    """Author ID preview (``GET /api/novels/author/{author_id}``)."""
-
-    author_id: int
-    author_name: str | None = None
-    source: Literal["local", "pixiv", "unknown"] = "unknown"
-    novel_count: int = 0
 
 
 router = APIRouter()
@@ -81,7 +72,7 @@ def create_local_author(body: AuthorCreateRequest, uow: UowDep):
 
     def _create(tx):
         resolver = EntityResolver(tx.session)
-        author_id = resolver.resolve_author(SOURCE_LOCAL, f"name:{name}", name=name)
+        author_id = resolver.resolve_author(SOURCE_LOCAL, local_name_key(name), name=name)
         item = SQLAlchemyAuthorRepository(tx.session).get_search_item(author_id)
         assert item is not None
         return item
@@ -93,7 +84,7 @@ def create_local_author(body: AuthorCreateRequest, uow: UowDep):
 async def import_pixiv_author(
     body: AuthorImportPixivRequest,
     uow: UowDep,
-    client: PixivClientDep,
+    source_registry: SourceRegistryDep,
     source_service: SourceServiceDep,
 ):
     """Explicitly import a Pixiv author by Pixiv UID into the local ``author`` table."""
@@ -103,14 +94,17 @@ async def import_pixiv_author(
     if not source_service.is_enabled(SOURCE_PIXIV):
         raise ValidationError("Pixiv 书源未启用，无法导入 Pixiv 作者")
 
+    plugin = source_service.registry.get(SOURCE_PIXIV) or source_registry.get(SOURCE_PIXIV)
+    if not isinstance(plugin, PixivSourcePlugin):
+        raise ValidationError("Pixiv 书源未注册，无法导入 Pixiv 作者")
+
     try:
-        detail = await client.user_detail(uid)
+        name = await plugin.lookup_author(source_key)
+    except ValidationError:
+        raise
     except Exception as exc:
         raise ValidationError(f"无法从 Pixiv 拉取作者 {uid}: {exc}") from exc
 
-    user = safe_get(detail, "user") if detail else None
-    raw_name = safe_get(user, "name") if user else None
-    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
     if not name:
         raise NotFoundError(f"Pixiv 作者 {uid} 不存在或已失效")
 
@@ -129,26 +123,4 @@ def toggle_special_follow(author_id: int, uow: UowDep):
     run_write_transaction_sync(
         uow,
         lambda tx: SQLAlchemyAuthorRepository(tx.session).toggle_special_follow(author_id),
-    )
-
-
-@router.get("/{author_id}", response_model=AuthorLookupResponse)
-async def lookup_author(
-    author_id: int,
-    uow: UowDep,
-    client: PixivClientDep,
-    source_service: SourceServiceDep,
-):
-    """Author ID preview (read-only)."""
-    active_client = client if source_service.is_enabled(SOURCE_PIXIV) else None
-    profile = await lookup_author_profile(author_id, uow=uow, client=active_client)
-    novel_count = await read_transaction(
-        uow,
-        lambda tx: SQLAlchemyAuthorRepository(tx.session).count_novels_by_author(author_id),
-    )
-    return AuthorLookupResponse(
-        author_id=profile.author_id,
-        author_name=profile.author_name or None,
-        source=profile.source,
-        novel_count=novel_count,
     )

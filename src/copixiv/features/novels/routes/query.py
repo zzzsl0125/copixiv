@@ -96,12 +96,7 @@ def build_query_conditions(
         if parsed is not None:
             if not clean_source:
                 conditions.append(("source", parsed.source))
-            if parsed.kind == "chapter" and parsed.chapter_key:
-                skey = (
-                    f"{parsed.series_key}:{parsed.chapter_key}" if parsed.series_key else parsed.chapter_key
-                )
-            else:
-                skey = parsed.series_key
+            skey = parsed.source_key
             conditions.append(("source_key", skey))
             recordable.append(("source_key", skey))
         elif _BARE_EXTERNAL_ID_RE.fullmatch(clean_q):

@@ -7,14 +7,13 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import ColumnElement, case, func, or_, tuple_
+from sqlalchemy import case, func, or_, tuple_
 from sqlalchemy import delete as _delete
 from sqlalchemy import select as _select
 from sqlalchemy import update as _update
 from sqlalchemy.orm import Session
 
 from copixiv.core.exceptions import NotFoundError
-from copixiv.core.models import SOURCE_ESJ
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
 from copixiv.db.base import model_to_dict
@@ -48,19 +47,31 @@ class SQLAlchemyAuthorRepository:
             return None
         return model_to_dict(author)
 
-    def get_names_by_ids(self, author_ids: set[int]) -> dict[int, str]:
-        """Batch lookup: return ``{author_id: author_name}`` for ids whose
-        name is already known (non-NULL).  Authors with ``author_name IS NULL``
-        are silently omitted."""
-        if not author_ids:
+    def get_by_source_key(self, source: str, source_key: str) -> dict | None:
+        """Look up an author row strictly by ``(source, source_key)``."""
+        author = self.session.execute(
+            _select(models.Author).where(
+                models.Author.source == source,
+                models.Author.source_key == source_key,
+            )
+        ).scalar_one_or_none()
+        if author is None:
+            return None
+        return model_to_dict(author)
+
+    def get_names_by_source_keys(self, source: str, source_keys: set[str]) -> dict[str, str]:
+        """Batch lookup: return ``{source_key: author_name}`` for known non-NULL names."""
+        keys = {str(k) for k in source_keys if k}
+        if not keys:
             return {}
         rows = self.session.execute(
-            _select(models.Author.author_id, models.Author.author_name).where(
-                models.Author.author_id.in_(author_ids),
+            _select(models.Author.source_key, models.Author.author_name).where(
+                models.Author.source == source,
+                models.Author.source_key.in_(keys),
                 models.Author.author_name.isnot(None),
             )
         ).fetchall()
-        return {row.author_id: row.author_name for row in rows}
+        return {str(row.source_key): row.author_name for row in rows}
 
     def count_novels_by_author(self, author_id: int) -> int:
         """How many novels in the library currently point at *author_id*.
@@ -76,15 +87,22 @@ class SQLAlchemyAuthorRepository:
             ).scalar_one()
         )
 
-    def was_updated_today(
+    def was_updated_today_by_source_key(
         self,
-        author_id: int,
+        source: str,
+        source_key: str,
         *,
         cooldown_hours: int | None = None,
     ) -> bool:
+        """Check update cooldown strictly by ``(source, source_key)``."""
         if cooldown_hours is not None and cooldown_hours <= 0:
             return False
-        author = self.session.get(models.Author, author_id)
+        author = self.session.execute(
+            _select(models.Author).where(
+                models.Author.source == source,
+                models.Author.source_key == source_key,
+            )
+        ).scalar_one_or_none()
         if author and author.last_update:
             window = (
                 timedelta(hours=cooldown_hours) if cooldown_hours is not None else _AUTHOR_UPDATE_COOLDOWN
@@ -219,6 +237,17 @@ class SQLAlchemyAuthorRepository:
         if owned_series_ids:
             engine_delta.record_series_dirty(self.session, owned_series_ids)
 
+    def update_author_name_by_source_key(self, source: str, source_key: str, name: str) -> None:
+        """Update ``author_name`` for ``(source, source_key)`` and mark linked rows dirty."""
+        aid = self.session.execute(
+            _select(models.Author.author_id).where(
+                models.Author.source == source,
+                models.Author.source_key == source_key,
+            )
+        ).scalar_one_or_none()
+        if aid is not None:
+            self.update_author_name(int(aid), name)
+
     def update_last_update(self, author_id: int) -> None:
         self.session.execute(
             _update(models.Author)
@@ -248,14 +277,13 @@ class SQLAlchemyAuthorRepository:
         )
 
         if novel_ids:
-            # failed_novel has no FK to novel; clear ledger rows explicitly.
-            failure_pred: ColumnElement[bool] = models.FailedNovel.novel_id.in_(novel_ids)
+            # failed_novel has no FK to novel; clear ledger rows by (source, source_key).
             if source_key_pairs:
-                failure_pred = or_(
-                    failure_pred,
-                    tuple_(models.FailedNovel.source, models.FailedNovel.source_key).in_(source_key_pairs),
+                self.session.execute(
+                    _delete(models.FailedNovel).where(
+                        tuple_(models.FailedNovel.source, models.FailedNovel.source_key).in_(source_key_pairs)
+                    )
                 )
-            self.session.execute(_delete(models.FailedNovel).where(failure_pred))
             self.session.execute(_delete(models.Novel).where(models.Novel.id.in_(novel_ids)))
             engine_delta.record_novel_deletes(self.session, novel_ids)
             self.session.flush()
@@ -373,10 +401,6 @@ class SQLAlchemyAuthorRepository:
                 book_keys.append(cleaned_key)
 
         return author_names, book_keys
-
-    def get_special_follow_esj_targets(self) -> tuple[list[str], list[str]]:
-        """Backward-compatible alias delegating to :meth:`get_special_follow_targets` for ESJ."""
-        return self.get_special_follow_targets(SOURCE_ESJ)
 
     def toggle_special_follow(self, author_id: int) -> None:
         result = self.session.execute(

@@ -27,13 +27,8 @@ _SWEEP_CHUNK = 4000
 _SWEEP_READ_PAGE = 20_000
 
 
-async def reconcile_epub_status(
-    uow: SqlUnitOfWork,
-    *,
-    source_registry=None,
-) -> TaskResult:
+async def reconcile_epub_status(uow: SqlUnitOfWork) -> TaskResult:
     """Synchronise ``(has_epub, file_missing)`` booleans with actual files on disk."""
-    del source_registry
     started = time.monotonic()
 
     async def _page(after_id: int | None) -> list[tuple[int, str | None, bool, bool]]:
@@ -63,7 +58,7 @@ async def reconcile_epub_status(
                 file_missing=file_missing,
             )
             if clear_failures:
-                FailedNovelRepository(uw.session).forget_many(set(ids))
+                FailedNovelRepository(uw.session).forget_for_novels(ids)
 
         await run_write_transaction(uow, _write)
 

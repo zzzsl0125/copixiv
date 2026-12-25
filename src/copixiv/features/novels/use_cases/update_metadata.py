@@ -1,46 +1,9 @@
-"""Use case: 编辑单本小说的元数据（卡片「编辑」按钮）。
+"""Single-novel metadata edit use case (``PATCH /api/novels/{novel_id}``).
 
-契约：``docs/NOVEL_EDIT_DESIGN.md`` §4（已拍板不做字段锁）/ §5（PATCH 语义与
-校验表）。三条拍板直接决定本模块的形态：
-
-* ``title`` / ``author_id`` / ``series_id`` **仅本地书**（``source='local'``）
-  可改（2026-09-22 起第三个也收掉）：三列都是**来源拥有的身份 / 权威值**，
-  pixiv 书提交 → 服务端**硬拒 400**——静默忽略更糟，前端会以为保存成功。
-  清单与 400 文案的唯一所有者在 ``field_policy.py``（同一份策略经
-  ``NovelBase.editable_fields`` 下发前端）；错配的修正入口是
-  ``POST /api/novels/{id}/sync``（``sync_novel.py``），不再靠手改。理由分两种：
-  ``title`` / ``series_id`` 会被来源刷新顶回去（``repo.py::_upsert_rows`` 的
-  ``update_fields_set``），放开编辑只是制造"改完又变回去"的假象——系列尤其明显：
-  ``series_id`` 是"非空者胜"不会被顶掉，可它的名字下一轮就变了，于是 id 指向新系列、
-  名字还是旧的；``author_id`` 则相反，它压根不会被来源顶掉，手改会永久地让
-  「作者是谁」与来源不符。
-* **作者与系列编辑的都是 id，不是名字**（2026-09-19 拍板）。上传的本地书
-  （``author_id`` / ``series_id`` 均为 NULL）因此才能真正挂到 pixiv 作者与系列名下：
-  作者页、系列页、``author_id:`` / ``series_id:`` 搜索全部按 id 工作，而
-  ``author_name`` / ``series_name`` 降级为**由 id 解析出来的显示名**
-  （本地表 → pixiv 兜底）。名字解析失败不算失败——id 是身份、名字是缓存：此时写
-  NULL（"待解析"），而名字待解析是**仓库认可的中间态**。会把它补回来的是
-  **再抓一次该作品 / 作者**或下一次「同步」；系列名则由 ``update_summary``
-  在下次抓到该系列时从小说行推导。
-* **解除关联（显式 null）时两者刻意不同**（2026-09-22 修）：作者保留显示名——它在
-  上传时来自文件名解析，有独立来源；系列连名字与章节号一起清——本地书的系列名只
-  可能由 id 解析而来（上传时是 NULL），留着它就是一串"点不动的系列名"，而名字本身
-  提交即 422，用户没有任何出口能清掉。见 :func:`_series_columns`。
-
-写路径纪律：只做**单行更新**（``SQLAlchemyNovelWriteRepository.update_metadata``），
-**绝不走 ``_upsert_rows``**——那是来源刷新的写路径，带"来源权威"白名单与
-"非空者胜"规则；混用会把用户编辑卷进来源语义（前置提交 b76e8cd 刚把两件事拆开）。
-
-可编辑集合 = ``field_policy.EDITABLE_FIELDS``（local：``title`` / ``author_id`` /
-``series_id`` / ``series_index`` / ``tags`` / ``create_time``；
-pixiv 只留 ``series_index`` / ``tags`` / ``create_time``）。
-``author_name`` / ``series_name`` 只作为 id 的派生物被写；``like`` / ``view`` /
-``text`` 是机器事实，只读展示；``source`` / ``source_key`` / ``path`` / ``id`` /
-``has_epub`` 提交即拒。
-
-``series_index`` 的口径是**正整数或空**（2026-09-22 统一）：``0`` 与 NULL 一样表示
-"没有章节号"，所以 0 提交即 400（detail 正好是 :data:`SERIES_INDEX_POSITIVE`），
-负数 / 非整数 / 布尔的既有拒绝保持不变。
+Invariants:
+- Pure local DB update via ``update_metadata`` (zero network calls).
+- Field editability is enforced exclusively by ``field_policy.py``.
+- ``series_index`` must be a positive integer or ``None``.
 """
 
 from __future__ import annotations
@@ -61,16 +24,13 @@ from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
 from copixiv.features.series.repo import SQLAlchemySeriesRepository
 from copixiv.features.tags.resolver import TagAliasResolver
 
-# 本地书的 ``author_name`` 在上传时永不为 NULL（LIBRARY_DESIGN.md §3.3）：解析
-# 不出写「未知作者」。它是**产品承诺**「每本书都有作者名可显示」的落点——这条
-# 承诺不外包给任何后台任务。解除作者关联时若名字仍是 NULL，会被补回本值
-# （见 :func:`_author_columns` 的守卫）。
+# 本地书在上传时若未解析出作者名则写入「未知作者」，保证每本书都有可显示的作者名。
 
 MAX_TITLE = 300
 MAX_TAGS = 50
 
 # 章节号的取值口径：正整数或空（0 = 无章节号，与 NULL 同义）。写侧由本模块执法
-# （0 提交即 400），读侧由命名模板执法（``core/services.py``：0 与 None 一样让
+# （0 提交即 400），读侧由命名模板执法（``core/naming.py``：0 与 None 一样让
 # token 消失）。``fix_series_index`` 按名册位置从 1 开始编号、不会写 0（仅补
 # 缺失章节号并顺带纠正同系列错值）；而且它默认禁用
 # （``scheduled_task.is_enabled`` 列默认 false）——别把它当兜底。
@@ -82,10 +42,8 @@ async def update_novel_metadata(
     changes: dict[str, Any],
     *,
     uow: SqlUnitOfWork,
-    client: Any = None,
 ) -> StoredNovel:
     """Update a single novel's editable metadata (pure local DB; zero network side effects)."""
-    del client
     if not changes:
         raise ValidationError("没有要更新的字段")
 
@@ -217,10 +175,10 @@ def _check_length(label: str, value: str, limit: int) -> None:
 def _series_index(raw: Any) -> int | None:
     """正整数或空（显式 null = 清空章节号）。
 
-    ``0`` 被当作"没有章节号"而不是"第 0 本"（2026-09-22 统一口径）：来源的
+    ``0`` 被当作"没有章节号"而不是"第 0 本"：来源的
     ``guess_series_order`` 在拿到 ``nextNovel.contentOrder == 1`` 时会算出 0，
     存进库里就是一个看起来像"第 0 本"的假值；命名模板同样把 0 与 None 一样
-    处理（``core/services.py``）。所以这一层明确拒绝 0，把歧义挡在写入侧。
+    处理（``core/naming.py``）。所以这一层明确拒绝 0，把歧义挡在写入侧。
     """
     if raw is None:
         return None

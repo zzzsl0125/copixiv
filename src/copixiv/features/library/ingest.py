@@ -1,9 +1,9 @@
-"""本地书籍入库管线 — 「我的上传」的写路径（docs/LIBRARY_DESIGN.md §4）。"""
+"""Local library upload ingestion pipeline (TXT and EPUB)."""
 
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -11,7 +11,9 @@ from typing import Literal
 from sqlalchemy import event
 
 from copixiv.core import naming as formats
-from copixiv.core.models import SOURCE_LOCAL, SOURCE_PIXIV, UNKNOWN_AUTHOR
+from copixiv.core.exceptions import ValidationError
+from copixiv.core.models import SOURCE_LOCAL, UNKNOWN_AUTHOR
+from copixiv.core.sources import local_name_key
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.library.repo import LocalLibraryRepository
 from copixiv.features.sources.entity_resolver import EntityResolver
@@ -168,7 +170,6 @@ def _handle_duplicate(
     preset_author_id: int | None,
     preset_author_name: str | None,
     root: Path,
-    ensure_preset_author: Callable[[], None],
     created_paths: list[Path],
 ) -> tuple[IngestResult, bool]:
     """已在库的那一条 → ``(结果, 这次是否真的写了预设作者)``."""
@@ -178,7 +179,6 @@ def _handle_duplicate(
     wrote_preset = False
     duplicate_author_name: str | None = None
     if preset_author_id is not None:
-        ensure_preset_author()
         wrote_preset = lib_repo.apply_preset_author(
             novel,
             preset_author_id,
@@ -214,7 +214,6 @@ def _create_row(
     preset_author_id: int | None,
     preset_author_name: str | None,
     root: Path,
-    ensure_preset_author: Callable[[], None],
     created_paths: list[Path],
     parse_filename_metadata: bool = True,
     default_unknown_author: str = UNKNOWN_AUTHOR,
@@ -232,7 +231,7 @@ def _create_row(
         if cleaned_author and cleaned_author != UNKNOWN_AUTHOR:
             author_id: int | None = EntityResolver(lib_repo.session).resolve_author(
                 SOURCE_LOCAL,
-                f"name:{cleaned_author.lower()}",
+                local_name_key(cleaned_author),
                 name=cleaned_author,
             )
             author_name: str | None = cleaned_author
@@ -262,9 +261,6 @@ def _create_row(
     created_paths.append(path)
     if epub_path is not None:
         created_paths.append(epub_path)
-
-    if preset_author_id is not None:
-        ensure_preset_author()
 
     lib_repo.insert_local_novel(
         novel_id=novel_id,
@@ -313,18 +309,14 @@ def ingest_uploads(
     results: list[IngestResult] = []
     created_paths: list[Path] = []
     prepared = False
-    preset_ensured = False
     preset_written = False
 
-    def _ensure_preset_author() -> None:
-        nonlocal preset_ensured
-        if not preset_ensured and preset_author_id is not None:
-            EntityResolver(session).ensure_author_id(
-                preset_author_id,
-                source=SOURCE_PIXIV,
-                name=preset_author_name,
-            )
-            preset_ensured = True
+    if preset_author_id is not None:
+        existing_author = SQLAlchemyAuthorRepository(session).get_by_id(preset_author_id)
+        if existing_author is None:
+            raise ValidationError("作者不存在，请先从搜索结果中选择或新建/导入")
+        if not preset_author_name:
+            preset_author_name = existing_author.get("author_name")
 
     for filename, data in files:
         name = clean_filename(filename)
@@ -351,7 +343,6 @@ def ingest_uploads(
                 preset_author_id=preset_author_id,
                 preset_author_name=preset_author_name,
                 root=root,
-                ensure_preset_author=_ensure_preset_author,
                 created_paths=created_paths,
             )
         else:
@@ -365,7 +356,6 @@ def ingest_uploads(
                 preset_author_id=preset_author_id,
                 preset_author_name=preset_author_name,
                 root=root,
-                ensure_preset_author=_ensure_preset_author,
                 created_paths=created_paths,
                 parse_filename_metadata=parse_filename_metadata,
                 default_unknown_author=default_unknown_author,

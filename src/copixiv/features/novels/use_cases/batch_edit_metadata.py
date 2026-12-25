@@ -1,54 +1,9 @@
-"""用例：批量编辑本地书的「作者」与「系列」—— 混合选择集上的 set-based 元数据写。
+"""Batch metadata edit use case for mixed selections (``author_id`` / ``series_id``).
 
-契约与拍板依据（与单本 ``PATCH /api/novels/{id}`` 逐条对照，差异都是**刻意**的）：
-
-**① 三态：模块级哨兵 ``_UNSET`` / 给值 / 显式 ``None``。** 与单本 PATCH 同一套
-思路（``NovelUpdateRequest.model_dump(exclude_unset=True)`` 区分"键不出现"与
-"显式 null"），只是批量这边调用点没有 Pydantic 可用，所以哨兵下沉到用例签名：
-``author_id=_UNSET`` 表示"这次不动作者"，``author_id=None`` 表示"解除关联"。
-两者的收尾语义与单本**完全一致**（见 :func:`execute` 与
-``update_metadata.py::_author_columns`` / ``_series_columns``）：
-
-* 给 id：写 ``author_id`` / ``series_id``，名字由 id **解析**出来一起写；
-* ``author_id = None``：只置 NULL，**显示名保留不动**，仅给
-  ``author_name IS NULL`` 的行补「未知作者」（LIBRARY_DESIGN.md §3.3
-  「每本书都有作者名可显示」在批量里的退化形态——单本是"读这一行的现值再分支"，
-  批量里没有那一行可读，于是条件搬进 WHERE）；
-* ``series_id = None``：``series_id`` / ``series_name`` / ``series_index``
-  三列一起清（本地书的系列名没有独立来源，留着就是用户清不掉的孤儿显示名）。
-
-**② pixiv 书不是错误，是跳过——这是与单本 PATCH 唯一且刻意的差异。** 单本 PATCH
-对 pixiv 书提交 ``author_id`` / ``series_id`` 是**硬拒 400**
-（``field_policy.rejection_reason``：静默忽略更糟，前端会以为保存成功）。批量这条
-规则必须换形态，理由只有一个：用户面对的是**混合**选择集。「全选匹配 +
-挂作者」如果整体 400，这个功能就完全不可用（书架上永远混着 pixiv 书）。改成
-"预先报数 + 跳过"之后，用户先看到「304 篇本地书将被修改、8 篇 pixiv 书跳过」
-再确认，**不存在**"以为成功其实没写"的静默——被跳过的数量是响应里的显式字段
-（``skipped``），与 400 一样是**可见**的；两者的差别只是"整批拒绝"还是"报数后
-继续"，而不是"说"与"不说"。
-
-**③ 计数契约。** ``matched`` = 调用方给的整个选择集（去重后的
-``novel_ids``），``applicable`` = 其中**本地书**的数量（走
-``filter_ids_by_source(..., {SOURCE_LOCAL})``，来源常量取自
-``copixiv.core.models``），``skipped = matched - applicable``，
-``affected`` = 本次真正被 UPDATE 改动的行数（预演恒为 0）。四个键**恒定存在**
-——HTTP 层不需要按模式分支取值。
-
-**④ 为什么不能直接复用 ``_author_columns`` / ``_series_columns``。** 那两个方法是
-**单行**语义：读一本书的现值（``novel.author_name``）、按它分支、拼出**一行**的列值
-再由 ``update_metadata`` 写一行。批量是"一个值写 N 行"，没有"这一行"可读，逐行复用
-就等于 N 次 ``get_by_id`` + N 次 ``setattr``（还各自打一次名字解析）——正是本功能
-要避免的形态。所以这里只借用它们的**规则**（``_author_id`` / ``_series_id`` 的
-校验与 400 文案、``UNKNOWN_AUTHOR`` 常量、名字解析函数），落库走
-``repo.update_metadata_many``：一条 set-based UPDATE，语句级触发器只跑一次。
-
-**⑤ 解析只做一次。** 同一个 id 写 N 本：``lookup_author_profile`` /
-``lookup_series_profile`` **各解析一次**（本地表优先、pixiv 兜底、永不抛），这正是
-批量相对单本省下来的 N-1 次解析。解析失败**不算失败**：id 是身份、名字是缓存，
-此时落 ``author_name = NULL``（"待解析"，仓库认可的中间态）。
-
-写路径纪律：与单本一致，**绝不走 ``_upsert_rows``**（那是来源刷新的写路径，带
-"来源权威"覆盖白名单与"非空者胜"规则，见 ``update_metadata.py`` 模块 docstring）。
+Invariants:
+- Three-state arguments: ``_UNSET`` (skip), positive ``int`` (set), ``None`` (clear).
+- Non-editable sources are skipped and counted in ``skipped`` rather than failing the batch.
+- Pure local DB set-based update via ``update_metadata_many`` (no network calls).
 """
 
 from __future__ import annotations
@@ -61,9 +16,9 @@ from copixiv.core.models import series_id as _series_id
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
-from copixiv.features.novels import field_policy
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.series.repo import SQLAlchemySeriesRepository
+from copixiv.sources import build_default_source_registry
 
 
 class _Unset:
@@ -96,14 +51,12 @@ async def batch_edit_metadata(
     eligible_ids: list[int],
     *,
     uow: SqlUnitOfWork,
-    client: Any = None,
     author_id: int | None | _Unset = _UNSET,
     series_id: int | None | _Unset = _UNSET,
     apply: bool = False,
     source_registry: Any | None = None,
 ) -> BatchMetadataCounts:
     """Batch-edit ``author_id`` / ``series_id`` on editable novels (pure local DB; zero network side effects)."""
-    del client
     if apply and author_id is _UNSET and series_id is _UNSET:
         raise ValidationError("没有要修改的字段")
     if not eligible_ids:
@@ -120,7 +73,7 @@ async def batch_edit_metadata(
     if not fields_to_check:
         fields_to_check = ["author_id", "series_id"]
 
-    registry = source_registry if source_registry is not None else field_policy._get_registry()
+    registry = source_registry if source_registry is not None else build_default_source_registry()
     editable_sources = {
         plugin.manifest.source
         for plugin in registry.all_plugins()

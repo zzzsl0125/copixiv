@@ -14,7 +14,6 @@ from pydantic import (
     field_validator,
 )
 
-from copixiv.core.models import SOURCE_PIXIV
 from copixiv.core.naming import FormatMode
 from copixiv.core.search import OrderBy, OrderDirection, SortableOrderBy
 from copixiv.features.novels import field_policy
@@ -40,13 +39,14 @@ class NovelBase(BaseModel):
     create_time: datetime | None = None
     has_epub: bool = False
     file_missing: bool = False
+    body_locked: bool = False
     tags: list[str] = []
     is_favourite: bool = False
     is_special_follow: bool = False
     series_id: int | None = None
     series_name: str | None = None
     series_index: int | None = None
-    source: str = SOURCE_PIXIV
+    source: str
     external_url: str | None = None
     can_sync: bool = False
     is_series: bool = False
