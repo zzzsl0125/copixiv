@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 from tests.factories import make_simple_epub
 
 from copixiv.core import naming as formats
@@ -88,9 +89,13 @@ def test_local_ingest_dedup_attaches_epub_and_updates_preset_author(
         nid = r1[0].novel_id
         assert nid is not None
 
-    # Re-upload identical body as EPUB + preset_author_id=900
+    # Re-upload identical body as EPUB + existing preset_author_id=900
     epub_same_body = make_simple_epub("Orig", "Auth", body)
     with uow.begin():
+        uow.session.add(
+            models.Author(author_id=900, source="esj", source_key="uid:900", author_name="预设作者")
+        )
+        uow.session.flush()
         r2 = ingest_uploads(
             uow.session,
             storage,
@@ -112,6 +117,16 @@ def test_local_ingest_dedup_attaches_epub_and_updates_preset_author(
         author = uow.session.get(models.Author, 900)
         assert author is not None
         assert author.author_name == "预设作者"
+        assert author.source == "esj"
+        assert (
+            uow.session.execute(
+                select(models.Author).where(
+                    models.Author.source == "pixiv",
+                    models.Author.source_key == "900",
+                )
+            ).scalar_one_or_none()
+            is None
+        )
 
 
 def test_setting_get_bool_respects_default_and_concurrent_next_local_id(
@@ -216,8 +231,8 @@ async def test_batch_export_packages_local_and_pixiv_novels(
     with uow.begin():
         uow.session.add(models.Author(author_id=1, author_name="A", source="pixiv", source_key="1"))
         uow.session.flush()
-        p1 = storage.save_novel_text(10_000_000, "PixivOld", "old body")
-        p2 = storage.save_novel_text(25_000_000, "PixivNew", "new body")
+        p1 = storage.save_novel_text(10_000_000, "PixivOld", "old body", source="pixiv")
+        p2 = storage.save_novel_text(25_000_000, "PixivNew", "new body", source="pixiv")
         p3 = storage.save_novel_text(30_000_000, "LocalLatest", "local body", source="local")
 
         now = datetime.now(UTC)

@@ -126,7 +126,7 @@ def test_browse_validation_helpers():
 
     assert validate_browse_order_by("random") == "random"
     assert validate_browse_order_by("like") == "like"
-    assert validate_browse_order_by("id") == "id"
+    assert validate_browse_order_by("create_time") == "create_time"
     assert validate_browse_order_by("  like  ") == "like"
 
     assert validate_browse_page_size(BROWSE_PAGE_SIZE_MIN) == BROWSE_PAGE_SIZE_MIN

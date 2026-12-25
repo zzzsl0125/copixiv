@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 from sqlalchemy import select
+from tests.factories import seed_novels
 
 from copixiv.core.draft import build_novel
 from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
-from copixiv.features.novels.ingest import persist_novels
 
 
 def test_delete_author_cleans_novels_failures_empty_series_and_recomputes_shared_series(
     uow: SqlUnitOfWork,
 ):
     with uow.begin():
-        persist_novels(
+        seed_novels(
             uow,
             [
                 # Author 10 owns Series 100 exclusively (200 shared with Author 20)
@@ -66,7 +66,6 @@ def test_delete_author_cleans_novels_failures_empty_series_and_recomputes_shared
             models.FailedNovel(
                 source="pixiv",
                 source_key="101",
-                novel_id=101,
                 error_message="404",
                 failed_times=1,
             )
@@ -84,7 +83,10 @@ def test_delete_author_cleans_novels_failures_empty_series_and_recomputes_shared
         assert uow.session.get(models.Novel, 102) is None
         assert (
             uow.session.execute(
-                select(models.FailedNovel).where(models.FailedNovel.novel_id == 101)
+                select(models.FailedNovel).where(
+                    models.FailedNovel.source == "pixiv",
+                    models.FailedNovel.source_key == "101",
+                )
             ).scalar_one_or_none()
             is None
         )

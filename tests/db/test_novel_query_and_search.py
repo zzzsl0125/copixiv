@@ -5,20 +5,20 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
+from tests.factories import seed_novels
 
 from copixiv.core.draft import build_novel
 from copixiv.core.exceptions import ValidationError
 from copixiv.core.search import QuerySpec
 from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
-from copixiv.features.novels.ingest import persist_novels
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 
 
 def _seed_search_corpus(uow: SqlUnitOfWork) -> None:
     now = datetime.now(UTC)
     with uow.begin():
-        persist_novels(
+        seed_novels(
             uow,
             [
                 build_novel(

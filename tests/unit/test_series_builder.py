@@ -124,8 +124,8 @@ def test_write_series_epub_packages_toc_cover_and_namespaced_images(tmp_path: Pa
         author_name="譯者A",
         source="esj",
         chapters=[
-            SeriesChapterSource(1, "第一章 啟程", 1, ch1_txt, epub_path=ch1_epub, has_epub=True),
-            SeriesChapterSource(2, "重逢", 2, ch2_txt, epub_path=ch2_epub, has_epub=True),
+            SeriesChapterSource(1, "第一章 啟程", 1, ch1_txt, epub_path=ch1_epub),
+            SeriesChapterSource(2, "重逢", 2, ch2_txt, epub_path=ch2_epub),
         ],
     )
     out_epub = tmp_path / "series.epub"

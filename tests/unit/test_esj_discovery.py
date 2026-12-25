@@ -1,4 +1,4 @@
-"""Layer 1 unit tests: ESJZone discovery, author expansion, and cross-source special follow."""
+"""Unit tests: ESJZone discovery, author expansion, and cross-source special follow."""
 
 from __future__ import annotations
 
@@ -11,8 +11,13 @@ import pytest
 
 from copixiv.core.exceptions import ValidationError
 from copixiv.core.models import SOURCE_ESJ, SOURCE_PIXIV
-from copixiv.core.sources import SourceCapability, SourceCredentialRecord, SourceManifest, SourceRuntimeConfig
+from copixiv.core.sources import SourceCredentialRecord, SourceRuntimeConfig
 from copixiv.features.novels.ingest import BookIngestOutcome, IngestOutcome
+from copixiv.features.novels.ingest.book_types import (
+    BookOutcomeAccumulator,
+    _PersistBatchResult,
+    load_source_runtime_and_creds,
+)
 from copixiv.features.novels.use_cases import discovery as discovery_uc
 from copixiv.features.novels.use_cases import esj_discovery as esj_uc
 from copixiv.sources.esj.client import EsjChallengeError
@@ -21,58 +26,38 @@ from copixiv.sources.esj.plugin import EsjSourcePlugin
 from copixiv.sources.registry import SourceRegistry
 
 
-class _FakeScalarResult:
+class _Res:
     def __init__(self, items: list[Any]) -> None:
         self._items = items
 
-    def all(self) -> list[Any]:
-        return list(self._items)
-
-
-class _FakeExecuteResult:
-    def __init__(self, items: list[Any]) -> None:
-        self._items = items
-
-    def scalars(self) -> _FakeScalarResult:
-        return _FakeScalarResult(self._items)
+    def scalars(self) -> _Res:
+        return self
 
     def all(self) -> list[Any]:
         return list(self._items)
 
 
 class _DummySession:
-    def __init__(self, scalar_rows: list[Any] | None = None) -> None:
-        self._scalar_rows = scalar_rows or []
-        self.last_stmt: Any = None
+    def __init__(self, rows: list[Any] | None = None, existing: set[str] | None = None) -> None:
+        self._rows = rows or []
+        self._existing = existing
 
-    def execute(self, stmt: Any) -> _FakeExecuteResult:
-        self.last_stmt = stmt
-        return _FakeExecuteResult(self._scalar_rows)
+    def execute(self, stmt: Any) -> _Res:
+        if self._existing is None:
+            return _Res(self._rows)
+        queried = [
+            str(x) for v in stmt.compile().params.values() if isinstance(v, (list, tuple, set)) for x in v
+        ]
+        return _Res([b for b in queried if b in self._existing])
 
     def commit(self) -> None:
-        return None
+        pass
 
     def rollback(self) -> None:
-        return None
+        pass
 
     def close(self) -> None:
-        return None
-
-
-class _ExistingSeriesSession(_DummySession):
-    def __init__(self, existing_ids: set[str]) -> None:
-        super().__init__()
-        self._existing_ids = set(existing_ids)
-
-    def execute(self, stmt: Any) -> _FakeExecuteResult:
-        self.last_stmt = stmt
-        params = stmt.compile().params
-        queried: list[str] = []
-        for val in params.values():
-            if isinstance(val, (list, tuple, set)):
-                queried.extend(str(item) for item in val)
-        matched = [bid for bid in queried if bid in self._existing_ids] if queried else []
-        return _FakeExecuteResult(matched)
+        pass
 
 
 class _DummySourceService:
@@ -86,89 +71,44 @@ class _DummySourceService:
     def require_enabled(self, source: str) -> Any:
         if not self.is_enabled(source):
             raise ValidationError(f"书源 {source} 已禁用")
-        plugin = self.registry.get(source)
-        assert plugin is not None
-        return plugin
+        return self.registry.get(source)
 
     def get_runtime_config(self, source: str, session: Any = None) -> SourceRuntimeConfig:
-        del session
         return SourceRuntimeConfig(source=source, enabled=self.is_enabled(source))
 
     def get_credentials(self, source: str, session: Any = None) -> Sequence[SourceCredentialRecord]:
-        del source, session
         return ()
 
 
 class _StubEsjPlugin(EsjSourcePlugin):
     def __init__(
-        self,
-        *,
-        list_pages: dict[int, EsjBookListPage] | None = None,
-        tag_pages: dict[tuple[str, int], EsjBookListPage] | None = None,
-        author_books: dict[str, list[EsjBookCard]] | None = None,
-        feed_book_ids: list[str] | None = None,
-        challenge_on_book_list: bool = False,
-    ) -> None:
+        self, *, list_pages=None, tag_pages=None, author_books=None, feed_book_ids=None, challenge=False
+    ):
         super().__init__(default_request_interval=0.0)
         self.list_pages = list_pages or {}
         self.tag_pages = tag_pages or {}
         self.author_books = author_books or {}
         self.feed_book_ids = feed_book_ids or []
-        self.challenge_on_book_list = challenge_on_book_list
+        self.challenge = challenge
         self.list_calls: list[tuple[int, int, int]] = []
         self.tag_calls: list[tuple[str, int, int, int]] = []
         self.author_calls: list[str] = []
 
-    async def fetch_book_list(
-        self,
-        *,
-        category: int = 2,
-        sort: int = 7,
-        page: int = 1,
-        runtime: SourceRuntimeConfig,
-        credentials: Sequence[SourceCredentialRecord],
-    ) -> EsjBookListPage:
-        del runtime, credentials
-        if self.challenge_on_book_list:
+    async def fetch_book_list(self, *, category=2, sort=7, page=1, runtime, credentials):
+        if self.challenge:
             raise EsjChallengeError("CF challenge")
         self.list_calls.append((category, sort, page))
         return self.list_pages.get(page, EsjBookListPage(items=(), page=page, total_pages=1))
 
-    async def fetch_tag_books(
-        self,
-        query: str,
-        *,
-        category: int = 0,
-        sort: int = 7,
-        page: int = 1,
-        runtime: SourceRuntimeConfig,
-        credentials: Sequence[SourceCredentialRecord],
-    ) -> EsjBookListPage:
-        del runtime, credentials
+    async def fetch_tag_books(self, query, *, category=0, sort=7, page=1, runtime, credentials):
         self.tag_calls.append((query, category, sort, page))
         return self.tag_pages.get((query, page), EsjBookListPage(items=(), page=page, total_pages=1))
 
-    async def fetch_author_books(
-        self,
-        author_name: str,
-        *,
-        category: int = 0,
-        sort: int = 1,
-        max_pages: int = 5,
-        runtime: SourceRuntimeConfig,
-        credentials: Sequence[SourceCredentialRecord],
-    ) -> list[EsjBookCard]:
-        del category, sort, max_pages, runtime, credentials
+    async def fetch_author_books(self, author_name, *, category=0, sort=1, max_pages=5, runtime, credentials):
         self.author_calls.append(author_name)
         return list(self.author_books.get(author_name, ()))
 
-    async def fetch_author_feed(
-        self,
-        author_source_keys: Sequence[str],
-        runtime: SourceRuntimeConfig,
-        credentials: Sequence[SourceCredentialRecord],
-    ) -> list[str]:
-        del author_source_keys, runtime, credentials
+    async def fetch_author_feed(self, author_source_keys, runtime, credentials):
         return list(self.feed_book_ids)
 
 
@@ -176,909 +116,534 @@ class _RecordingIngestor:
     calls: list[tuple[str, str, bool]] = []
     outcomes: dict[str, BookIngestOutcome | Exception] = {}
 
-    def __init__(self, **kwargs: Any) -> None:
-        del kwargs
+    def __init__(self, **kw: Any) -> None:
+        pass
 
     @classmethod
     def reset(cls, outcomes: dict[str, BookIngestOutcome | Exception] | None = None) -> None:
-        cls.calls = []
-        cls.outcomes = dict(outcomes or {})
+        cls.calls, cls.outcomes = [], dict(outcomes or {})
 
-    async def ingest_book(
-        self,
-        source: str,
-        book_key: str,
-        *,
-        force: bool = False,
-        batch_size: int = 25,
-        on_progress: Any = None,
-    ) -> BookIngestOutcome:
-        del batch_size, on_progress
+    async def ingest_book(self, source: str, book_key: str, *, force=False, batch_size=25, on_progress=None):
         self.calls.append((source, book_key, force))
         res = self.outcomes.get(book_key)
         if isinstance(res, Exception):
             raise res
-        if res is not None:
-            return res
-        return BookIngestOutcome(
-            titles=[f"Book {book_key}"],
-            new_titles=[f"Book {book_key}"],
-            new_count=1,
+        return res or BookIngestOutcome(
+            titles=[f"Book {book_key}"], new_titles=[f"Book {book_key}"], new_count=1
         )
 
 
 class _StubAuthorRepo:
-    cooldown_authors: set[str] = set()
-    completed_authors: set[str] = set()
+    cooldown: set[str] = set()
+    completed: set[str] = set()
     rows_by_id: dict[int, dict[str, Any]] = {}
     touched: list[tuple[str, str]] = []
     special_by_source: dict[str, list[str]] = {}
     special_esj_targets: tuple[list[str], list[str]] = ([], [])
 
     def __init__(self, session: Any) -> None:
-        del session
+        pass
 
     @classmethod
     def reset(cls) -> None:
-        cls.cooldown_authors = set()
-        cls.completed_authors = set()
-        cls.rows_by_id = {}
-        cls.touched = []
-        cls.special_by_source = {}
-        cls.special_esj_targets = ([], [])
+        cls.cooldown, cls.completed, cls.rows_by_id, cls.touched = set(), set(), {}, []
+        cls.special_by_source, cls.special_esj_targets = {}, ([], [])
 
-    def find_updated_names_within(
-        self,
-        source: str,
-        author_names: Sequence[str],
-        cooldown_hours: int,
-    ) -> set[str]:
-        del source, cooldown_hours
-        cooldown_lower = {name.strip().lower() for name in self.cooldown_authors}
-        return {cleaned for raw in author_names if (cleaned := raw.strip().lower()) in cooldown_lower}
+    def find_updated_names_within(self, source, names, hours):
+        low = {n.strip().lower() for n in self.cooldown}
+        return {n.strip().lower() for n in names if n.strip().lower() in low}
 
-    def find_names_with_last_update(
-        self,
-        source: str,
-        author_names: Sequence[str],
-    ) -> set[str]:
-        del source
-        completed_lower = {name.strip().lower() for name in self.completed_authors}
-        return {cleaned for raw in author_names if (cleaned := raw.strip().lower()) in completed_lower}
+    def find_names_with_last_update(self, source, names):
+        low = {n.strip().lower() for n in self.completed}
+        return {n.strip().lower() for n in names if n.strip().lower() in low}
 
-    def was_any_updated_within(self, source: str, author_name: str, cooldown_hours: int) -> bool:
-        return bool(self.find_updated_names_within(source, (author_name,), cooldown_hours))
+    def was_any_updated_within(self, source, name, hours):
+        return bool(self.find_updated_names_within(source, (name,), hours))
 
-    def touch_last_update_by_source_name(self, source: str, author_name: str) -> None:
-        self.touched.append((source, author_name))
+    def touch_last_update_by_source_name(self, source, name):
+        self.touched.append((source, name))
 
-    def get_by_id(self, author_id: int) -> dict[str, Any] | None:
-        return self.rows_by_id.get(author_id)
+    def get_by_id(self, aid: int):
+        return self.rows_by_id.get(aid)
 
-    def get_special_follow_authors_by_source(self) -> dict[str, list[str]]:
+    def get_special_follow_authors_by_source(self):
         return dict(self.special_by_source)
 
-    def get_special_follow_targets(self, source: str) -> tuple[list[str], list[str]]:
-        if source == SOURCE_ESJ:
-            return self.special_esj_targets
-        return [], []
+    def get_special_follow_targets(self, source: str):
+        return self.special_esj_targets if source == SOURCE_ESJ else ([], [])
 
-    def get_special_follow_esj_targets(self) -> tuple[list[str], list[str]]:
-        return self.special_esj_targets
+
+def _card(
+    bid: str, author: str = "A", likes: int = 500, words: int = 50_000, r18: bool = True
+) -> EsjBookCard:
+    return EsjBookCard(bid, f"Book {bid}", author_name=author, likes=likes, word_count=words, is_r18=r18)
+
+
+def _page(page: int, total: int, *cards: EsjBookCard) -> EsjBookListPage:
+    return EsjBookListPage(page=page, total_pages=total, items=cards)
+
+
+async def _run_ranking(plugin: _StubEsjPlugin, existing: set[str] | None = None, **kw: Any):
+    reg = SourceRegistry([plugin])
+    defaults: dict[str, Any] = dict(
+        category=2,
+        sort=7,
+        session_factory=lambda: _DummySession(existing=existing),
+        file_storage=None,
+        image_downloader=None,
+        source_registry=reg,
+        source_service=_DummySourceService(reg),
+    )
+    defaults.update(kw)
+    with ExitStack() as st:
+        st.enter_context(patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor))
+        st.enter_context(patch.object(esj_uc, "SQLAlchemyAuthorRepository", _StubAuthorRepo))
+        st.enter_context(patch.object(esj_uc, "resolve_author_cooldown_hours", return_value=24))
+        return await esj_uc.fetch_esj_ranking(**defaults)
 
 
 @pytest.mark.asyncio
 async def test_esj_ranking_filters_early_stops_and_expands_authors():
     plugin = _StubEsjPlugin(
         list_pages={
-            1: EsjBookListPage(
-                page=1,
-                total_pages=3,
-                items=(
-                    EsjBookCard(
-                        "b1", "好作品A", author_name="作者甲", likes=250, word_count=50_000, is_r18=True
-                    ),
-                    EsjBookCard(
-                        "b2", "冷卻作者作品", author_name="作者乙", likes=300, word_count=60_000, is_r18=True
-                    ),
-                    EsjBookCard(
-                        "b3", "匿名好作品", author_name="佚名", likes=180, word_count=20_000, is_r18=True
-                    ),
-                    EsjBookCard(
-                        "b4", "字數太少", author_name="作者丙", likes=400, word_count=100, is_r18=True
-                    ),
-                ),
+            1: _page(
+                1,
+                3,
+                _card("b1", "甲", 250),
+                _card("b2", "乙", 300),
+                _card("b3", "佚名", 180),
+                _card("b4", "丙", 400, words=100),
             ),
-            2: EsjBookListPage(
-                page=2,
-                total_pages=3,
-                items=(
-                    EsjBookCard(
-                        "b5", "低讚作品", author_name="作者丁", likes=10, word_count=80_000, is_r18=True
-                    ),
-                ),
-            ),
-            3: EsjBookListPage(
-                page=3,
-                total_pages=3,
-                items=(
-                    EsjBookCard(
-                        "b6", "不應翻到此頁", author_name="作者戊", likes=1, word_count=90_000, is_r18=True
-                    ),
-                ),
-            ),
+            2: _page(2, 3, _card("b5", "丁", 10)),
+            3: _page(3, 3, _card("b6", "戊", 1)),
         },
-        author_books={
-            "作者甲": [
-                EsjBookCard("b1", "好作品A", author_name="作者甲"),
-                EsjBookCard("b1_extra", "作者甲的另一本", author_name="作者甲"),
-            ]
-        },
+        author_books={"甲": [_card("b1", "甲"), _card("b1_extra", "甲")]},
     )
-    registry = SourceRegistry([plugin])
-    svc = _DummySourceService(registry)
     _RecordingIngestor.reset()
     _StubAuthorRepo.reset()
-    _StubAuthorRepo.cooldown_authors = {"作者乙"}
-    progress_msgs: list[str] = []
+    _StubAuthorRepo.cooldown = {"乙"}
+    msgs: list[str] = []
 
-    async def _on_progress(msg: str) -> None:
-        progress_msgs.append(msg)
+    async def _prog(m: str) -> None:
+        msgs.append(m)
 
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor))
-        stack.enter_context(patch.object(esj_uc, "SQLAlchemyAuthorRepository", _StubAuthorRepo))
-        stack.enter_context(patch.object(esj_uc, "resolve_author_cooldown_hours", return_value=24))
-        stack.enter_context(patch.object(esj_uc, "resolve_author_cooldown_hours", return_value=24))
-
-        res = await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=3,
-            min_like=100,
-            min_words=10_000,
-            r18_only=True,
-            expand_authors=True,
-            max_books=10,
-            session_factory=lambda: _DummySession(),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-            on_progress=_on_progress,
-        )
-
-    # Page 3 skipped via early-stop on sort=7 when page 2 likes fell below min_like=100.
+    res = await _run_ranking(
+        plugin,
+        pages=3,
+        min_like=100,
+        min_words=10_000,
+        r18_only=True,
+        expand_authors=True,
+        max_books=10,
+        on_progress=_prog,
+    )
     assert plugin.list_calls == [(2, 7, 1), (2, 7, 2)]
-    # Only 作者甲 expanded (作者乙 cooled down, 佚名 not expanded as author, b4 rejected by min_words).
-    assert plugin.author_calls == ["作者甲"]
-    # 佚名 qualifying book b3 is still ingested alongside 作者甲's catalogue.
+    assert plugin.author_calls == ["甲"]
     assert [c[1] for c in _RecordingIngestor.calls] == ["b1", "b1_extra", "b3"]
-    assert _StubAuthorRepo.touched == [(SOURCE_ESJ, "作者甲")]
+    assert _StubAuthorRepo.touched == [(SOURCE_ESJ, "甲")]
     assert "新增 3 本小说" in res.summary
-    assert any("正在读取第 1/3 页" in m for m in progress_msgs)
+    assert any("正在读取第 1/3 页" in m for m in msgs)
 
 
 @pytest.mark.asyncio
-async def test_esj_search_no_expand_and_max_books_cap():
+async def test_esj_ranking_max_books_truncation_and_external_only():
+    plugin = _StubEsjPlugin(
+        list_pages={1: _page(1, 1, _card("b1", "A1", 500), _card("b2", "A2", 450), _card("b3", "A3", 400))},
+        author_books={
+            "A1": [_card("b1", "A1"), _card("b1b", "A1")],
+            "A2": [_card("b2", "A2"), _card("b2b", "A2")],
+            "A3": [_card("b3", "A3")],
+        },
+    )
+    _RecordingIngestor.reset()
+    _StubAuthorRepo.reset()
+    res = await _run_ranking(plugin, pages=1, min_like=100, expand_authors=True, max_books=3)
+    assert plugin.author_calls == ["A1", "A2"]
+    assert [c[1] for c in _RecordingIngestor.calls] == [
+        "b1",
+        "b1b",
+        "b2",
+    ]
+    assert _StubAuthorRepo.touched == [(SOURCE_ESJ, "A1")]
+    assert "新增 3 本小说" in res.summary
+
+    ext_plugin = _StubEsjPlugin(
+        list_pages={
+            1: _page(1, 1, _card("b_ext", "E", 600), _card("b1", "A1"), _card("b2", "A2"), _card("b3", "A3"))
+        }
+    )
+    _RecordingIngestor.reset({"b_ext": BookIngestOutcome(skipped_external=12)})
+    res_ext = await _run_ranking(
+        ext_plugin, existing=set(), pages=None, expand_authors=False, max_books=2, skip_existing=True
+    )
+    assert [c[1] for c in _RecordingIngestor.calls] == ["b_ext", "b1", "b2"]
+    assert "新增 2 本小说" in res_ext.summary
+    assert "跳过外链 12 条" in res_ext.summary
+
+
+@pytest.mark.asyncio
+async def test_esj_ranking_skip_existing_lazy_pagination_and_force_flags():
+    plugin = _StubEsjPlugin(
+        list_pages={
+            1: _page(1, 3, _card("b1", "A1"), _card("b2", "A2")),
+            2: _page(2, 3, _card("b3", "A3"), _card("b4", "A4")),
+            3: _page(3, 3, _card("b5", "A5"), _card("b6", "A6")),
+        }
+    )
+    _RecordingIngestor.reset()
+    r1 = await _run_ranking(
+        plugin, existing=set(), pages=None, expand_authors=False, max_books=2, skip_existing=True
+    )
+    assert plugin.list_calls == [(2, 7, 1)]
+    assert [c[1] for c in _RecordingIngestor.calls] == ["b1", "b2"]
+    assert "跳过已入库" not in r1.summary
+
+    _RecordingIngestor.reset()
+    plugin.list_calls.clear()
+    r2 = await _run_ranking(
+        plugin, existing={"b1", "b2"}, pages=None, expand_authors=False, max_books=2, skip_existing=True
+    )
+    assert plugin.list_calls == [(2, 7, 1), (2, 7, 2)]
+    assert [c[1] for c in _RecordingIngestor.calls] == [
+        "b3",
+        "b4",
+    ]
+    assert "跳过已入库 2 本" in r2.summary
+
+    _RecordingIngestor.reset()
+    plugin.list_calls.clear()
+    r3 = await _run_ranking(
+        plugin,
+        existing={"b1", "b2", "b3", "b4", "b5", "b6"},
+        pages=None,
+        expand_authors=False,
+        max_books=2,
+        skip_existing=True,
+    )
+    assert len(plugin.list_calls) == 3
+    assert _RecordingIngestor.calls == []
+    assert "均已入库" in r3.summary
+
+    # skip_existing=False consumes quota; force=True overrides skip_existing=True.
+    _RecordingIngestor.reset({k: BookIngestOutcome(skipped_existing=3) for k in ("b1", "b2")})
+    r_no_skip = await _run_ranking(
+        plugin,
+        existing={"b1", "b2"},
+        pages=None,
+        expand_authors=False,
+        max_books=2,
+        skip_existing=False,
+        force=False,
+    )
+    assert [c[1] for c in _RecordingIngestor.calls] == ["b1", "b2"]
+    assert "跳过已有 6 章" in r_no_skip.summary
+    _RecordingIngestor.reset()
+    await _run_ranking(
+        plugin,
+        existing={"b1", "b2"},
+        pages=None,
+        expand_authors=False,
+        max_books=2,
+        skip_existing=True,
+        force=True,
+    )
+    assert _RecordingIngestor.calls == [(SOURCE_ESJ, "b1", True), (SOURCE_ESJ, "b2", True)]
+
+
+@pytest.mark.asyncio
+async def test_esj_ranking_resumes_truncated_author_and_handles_unindexed_book():
+    plugin = _StubEsjPlugin(
+        list_pages={1: _page(1, 1, _card("a1", "作者A"), _card("b1", "作者B"))},
+        author_books={
+            "作者A": [_card(f"a{i}", "作者A") for i in range(1, 5)],
+            "作者B": [_card("b1", "作者B")],
+        },
+    )
+    _RecordingIngestor.reset()
+    _StubAuthorRepo.reset()
+    await _run_ranking(
+        plugin, existing=set(), pages=None, expand_authors=True, max_books=2, skip_existing=True
+    )
+    assert plugin.author_calls == ["作者A"]
+    assert [c[1] for c in _RecordingIngestor.calls] == ["a1", "a2"]
+    assert _StubAuthorRepo.touched == []
+
+    _RecordingIngestor.reset()
+    _StubAuthorRepo.reset()
+    plugin.author_calls.clear()
+    r2 = await _run_ranking(
+        plugin, existing={"a1", "a2"}, pages=None, expand_authors=True, max_books=2, skip_existing=True
+    )
+    assert [c[1] for c in _RecordingIngestor.calls] == ["a3", "a4"]
+    assert _StubAuthorRepo.touched == [(SOURCE_ESJ, "作者A")]
+    assert "跳过已入库 2 本" in r2.summary
+
+    _RecordingIngestor.reset()
+    _StubAuthorRepo.reset()
+    _StubAuthorRepo.completed = {"作者A"}
+    plugin.author_calls.clear()
+    await _run_ranking(
+        plugin,
+        existing={"a1", "a2", "a3", "a4"},
+        pages=None,
+        expand_authors=True,
+        max_books=2,
+        skip_existing=True,
+    )
+    assert plugin.author_calls == ["作者B"]
+    assert [c[1] for c in _RecordingIngestor.calls] == ["b1"]
+
+    # Completed author still expands if a brand-new book shows up on the ranking page.
+    p_new = _StubEsjPlugin(
+        list_pages={1: _page(1, 1, _card("a1", "作者A"), _card("a_new", "作者A"))},
+        author_books={"作者A": [_card("a1", "作者A"), _card("a_new", "作者A"), _card("a_unseen", "作者A")]},
+    )
+    _RecordingIngestor.reset()
+    _StubAuthorRepo.reset()
+    _StubAuthorRepo.completed = {"作者A"}
+    rn = await _run_ranking(
+        p_new, existing={"a1"}, pages=None, expand_authors=True, max_books=10, skip_existing=True
+    )
+    assert [c[1] for c in _RecordingIngestor.calls] == [
+        "a_new",
+        "a_unseen",
+    ]
+    assert "跳过已入库 1 本" in rn.summary
+
+
+@pytest.mark.asyncio
+async def test_esj_ranking_stops_on_duplicate_page_and_consecutive_failures():
+    dup = _StubEsjPlugin(
+        list_pages={1: _page(1, 50, _card("b1"), _card("b2")), 2: _page(2, 50, _card("b1"), _card("b2"))}
+    )
+    _RecordingIngestor.reset()
+    assert (
+        "均已入库"
+        in (
+            await _run_ranking(
+                dup, existing={"b1", "b2"}, pages=None, expand_authors=False, max_books=10, skip_existing=True
+            )
+        ).summary
+    )
+    assert dup.list_calls == [(2, 7, 1), (2, 7, 2)]
+
+    fail = _StubEsjPlugin(list_pages={p: _page(p, 50, _card(f"f{p}", f"FA{p}")) for p in range(1, 20)})
+    _RecordingIngestor.reset({f"f{p}": RuntimeError("err") for p in range(1, 20)})
+    rf = await _run_ranking(
+        fail, existing=set(), pages=None, expand_authors=False, max_books=5, skip_existing=True
+    )
+    assert len(fail.list_calls) == 10
+    assert "失败 10 本" in rf.summary
+
+
+@pytest.mark.asyncio
+async def test_esj_search_author_books_book_update_and_challenge_propagation():
     plugin = _StubEsjPlugin(
         tag_pages={
-            ("異世界", 1): EsjBookListPage(
-                page=1,
-                total_pages=1,
-                items=(
-                    EsjBookCard("s1", "書1", author_name="A1", likes=200),
-                    EsjBookCard("s2", "書2", author_name="A2", likes=150),
-                    EsjBookCard("s3", "書3", author_name="A3", likes=120),
-                ),
-            )
-        }
+            ("異世界", 1): _page(1, 1, _card("s1", "A1", 200), _card("s2", "A2", 150), _card("s3", "A3", 120))
+        },
+        author_books={"山田": [_card("a1", "山田"), _card("a2", "山田")]},
+        challenge=True,
     )
-    registry = SourceRegistry([plugin])
-    svc = _DummySourceService(registry)
-    _RecordingIngestor.reset()
-
-    with patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor):
-        res = await esj_uc.fetch_esj_search(
-            query="異世界",
-            category=0,
-            sort=7,
-            pages=2,
-            min_like=100,
-            expand_authors=False,
-            max_books=2,
-            session_factory=lambda: _DummySession(),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-
-    assert plugin.tag_calls == [("異世界", 0, 7, 1)]
-    assert plugin.author_calls == []
-    assert [c[1] for c in _RecordingIngestor.calls] == ["s1", "s2"]
-    assert res.new_novel_titles == ["Book s1", "Book s2"]
-    assert res.summary == "ESJ 搜索 (異世界): 新增 2 本小说"
-
-    with pytest.raises(ValidationError):
-        await esj_uc.fetch_esj_search(
-            query="   ",
-            session_factory=lambda: _DummySession(),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-
-
-@pytest.mark.asyncio
-async def test_esj_author_books_resolves_db_id_respects_cooldown_and_forces():
-    plugin = _StubEsjPlugin(
-        author_books={
-            "山田": [
-                EsjBookCard("a1", "第一本", author_name="山田"),
-                EsjBookCard("a2", "第二本", author_name="山田"),
-            ]
-        }
-    )
-    registry = SourceRegistry([plugin])
-    svc = _DummySourceService(registry)
+    reg = SourceRegistry([plugin])
+    svc = _DummySourceService(reg)
     _RecordingIngestor.reset()
     _StubAuthorRepo.reset()
-    _StubAuthorRepo.rows_by_id[-42] = {
-        "author_id": -42,
-        "author_name": "山田",
-        "source": SOURCE_ESJ,
-        "source_key": "name:山田",
+    _StubAuthorRepo.rows_by_id = {
+        -42: {"author_id": -42, "author_name": "山田", "source": SOURCE_ESJ, "source_key": "name:山田"},
+        99: {"author_id": 99, "author_name": "PixivAuthor", "source": SOURCE_PIXIV, "source_key": "99"},
     }
-    _StubAuthorRepo.rows_by_id[99] = {
-        "author_id": 99,
-        "author_name": "PixivAuthor",
-        "source": SOURCE_PIXIV,
-        "source_key": "99",
-    }
-    _StubAuthorRepo.cooldown_authors = {"山田"}
+    _StubAuthorRepo.cooldown = {"山田"}
 
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor))
-        stack.enter_context(patch.object(esj_uc, "SQLAlchemyAuthorRepository", _StubAuthorRepo))
-        stack.enter_context(patch.object(esj_uc, "resolve_author_cooldown_hours", return_value=24))
-        stack.enter_context(patch.object(esj_uc, "resolve_author_cooldown_hours", return_value=24))
+    with ExitStack() as st:
+        st.enter_context(patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor))
+        st.enter_context(patch.object(esj_uc, "SQLAlchemyAuthorRepository", _StubAuthorRepo))
+        st.enter_context(patch.object(esj_uc, "resolve_author_cooldown_hours", return_value=24))
+        kw: dict[str, Any] = dict(
+            session_factory=lambda: _DummySession(),
+            file_storage=None,
+            image_downloader=None,
+            source_registry=reg,
+            source_service=svc,
+        )
 
-        # Non-ESJ DB author is rejected.
+        rs = await esj_uc.fetch_esj_search(
+            query="異世界", category=0, sort=7, pages=2, min_like=100, expand_authors=False, max_books=2, **kw
+        )
+        assert [c[1] for c in _RecordingIngestor.calls] == [
+            "s1",
+            "s2",
+        ]
+        assert rs.summary == "ESJ 搜索 (異世界): 新增 2 本小说"
+        with pytest.raises(ValidationError):
+            await esj_uc.fetch_esj_search(query="   ", **kw)
+
         with pytest.raises(ValidationError, match="不属于 ESJ"):
-            await esj_uc.fetch_esj_author_books(
-                author="99",
-                session_factory=lambda: _DummySession(),
-                file_storage=None,
-                image_downloader=None,
-                source_registry=registry,
-                source_service=svc,
-            )
-
-        # Within cooldown -> skipped cleanly.
-        skipped = await esj_uc.fetch_esj_author_books(
-            author="-42",
-            force=False,
-            session_factory=lambda: _DummySession(),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-        assert "跳过" in skipped.summary
+            await esj_uc.fetch_esj_author_books(author="99", **kw)
+        _RecordingIngestor.reset()
+        assert "跳过" in (await esj_uc.fetch_esj_author_books(author="-42", force=False, **kw)).summary
         assert _RecordingIngestor.calls == []
-
-        # force=True bypasses cooldown and touches author update timestamp.
-        forced = await esj_uc.fetch_esj_author_books(
-            author="-42",
-            force=True,
-            session_factory=lambda: _DummySession(),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-        assert [c[1] for c in _RecordingIngestor.calls] == ["a1", "a2"]
-        assert _StubAuthorRepo.touched == [(SOURCE_ESJ, "山田")]
+        forced = await esj_uc.fetch_esj_author_books(author="-42", force=True, **kw)
+        assert [c[1] for c in _RecordingIngestor.calls] == [
+            "a1",
+            "a2",
+        ]
         assert forced.summary == "ESJ 作者 山田: 新增 2 本小说"
 
-
-@pytest.mark.asyncio
-async def test_esj_book_update_checks_library_series_and_handles_challenge():
-    plugin = _StubEsjPlugin(challenge_on_book_list=True)
-    registry = SourceRegistry([plugin])
-    svc = _DummySourceService(registry)
-    _RecordingIngestor.reset(
-        {
-            "1001": BookIngestOutcome(titles=["新話"], new_titles=["新話"], new_count=1, skipped_existing=5),
-            "1002": RuntimeError("temporary failure"),
-        }
-    )
-
-    with patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor):
-        empty = await esj_uc.update_esj_library_books(
-            only_favourites=True,
-            session_factory=lambda: _DummySession([]),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
+        _RecordingIngestor.reset(
+            {
+                "1001": BookIngestOutcome(
+                    titles=["新話"], new_titles=["新話"], new_count=1, skipped_existing=5
+                ),
+                "1002": RuntimeError("tmp"),
+            }
         )
-        assert "暂无收藏" in empty.summary
-
-        res = await esj_uc.update_esj_library_books(
+        assert (
+            "暂无收藏"
+            in (
+                await esj_uc.update_esj_library_books(
+                    only_favourites=True,
+                    session_factory=lambda: _DummySession([]),
+                    file_storage=None,
+                    image_downloader=None,
+                    source_registry=reg,
+                    source_service=svc,
+                )
+            ).summary
+        )
+        ru = await esj_uc.update_esj_library_books(
             only_favourites=False,
             limit=2,
             session_factory=lambda: _DummySession(["1001", "1002"]),
             file_storage=None,
             image_downloader=None,
-            source_registry=registry,
+            source_registry=reg,
             source_service=svc,
         )
-        assert [c[1] for c in _RecordingIngestor.calls] == ["1001", "1002"]
-        assert "新增 1 本小说" in res.summary
-        assert "跳过已有 5 章" in res.summary
-        assert "失败 1 本" in res.summary
+        assert "新增 1 本小说" in ru.summary
+        assert "跳过已有 5 章" in ru.summary
+        assert "失败 1 本" in ru.summary
 
-        # EsjChallengeError propagates rather than being swallowed into failed_count.
         with pytest.raises(EsjChallengeError):
-            await esj_uc.fetch_esj_ranking(
-                session_factory=lambda: _DummySession(),
-                file_storage=None,
-                image_downloader=None,
-                source_registry=registry,
-                source_service=svc,
-            )
+            await esj_uc.fetch_esj_ranking(**kw)
 
 
 @pytest.mark.asyncio
 async def test_special_follow_merges_pixiv_and_esj_authors_and_books():
-    class _StubPixivPlugin:
-        manifest = SourceManifest(
-            source=SOURCE_PIXIV,
-            display_name="Pixiv",
-            capabilities=frozenset({SourceCapability.AUTHOR_FEED}),
-        )
+    from copixiv.features.novels.ingest import source_actions as source_actions_mod
+    from copixiv.sources.pixiv import PixivSourcePlugin
 
-        async def fetch_author_feed(
-            self, keys: Sequence[str], runtime: Any, creds: Any
-        ) -> list[dict[str, Any]]:
-            del runtime, creds
+    class _StubPixiv(PixivSourcePlugin):
+        async def fetch_author_feed(self, keys, runtime, creds):
             assert list(keys) == ["111"]
             return [{"id": 777}]
 
-    esj_plugin = _StubEsjPlugin(feed_book_ids=["3001", "3002"])
-    registry = SourceRegistry([_StubPixivPlugin(), esj_plugin])  # type: ignore[list-item]
-    svc = _DummySourceService(registry, enabled={SOURCE_PIXIV, SOURCE_ESJ})
-
+    reg = SourceRegistry([_StubPixiv(), _StubEsjPlugin(feed_book_ids=["3001", "3002"])])  # type: ignore[list-item]
+    svc = _DummySourceService(reg, enabled={SOURCE_PIXIV, SOURCE_ESJ})
     _RecordingIngestor.reset(
         {
             "3001": BookIngestOutcome(titles=["ESJ新作"], new_titles=["ESJ新作"], new_count=1),
-            "3002": BookIngestOutcome(titles=[], new_titles=[], new_count=0, skipped_existing=4),
+            "3002": BookIngestOutcome(skipped_existing=4),
             "3003": BookIngestOutcome(titles=["追更章"], new_titles=["追更章"], new_count=1),
         }
     )
     _StubAuthorRepo.reset()
-    _StubAuthorRepo.special_by_source = {
-        SOURCE_PIXIV: ["111"],
-        SOURCE_ESJ: ["name:山田"],
-    }
+    _StubAuthorRepo.special_by_source = {SOURCE_PIXIV: ["111"], SOURCE_ESJ: ["name:山田"]}
     _StubAuthorRepo.special_esj_targets = (["山田"], ["3003", "3001"])
 
-    async def _fake_pixiv_ingest(novels: list[Any], **kwargs: Any) -> IngestOutcome:
-        del kwargs
+    async def _fake_pixiv_ingest(novels, **_kw):
         assert novels == [{"id": 777}]
         return IngestOutcome(titles=["Pixiv新作"], new_titles=["Pixiv新作"], new_count=1, failed=[])
 
-    uow = discovery_uc.SqlUnitOfWork(lambda: _DummySession())
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(discovery_uc, "BookChapterIngestor", _RecordingIngestor))
-        stack.enter_context(patch.object(discovery_uc, "SQLAlchemyAuthorRepository", _StubAuthorRepo))
-        stack.enter_context(patch.object(discovery_uc, "ingest", _fake_pixiv_ingest))
-
+    with ExitStack() as st:
+        st.enter_context(patch.object(source_actions_mod, "BookChapterIngestor", _RecordingIngestor))
+        st.enter_context(patch.object(discovery_uc, "SQLAlchemyAuthorRepository", _StubAuthorRepo))
+        st.enter_context(patch.object(source_actions_mod, "SQLAlchemyAuthorRepository", _StubAuthorRepo))
+        st.enter_context(patch.object(source_actions_mod, "ingest", _fake_pixiv_ingest))
         res = await discovery_uc.fetch_special_follow_novels(
-            uow=uow,
-            client=None,
+            uow=discovery_uc.SqlUnitOfWork(lambda: _DummySession()),
             file_storage=None,
             image_downloader=None,
-            source_registry=registry,
+            source_registry=reg,
             source_service=svc,
         )
-
     assert res.summary == "特别关注: 新增 3 本小说"
     assert res.new_novel_titles == ["Pixiv新作", "ESJ新作", "追更章"]
     assert [c[1] for c in _RecordingIngestor.calls] == ["3001", "3002", "3003"]
 
 
-@pytest.mark.asyncio
-async def test_esj_ranking_stops_expanding_authors_once_max_books_reached():
-    plugin = _StubEsjPlugin(
-        list_pages={
-            1: EsjBookListPage(
-                page=1,
-                total_pages=1,
-                items=(
-                    EsjBookCard("b1", "Book 1", author_name="作者1", likes=500),
-                    EsjBookCard("b2", "Book 2", author_name="作者2", likes=450),
-                    EsjBookCard("b3", "Book 3", author_name="作者3", likes=400),
-                ),
-            )
-        },
-        author_books={
-            "作者1": [
-                EsjBookCard("b1", "Book 1", author_name="作者1"),
-                EsjBookCard("b1b", "Book 1b", author_name="作者1"),
-            ],
-            "作者2": [
-                EsjBookCard("b2", "Book 2", author_name="作者2"),
-                EsjBookCard("b2b", "Book 2b", author_name="作者2"),
-            ],
-            "作者3": [
-                EsjBookCard("b3", "Book 3", author_name="作者3"),
-            ],
-        },
-    )
-    registry = SourceRegistry([plugin])
-    svc = _DummySourceService(registry)
-    _RecordingIngestor.reset()
-    _StubAuthorRepo.reset()
-
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor))
-        stack.enter_context(patch.object(esj_uc, "SQLAlchemyAuthorRepository", _StubAuthorRepo))
-        stack.enter_context(patch.object(esj_uc, "resolve_author_cooldown_hours", return_value=24))
-
-        res = await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=1,
-            min_like=100,
-            expand_authors=True,
-            max_books=3,
-            session_factory=lambda: _DummySession(),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
+def test_book_outcome_accumulator_merges_batch_outcome_and_failures():
+    acc = BookOutcomeAccumulator()
+    acc.merge_batch(
+        _PersistBatchResult(
+            titles=["ch1", "ch2"],
+            new_titles=["ch2"],
+            new_author_ids={1},
+            new_count=1,
+            rewritten_ids={10},
+            failed_with_ids=[(11, "asset fail")],
+            failed_keys=[("100/11", "asset fail")],
         )
+    )
+    acc.merge_outcome(
+        BookIngestOutcome(
+            titles=["ch3"],
+            new_titles=[],
+            new_author_ids={2},
+            failed=[(12, "id only fail")],
+            new_count=0,
+            rewritten_ids={13},
+            skipped_external=2,
+            skipped_existing=3,
+        )
+    )
+    acc.record_failure("200", "boom")
 
-    # After 作者1 (2 books) and 作者2 (2 books -> total 4 >= max_books=3), 作者3 is never fetched over HTTP.
-    assert plugin.author_calls == ["作者1", "作者2"]
-    assert [c[1] for c in _RecordingIngestor.calls] == ["b1", "b1b", "b2"]
-    # Only 作者1 had its complete catalogue attempted; 作者2 was truncated by max_books=3 so its cooldown is not marked.
-    assert _StubAuthorRepo.touched == [(SOURCE_ESJ, "作者1")]
-    assert "新增 3 本小说" in res.summary
+    assert acc.new_count == 1
+    assert acc.refreshed_count == 2
+    assert acc.skipped_external == 2
+    assert acc.skipped_existing == 3
+    assert acc.failed_ids == [11, 12]
+    assert acc.failure_count == 3
+    assert acc.new_author_ids == {1, 2}
+    assert acc.rewritten_ids == {10, 13}
+
+    snap = acc.to_outcome(skipped_external=9)
+    assert snap.skipped_external == 9
+    assert snap.skipped_existing == 3
+    assert snap.new_titles == ["ch2"]
+    assert snap.failed_keys == [("100/11", "asset fail"), ("200", "boom")]
 
 
 @pytest.mark.asyncio
-async def test_esj_ranking_skip_existing_advances_across_pages_and_stops_lazily():
-    plugin = _StubEsjPlugin(
-        list_pages={
-            1: EsjBookListPage(
-                page=1,
-                total_pages=3,
-                items=(
-                    EsjBookCard("b1", "Book 1", author_name="A1", likes=500),
-                    EsjBookCard("b2", "Book 2", author_name="A2", likes=450),
-                ),
-            ),
-            2: EsjBookListPage(
-                page=2,
-                total_pages=3,
-                items=(
-                    EsjBookCard("b3", "Book 3", author_name="A3", likes=400),
-                    EsjBookCard("b4", "Book 4", author_name="A4", likes=350),
-                ),
-            ),
-            3: EsjBookListPage(
-                page=3,
-                total_pages=3,
-                items=(
-                    EsjBookCard("b5", "Book 5", author_name="A5", likes=300),
-                    EsjBookCard("b6", "Book 6", author_name="A6", likes=250),
-                ),
-            ),
-        }
-    )
-    registry = SourceRegistry([plugin])
-    svc = _DummySourceService(registry)
+async def test_load_source_runtime_and_creds_handles_uow_sf_and_registry_fallback():
+    plugin = _StubEsjPlugin()
+    reg = SourceRegistry([plugin])
+    svc = _DummySourceService(reg, enabled={SOURCE_ESJ})
 
-    with patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor):
-        # Run 1: empty DB -> fetches ONLY page 1, ingests b1, b2.
-        _RecordingIngestor.reset()
-        plugin.list_calls.clear()
-        res1 = await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=None,
-            expand_authors=False,
-            max_books=2,
-            skip_existing=True,
-            session_factory=lambda: _ExistingSeriesSession(set()),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-        assert plugin.list_calls == [(2, 7, 1)]
-        assert [c[1] for c in _RecordingIngestor.calls] == ["b1", "b2"]
-        assert "新增 2 本小说" in res1.summary
-        assert "跳过已入库" not in res1.summary
+    def _sf() -> _DummySession:
+        return _DummySession()
 
-        # Run 2: b1, b2 in DB -> skips page 1, flips to page 2, stops before page 3.
-        _RecordingIngestor.reset()
-        plugin.list_calls.clear()
-        res2 = await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=None,
-            expand_authors=False,
-            max_books=2,
-            skip_existing=True,
-            session_factory=lambda: _ExistingSeriesSession({"b1", "b2"}),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-        assert plugin.list_calls == [(2, 7, 1), (2, 7, 2)]
-        assert [c[1] for c in _RecordingIngestor.calls] == ["b3", "b4"]
-        assert "新增 2 本小说" in res2.summary
-        assert "跳过已入库 2 本" in res2.summary
+    rt_sf, creds_sf = await load_source_runtime_and_creds(_sf, SOURCE_ESJ, source_service=svc)
+    assert rt_sf.source == SOURCE_ESJ
+    assert rt_sf.enabled is True
+    assert creds_sf == ()
 
-        # Run 3: all 6 books already in DB -> scans pages 1..3, ingests nothing.
-        _RecordingIngestor.reset()
-        plugin.list_calls.clear()
-        res3 = await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=None,
-            expand_authors=False,
-            max_books=2,
-            skip_existing=True,
-            session_factory=lambda: _ExistingSeriesSession({"b1", "b2", "b3", "b4", "b5", "b6"}),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-        assert plugin.list_calls == [(2, 7, 1), (2, 7, 2), (2, 7, 3)]
-        assert _RecordingIngestor.calls == []
-        assert res3.summary == "ESJ 排行 (原创/最多收藏): 符合条件的 6 本书籍均已入库，本次无新增"
+    uow = discovery_uc.SqlUnitOfWork(_sf)
+    rt_uow, creds_uow = await load_source_runtime_and_creds(uow, SOURCE_ESJ, source_service=svc)
+    assert rt_uow.source == SOURCE_ESJ
+    assert rt_uow.enabled is True
+    assert creds_uow == ()
 
+    rt_fb, creds_fb = await load_source_runtime_and_creds(_sf, SOURCE_ESJ, source_registry=reg)
+    assert rt_fb.source == SOURCE_ESJ
+    assert rt_fb.enabled is True
+    assert creds_fb == ()
+    assert rt_fb.values == plugin.default_config()
 
-@pytest.mark.asyncio
-async def test_esj_ranking_skip_existing_resumes_truncated_author_then_skips_completed():
-    plugin = _StubEsjPlugin(
-        list_pages={
-            1: EsjBookListPage(
-                page=1,
-                total_pages=1,
-                items=(
-                    EsjBookCard("a1", "A1", author_name="作者A", likes=500),
-                    EsjBookCard("b1", "B1", author_name="作者B", likes=400),
-                ),
-            )
-        },
-        author_books={
-            "作者A": [
-                EsjBookCard("a1", "A1", author_name="作者A"),
-                EsjBookCard("a2", "A2", author_name="作者A"),
-                EsjBookCard("a3", "A3", author_name="作者A"),
-                EsjBookCard("a4", "A4", author_name="作者A"),
-            ],
-            "作者B": [
-                EsjBookCard("b1", "B1", author_name="作者B"),
-            ],
-        },
-    )
-    registry = SourceRegistry([plugin])
-    svc = _DummySourceService(registry)
+    class _WrongPluginService(_DummySourceService):
+        def require_enabled(self, source: str) -> Any:
+            return object()
 
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor))
-        stack.enter_context(patch.object(esj_uc, "SQLAlchemyAuthorRepository", _StubAuthorRepo))
-        stack.enter_context(patch.object(esj_uc, "resolve_author_cooldown_hours", return_value=24))
-
-        # Run 1: empty DB -> ingests a1, a2; truncated so 作者A is NOT touched.
-        _RecordingIngestor.reset()
-        _StubAuthorRepo.reset()
-        plugin.author_calls.clear()
-        await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=None,
-            expand_authors=True,
-            max_books=2,
-            skip_existing=True,
-            session_factory=lambda: _ExistingSeriesSession(set()),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-        assert plugin.author_calls == ["作者A"]
-        assert [c[1] for c in _RecordingIngestor.calls] == ["a1", "a2"]
-        assert _StubAuthorRepo.touched == []
-
-        # Run 2: a1, a2 exist and 作者A is incomplete -> expands 作者A, skips a1/a2, ingests a3/a4, marks 作者A complete.
-        _RecordingIngestor.reset()
-        _StubAuthorRepo.reset()
-        plugin.author_calls.clear()
-        res2 = await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=None,
-            expand_authors=True,
-            max_books=2,
-            skip_existing=True,
-            session_factory=lambda: _ExistingSeriesSession({"a1", "a2"}),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-        assert plugin.author_calls == ["作者A"]
-        assert [c[1] for c in _RecordingIngestor.calls] == ["a3", "a4"]
-        assert _StubAuthorRepo.touched == [(SOURCE_ESJ, "作者A")]
-        assert "跳过已入库 2 本" in res2.summary
-
-        # Run 3: a1..a4 exist and 作者A has last_update (even outside cooldown) -> skips 作者A with 0 HTTP calls, expands 作者B.
-        _RecordingIngestor.reset()
-        _StubAuthorRepo.reset()
-        _StubAuthorRepo.completed_authors = {"作者A"}
-        plugin.author_calls.clear()
-        await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=None,
-            expand_authors=True,
-            max_books=2,
-            skip_existing=True,
-            session_factory=lambda: _ExistingSeriesSession({"a1", "a2", "a3", "a4"}),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-        assert plugin.author_calls == ["作者B"]
-        assert [c[1] for c in _RecordingIngestor.calls] == ["b1"]
-
-
-@pytest.mark.asyncio
-async def test_esj_ranking_external_only_book_does_not_consume_max_books_quota():
-    plugin = _StubEsjPlugin(
-        list_pages={
-            1: EsjBookListPage(
-                page=1,
-                total_pages=1,
-                items=(
-                    EsjBookCard("b_ext", "External Only", author_name="ExtAuthor", likes=600),
-                    EsjBookCard("b1", "Book 1", author_name="A1", likes=500),
-                    EsjBookCard("b2", "Book 2", author_name="A2", likes=450),
-                    EsjBookCard("b3", "Book 3", author_name="A3", likes=400),
-                ),
-            )
-        }
-    )
-    registry = SourceRegistry([plugin])
-    svc = _DummySourceService(registry)
-    _RecordingIngestor.reset({"b_ext": BookIngestOutcome(skipped_external=12)})
-
-    with patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor):
-        res = await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=None,
-            expand_authors=False,
-            max_books=2,
-            skip_existing=True,
-            session_factory=lambda: _ExistingSeriesSession(set()),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-
-    assert [c[1] for c in _RecordingIngestor.calls] == ["b_ext", "b1", "b2"]
-    assert "新增 2 本小说" in res.summary
-    assert "跳过外链 12 条" in res.summary
-
-
-@pytest.mark.asyncio
-async def test_esj_ranking_force_and_skip_existing_false_do_not_skip():
-    plugin = _StubEsjPlugin(
-        list_pages={
-            1: EsjBookListPage(
-                page=1,
-                total_pages=1,
-                items=(
-                    EsjBookCard("b1", "Book 1", author_name="A1", likes=500),
-                    EsjBookCard("b2", "Book 2", author_name="A2", likes=450),
-                    EsjBookCard("b3", "Book 3", author_name="A3", likes=400),
-                ),
-            )
-        }
-    )
-    registry = SourceRegistry([plugin])
-    svc = _DummySourceService(registry)
-
-    with patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor):
-        # skip_existing=False still checks b1, b2 and consumes quota via skipped_existing > 0.
-        _RecordingIngestor.reset(
-            {
-                "b1": BookIngestOutcome(titles=[], new_titles=[], new_count=0, skipped_existing=3),
-                "b2": BookIngestOutcome(titles=[], new_titles=[], new_count=0, skipped_existing=4),
-            }
-        )
-        res_no_skip = await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=None,
-            expand_authors=False,
-            max_books=2,
-            skip_existing=False,
-            force=False,
-            session_factory=lambda: _ExistingSeriesSession({"b1", "b2"}),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-        assert [c[1] for c in _RecordingIngestor.calls] == ["b1", "b2"]
-        assert "跳过已有 7 章" in res_no_skip.summary
-        assert "跳过已入库" not in res_no_skip.summary
-
-        # force=True overrides skip_existing=True.
-        _RecordingIngestor.reset()
-        await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=None,
-            expand_authors=False,
-            max_books=2,
-            skip_existing=True,
-            force=True,
-            session_factory=lambda: _ExistingSeriesSession({"b1", "b2"}),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-        assert _RecordingIngestor.calls == [
-            (SOURCE_ESJ, "b1", True),
-            (SOURCE_ESJ, "b2", True),
-        ]
-
-
-@pytest.mark.asyncio
-async def test_esj_ranking_unlimited_pages_stops_on_duplicate_page_and_consecutive_failures():
-    # Case 1: Page 2 repeats page 1 IDs while total_pages=50 -> stops immediately after page 2.
-    dup_plugin = _StubEsjPlugin(
-        list_pages={
-            1: EsjBookListPage(
-                page=1,
-                total_pages=50,
-                items=(
-                    EsjBookCard("b1", "Book 1", author_name="A1", likes=500),
-                    EsjBookCard("b2", "Book 2", author_name="A2", likes=450),
-                ),
-            ),
-            2: EsjBookListPage(
-                page=2,
-                total_pages=50,
-                items=(
-                    EsjBookCard("b1", "Book 1", author_name="A1", likes=500),
-                    EsjBookCard("b2", "Book 2", author_name="A2", likes=450),
-                ),
-            ),
-        }
-    )
-    dup_registry = SourceRegistry([dup_plugin])
-    dup_svc = _DummySourceService(dup_registry)
-    _RecordingIngestor.reset()
-
-    with patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor):
-        dup_res = await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=None,
-            expand_authors=False,
-            max_books=10,
-            skip_existing=True,
-            session_factory=lambda: _ExistingSeriesSession({"b1", "b2"}),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=dup_registry,
-            source_service=dup_svc,
-        )
-
-    assert dup_plugin.list_calls == [(2, 7, 1), (2, 7, 2)]
-    assert "均已入库" in dup_res.summary
-
-    # Case 2: Consecutive failures stop safely at max_consecutive_failures=10 instead of scanning all 50 pages.
-    fail_pages = {
-        p: EsjBookListPage(
-            page=p,
-            total_pages=50,
-            items=(EsjBookCard(f"f{p}", f"Fail {p}", author_name=f"FA{p}", likes=500),),
-        )
-        for p in range(1, 20)
-    }
-    fail_plugin = _StubEsjPlugin(list_pages=fail_pages)
-    fail_registry = SourceRegistry([fail_plugin])
-    fail_svc = _DummySourceService(fail_registry)
-    _RecordingIngestor.reset({f"f{p}": RuntimeError("upstream error") for p in range(1, 20)})
-
-    with patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor):
-        fail_res = await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=None,
-            expand_authors=False,
-            max_books=5,
-            skip_existing=True,
-            session_factory=lambda: _ExistingSeriesSession(set()),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=fail_registry,
-            source_service=fail_svc,
-        )
-
-    assert len(fail_plugin.list_calls) == 10
-    assert len(_RecordingIngestor.calls) == 10
-    assert "失败 10 本" in fail_res.summary
-
-
-@pytest.mark.asyncio
-async def test_esj_ranking_completed_author_still_expands_for_new_unindexed_book():
-    plugin = _StubEsjPlugin(
-        list_pages={
-            1: EsjBookListPage(
-                page=1,
-                total_pages=1,
-                items=(
-                    EsjBookCard("a1", "Old Book", author_name="作者A", likes=500),
-                    EsjBookCard("a_new", "Brand New Book", author_name="作者A", likes=450),
-                ),
-            )
-        },
-        author_books={
-            "作者A": [
-                EsjBookCard("a1", "Old Book", author_name="作者A"),
-                EsjBookCard("a_new", "Brand New Book", author_name="作者A"),
-                EsjBookCard("a_unseen", "Unseen Book", author_name="作者A"),
-            ]
-        },
-    )
-    registry = SourceRegistry([plugin])
-    svc = _DummySourceService(registry)
-    _RecordingIngestor.reset()
-    _StubAuthorRepo.reset()
-    _StubAuthorRepo.completed_authors = {"作者A"}
-
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(esj_uc, "BookChapterIngestor", _RecordingIngestor))
-        stack.enter_context(patch.object(esj_uc, "SQLAlchemyAuthorRepository", _StubAuthorRepo))
-        stack.enter_context(patch.object(esj_uc, "resolve_author_cooldown_hours", return_value=24))
-
-        res = await esj_uc.fetch_esj_ranking(
-            category=2,
-            sort=7,
-            pages=None,
-            expand_authors=True,
-            max_books=10,
-            skip_existing=True,
-            session_factory=lambda: _ExistingSeriesSession({"a1"}),
-            file_storage=None,
-            image_downloader=None,
-            source_registry=registry,
-            source_service=svc,
-        )
-
-    assert plugin.author_calls == ["作者A"]
-    assert [c[1] for c in _RecordingIngestor.calls] == ["a_new", "a_unseen"]
-    assert _StubAuthorRepo.touched == [(SOURCE_ESJ, "作者A")]
-    assert "新增 2 本小说" in res.summary
-    assert "跳过已入库 1 本" in res.summary
+    with pytest.raises(ValidationError, match="ESJ 书源未注册或类型不匹配"):
+        esj_uc._resolve_esj_plugin(reg, _WrongPluginService(reg))

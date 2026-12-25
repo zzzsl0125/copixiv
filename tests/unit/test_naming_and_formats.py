@@ -83,14 +83,19 @@ def test_safe_filename_and_build_path_unified_sharding_and_name_max():
 
     long_cjk_title = "星辰大海的彼端" * 40
     novel_id = 123456789
-    built = Path(build_path(novel_id, long_cjk_title, download_dir="dl"))
+    built = Path(build_path(novel_id, long_cjk_title, download_dir="dl", source="pixiv"))
     assert built.parent == Path(f"dl/pixiv/{novel_id // 10_000:04d}")
     epub_name = formats.sibling_path(built, formats.EPUB).name
     assert len(epub_name.encode("utf-8")) <= 255
     assert built.name.endswith(f"_{novel_id}.txt")
 
+    with pytest.raises(ValueError, match="non-empty source"):
+        build_path(123, "Title", download_dir="dl")
+    with pytest.raises(ValueError, match="non-empty source"):
+        build_path(123, "Title", download_dir="dl", source="   ")
+
     # Small IDs go into 0000 shard for every source
-    assert Path(build_path(123, "Title", download_dir="dl")).parent == Path("dl/pixiv/0000")
+    assert Path(build_path(123, "Title", download_dir="dl", source="pixiv")).parent == Path("dl/pixiv/0000")
     assert Path(build_path(123, "标题", download_dir="dl", source="local")) == Path(
         "dl/local/0000/标题_123.txt"
     )

@@ -146,7 +146,7 @@ async def test_pixiv_oauth_400_persists_credential_invalid_in_db(committed_sessi
         acc = PixivAccount(
             TokenInfo(username="expired-acct", token=secret_token),
             http_client=client,
-            on_invalid=service.mark_pixiv_token_invalid,
+            on_invalid=lambda token: service.mark_credential_invalid("pixiv", "refresh_token", token),
         )
         with pytest.raises(AccountInvalidError):
             await acc.authenticate()
@@ -278,7 +278,6 @@ def test_get_series_book_bundles_uses_batched_queries_no_n_plus_1(db_session_fac
                         series_id=series.series_id,
                         series_index=ch_idx,
                         create_time=now,
-                        ingested_at=now,
                     )
                 )
         session.flush()

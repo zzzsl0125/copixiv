@@ -64,11 +64,14 @@ def test_build_from_webview_and_novel_info():
         cover_url="https://img/cover.jpg",
     )
     draft = build_from_webview(webview_payload, download_dir="dl")
-    assert draft.id == 1001
-    assert draft.author_id == 88
+    assert draft.id is None
+    assert draft.source_key == "1001"
+    assert draft.author_id is None
+    assert draft.author_source_key == "88"
     assert draft.likes == 120
     assert draft.views == 3400
-    assert draft.series_id == 500
+    assert draft.series_id is None
+    assert draft.series_source_key == "500"
     assert draft.series_index == 3
     assert draft.has_epub is False
     assert draft.file_missing is False
@@ -89,6 +92,12 @@ def test_build_from_webview_and_novel_info():
         create_date="2026-06-02T00:00:00+09:00",
     )
     info_draft = build_from_novel_info(info_payload)
+    assert info_draft.id is None
+    assert info_draft.source_key == "1002"
+    assert info_draft.author_id is None
+    assert info_draft.author_source_key == "77"
+    assert info_draft.series_id is None
+    assert info_draft.series_source_key == "501"
     assert info_draft.author_name == "作者甲"
     assert info_draft.path == ""
     assert info_draft.series_index == 4

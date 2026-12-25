@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import QueuePool
+from tests.factories import seed_novels
 
 from copixiv.core.draft import NovelDraft
 from copixiv.core.search import (
@@ -47,6 +48,7 @@ def _seed_dataset(session_factory) -> None:
     drafts = [
         NovelDraft(
             id=101,
+            source_key="101",
             title="Alpha Ñ Story",
             author_id=10,
             author_name="AuthorTen",
@@ -62,6 +64,7 @@ def _seed_dataset(session_factory) -> None:
         ),
         NovelDraft(
             id=102,
+            source_key="102",
             title="Beta Tale",
             author_id=10,
             author_name="AuthorTen",
@@ -77,6 +80,7 @@ def _seed_dataset(session_factory) -> None:
         ),
         NovelDraft(
             id=150,
+            source_key="150",
             title="Local Alpha Ñ Upload",
             author_id=20,
             author_name="AuthorTwenty",
@@ -92,6 +96,7 @@ def _seed_dataset(session_factory) -> None:
         ),
         NovelDraft(
             id=200,
+            source_key="200",
             title="Gamma Blocked",
             author_id=20,
             author_name="AuthorTwenty",
@@ -106,7 +111,7 @@ def _seed_dataset(session_factory) -> None:
 
     uow = SqlUnitOfWork(session_factory)
     with uow.begin():
-        SQLAlchemyNovelRepository(uow.session).upsert_novels(drafts)
+        seed_novels(uow, drafts)
         local_row = uow.session.get(models.Novel, 150)
         assert local_row is not None
         local_row.source = "local"
@@ -396,23 +401,40 @@ def _assert_db_oracle_parity(session_factory, engine, specs: list[QuerySpec]) ->
                 assert [n.id for n in blk_p1["novels"]] == [r["id"] for r in ordered_blk[: spec.per_page]], (
                     f"only_blocked page1 mismatch for {spec}"
                 )
-            assert rs_repo.list_matching_ids(spec) == sorted(r["id"] for r in expected_vis)
+            exp_novels = sorted(r["id"] for r in expected_vis if not r["is_series"])
+            exp_series = sorted(r["series_id"] for r in expected_vis if r["is_series"])
+            assert rs_repo.list_matching_keys(spec) == (exp_novels, exp_series)
 
-            scope = [150, 101, 102, 200, 999999]
-            expected_scope = _oracle_filter(rows, blocked, exclude_default, spec, restrict_ids=scope)
-            assert rs_repo.filter_ids_in_scope(scope, spec) == sorted(r["id"] for r in expected_scope)
+            scope_nids = [150, 101, 102, 200, 999999]
+            scope_sids = [r["series_id"] for r in rows if r["is_series"]] + [999999]
+            exp_scope_nids = sorted(
+                r["id"] for r in expected_vis if not r["is_series"] and r["id"] in scope_nids
+            )
+            exp_scope_sids = sorted(
+                r["series_id"] for r in expected_vis if r["is_series"] and r["series_id"] in scope_sids
+            )
+            assert rs_repo.filter_keys_in_scope(scope_nids, scope_sids, spec) == (
+                exp_scope_nids,
+                exp_scope_sids,
+            )
 
         req_ids = [r["id"] for r in rows[:3]] + [999999]
         cards = rs_repo.get_novel_cards_by_ids(req_ids)
         assert [c.id for c in cards] == [nid for nid in req_ids if nid in by_id]
         _assert_cards_equal(cards, "get_novel_cards_by_ids")
 
-        all_ids_desc_arg = [r["id"] for r in rows] + [999999]
+        all_nids = [r["id"] for r in rows if not r["is_series"]] + [999999]
+        all_sids = [r["series_id"] for r in rows if r["is_series"]] + [999999]
         present_rows = list(rows)
         for ob in ("id", "like", "view", "text", "create_time"):
             for d in ("DESC", "ASC"):
-                exp_sorted = [r["id"] for r in _oracle_sort_rows(present_rows, ob, d)]
-                assert rs_repo.sort_novel_ids(all_ids_desc_arg, order_by=ob, order_direction=d) == exp_sorted
+                exp_sorted = [
+                    (True, r["series_id"]) if r["is_series"] else (False, r["id"])
+                    for r in _oracle_sort_rows(present_rows, ob, d)
+                ]
+                assert rs_repo.sort_selection_keys(all_nids, all_sids, order_by=ob, order_direction=d) == (
+                    exp_sorted
+                )
 
 
 def test_parity_across_filters_sorts_and_nulls(db_session_factory):
@@ -568,8 +590,8 @@ def test_delta_sync_all_write_paths_and_rollback_isolation(db_session_factory):
         uow = SqlUnitOfWork(db_session_factory)
         with uow.begin():
             uow.session.add(models.SourceConfig(source="pixiv", enabled=True, config={"fold_series": True}))
-            SQLAlchemyNovelRepository(uow.session).upsert_novels(
-                [NovelDraft(id=999, title="RolledBack", path="p/999.txt", author_id=10)],
+            SQLAlchemyNovelRepository(uow.session).persist_downloaded_novels(
+                [NovelDraft(id=999, source_key="999", title="RolledBack", path="p/999.txt", author_id=10)],
             )
             SQLAlchemyNovelRepository(uow.session).delete_many([101])
             raise RuntimeError("abort transaction")
@@ -662,12 +684,9 @@ def test_raw_session_bypass_uow_and_savepoint_isolation(committed_session_factor
             )
         raise ValueError("outer failure")
     with committed_session_factory() as s:
-        assert (
-            SQLAlchemyNovelRepository(s).list_matching_ids(
-                QuerySpec(conditions=[("keyword", "InnerCommitOuterAbort")])
-            )
-            == []
-        )
+        assert SQLAlchemyNovelRepository(s).list_matching_keys(
+            QuerySpec(conditions=[("keyword", "InnerCommitOuterAbort")])
+        ) == ([], [])
 
 
 def test_pool_size_one_no_deadlock_on_after_transaction_end(pg_test_engine, committed_session_factory):
@@ -695,10 +714,10 @@ def test_pool_size_one_no_deadlock_on_after_transaction_end(pg_test_engine, comm
                 )
             )
         with sf() as s:
-            hits = SQLAlchemyNovelRepository(s, query_engine=eng).list_matching_ids(
+            hits = SQLAlchemyNovelRepository(s, query_engine=eng).list_matching_keys(
                 QuerySpec(conditions=[("tags", "pool1")])
             )
-            assert hits == [801]
+            assert hits == ([801], [])
     finally:
         detach_engine_runtime(sf)
         tiny_engine.dispose()
@@ -718,10 +737,11 @@ def test_concurrent_readers_writers_and_self_healing_rebuild(committed_session_f
                 nid = 2000 + worker_idx * 100 + j
                 uow = SqlUnitOfWork(committed_session_factory)
                 with uow.begin():
-                    SQLAlchemyNovelRepository(uow.session).upsert_novels(
+                    SQLAlchemyNovelRepository(uow.session).persist_downloaded_novels(
                         [
                             NovelDraft(
                                 id=nid,
+                                source_key=str(nid),
                                 title=f"Conc_{worker_idx}_{j}",
                                 path=f"p/{nid}.txt",
                                 author_id=10,

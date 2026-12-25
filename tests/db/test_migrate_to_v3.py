@@ -11,6 +11,7 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, text
 
 from copixiv.db.models import Base
@@ -139,12 +140,13 @@ def test_0009_v3_schema_upgrade_data_integrity_and_roundtrip(pg_test_engine):
                 text("INSERT INTO setting (key, value) VALUES ('epub_stale_days', '7'), ('keep_me', 'yes')")
             )
 
-        # Upgrade 0008 -> 0009 (head)
-        command.upgrade(alembic_cfg, "head")
+        # Upgrade 0008 -> 0009 first to verify v3 remap, then upgrade to head (drops failed_novel.novel_id)
+        expected_head = ScriptDirectory.from_config(alembic_cfg).get_current_head()
+        command.upgrade(alembic_cfg, "0009_v3_schema")
 
         with isolated_engine.begin() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-                "0009_v3_schema"
+            assert (
+                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0009_v3_schema"
             )
             # All PKs strictly positive
             for tbl, pk in (("author", "author_id"), ("series", "series_id"), ("novel", "id")):
@@ -208,6 +210,20 @@ def test_0009_v3_schema_upgrade_data_integrity_and_roundtrip(pg_test_engine):
             assert len(alice_rows) == 1
             alice_id = alice_rows[0][0]
             assert conn.execute(text("SELECT author_id FROM novel WHERE id = 220")).scalar_one() == alice_id
+
+        command.upgrade(alembic_cfg, "head")
+        with isolated_engine.begin() as conn:
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == expected_head
+            has_col = conn.execute(
+                text(
+                    """
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = :schema AND table_name = 'failed_novel' AND column_name = 'novel_id'
+                    """
+                ),
+                {"schema": schema},
+            ).scalar_one_or_none()
+            assert has_col is None
             assert conn.execute(text("SELECT author_id FROM novel WHERE id = 230")).scalar_one() == alice_id
             assert conn.execute(text("SELECT author_id FROM novel WHERE id = 240")).scalar_one() is None
             assert conn.execute(text("SELECT author_id FROM novel WHERE id = 250")).scalar_one() is None
@@ -227,9 +243,6 @@ def test_0009_v3_schema_upgrade_data_integrity_and_roundtrip(pg_test_engine):
             # NULL create_time backfill & NOT NULL constraints
             assert (
                 conn.execute(text("SELECT COUNT(*) FROM novel WHERE create_time IS NULL")).scalar_one() == 0
-            )
-            assert (
-                conn.execute(text("SELECT COUNT(*) FROM novel WHERE ingested_at IS NULL")).scalar_one() == 0
             )
             # Neighbor midpoint for 150 between 100 (Jan 1) and 200 (Jan 3) -> Jan 2
             ct_150 = conn.execute(text("SELECT create_time FROM novel WHERE id = 150")).scalar_one()
@@ -265,8 +278,16 @@ def test_0009_v3_schema_upgrade_data_integrity_and_roundtrip(pg_test_engine):
                 .scalars()
                 .all()
             )
-            assert {"likes", "views", "char_count", "has_epub", "file_missing", "ingested_at"} <= cols
-            assert {"like", "view", "text", "caption", "author_name", "series_name"}.isdisjoint(cols)
+            assert {"likes", "views", "char_count", "has_epub", "file_missing"} <= cols
+            assert {
+                "like",
+                "view",
+                "text",
+                "caption",
+                "author_name",
+                "series_name",
+                "ingested_at",
+            }.isdisjoint(cols)
             row_100 = conn.execute(text("SELECT likes, views, char_count FROM novel WHERE id = 100")).one()
             assert row_100 == (11, 110, 1100)
 
@@ -399,10 +420,9 @@ def test_migrate_to_v3_cli_dry_run_apply_hardlink_and_idempotency(pg_test_engine
         )
         assert rc_apply == 0
 
+        expected_head = ScriptDirectory.from_config(alembic_cfg).get_current_head()
         with isolated_engine.connect() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-                "0009_v3_schema"
-            )
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == expected_head
             r101 = conn.execute(text("SELECT path, has_epub, file_missing FROM novel WHERE id = 101")).one()
             new_p101 = Path(r101[0])
             assert new_p101 == data_dir / "download" / "pixiv" / "0000" / "BookWithEpub_101.txt"

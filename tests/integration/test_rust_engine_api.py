@@ -9,11 +9,10 @@ import zipfile
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from tests.factories import make_test_app
+from tests.factories import make_test_app, seed_novels
 
 from copixiv.core.draft import NovelDraft
 from copixiv.db.uow import SqlUnitOfWork
-from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.storage.file_storage import FileStorage
 from copixiv.tasks.batch import BatchExportArgs, batch_export
 from copixiv.tasks.executor import TaskContext
@@ -30,10 +29,12 @@ def test_http_endpoints_rust_engine_and_live_mutations(
     novel1_txt.parent.mkdir(parents=True, exist_ok=True)
     novel1_txt.write_text("Novel One Body", encoding="utf-8")
     with uow.begin():
-        SQLAlchemyNovelRepository(uow.session).upsert_novels(
+        seed_novels(
+            uow,
             [
                 NovelDraft(
                     id=1,
+                    source_key="1",
                     title="One",
                     path=str(novel1_txt),
                     author_id=10,
@@ -44,6 +45,7 @@ def test_http_endpoints_rust_engine_and_live_mutations(
                 ),
                 NovelDraft(
                     id=2,
+                    source_key="2",
                     title="Two",
                     path="i/2.txt",
                     author_id=10,
@@ -54,6 +56,7 @@ def test_http_endpoints_rust_engine_and_live_mutations(
                 ),
                 NovelDraft(
                     id=5,
+                    source_key="5",
                     title="LocalFive",
                     path="i/local5.txt",
                     author_id=10,
@@ -64,6 +67,7 @@ def test_http_endpoints_rust_engine_and_live_mutations(
                 ),
                 NovelDraft(
                     id=4,
+                    source_key="4",
                     title="Four",
                     path="i/4.txt",
                     author_id=20,
@@ -72,7 +76,7 @@ def test_http_endpoints_rust_engine_and_live_mutations(
                     char_count=500,
                     tags=["tagB"],
                 ),
-            ]
+            ],
         )
         local_row = uow.session.get(models.Novel, 5)
         assert local_row is not None

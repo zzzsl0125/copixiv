@@ -132,10 +132,16 @@ def test_orm_author_name_update_syncs_unfolded_novels_and_folded_series(committe
         assert cards[6002].is_series is True
 
         # Exact author_name and keyword searches hit the updated names in Rust.
-        assert repo.list_matching_ids(QuerySpec(conditions=[("author_name", "RenamedPixAuth")])) == [6001]
-        assert repo.list_matching_ids(QuerySpec(conditions=[("author_name", "RenamedEsjAuth")])) == [6002]
-        assert repo.list_matching_ids(QuerySpec(conditions=[("keyword", "renamedesjauth")])) == [6002]
-        assert repo.list_matching_ids(QuerySpec(conditions=[("author_name", "OldPixAuth")])) == []
+        assert repo.list_matching_keys(QuerySpec(conditions=[("author_name", "RenamedPixAuth")])) == (
+            [6001],
+            [],
+        )
+        assert repo.list_matching_keys(QuerySpec(conditions=[("author_name", "RenamedEsjAuth")])) == (
+            [],
+            [600],
+        )
+        assert repo.list_matching_keys(QuerySpec(conditions=[("keyword", "renamedesjauth")])) == ([], [600])
+        assert repo.list_matching_keys(QuerySpec(conditions=[("author_name", "OldPixAuth")])) == ([], [])
 
 
 def test_series_pg_drilldown_case_insensitive_tags_and_blocked_tags(committed_session_factory):
@@ -261,8 +267,8 @@ def test_zero_pg_hydrate_novel_links_and_source_key_exact_lookup(committed_sessi
     with committed_session_factory() as s:
         repo = SQLAlchemyNovelRepository(s)
         # source_key exact filter matches both unfolded novel and folded series card in Rust.
-        assert repo.list_matching_ids(QuerySpec(conditions=[("source_key", "9998001")])) == [8001]
-        assert repo.list_matching_ids(QuerySpec(conditions=[("source_key", "8888")])) == [8002]
+        assert repo.list_matching_keys(QuerySpec(conditions=[("source_key", "9998001")])) == ([8001], [])
+        assert repo.list_matching_keys(QuerySpec(conditions=[("source_key", "8888")])) == ([], [800])
 
         novels = repo.get_novels(QuerySpec(order_by="id", order_direction="ASC"))["novels"]
         assert [n.id for n in novels] == [8001, 8002]

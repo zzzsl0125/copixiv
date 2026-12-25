@@ -159,3 +159,154 @@ def make_test_app(
         mount_spa=False,
         run_background_tasks=False,
     )
+
+
+def seed_novels(uow_or_session, drafts) -> int:
+    """Test-only fixture helper: pre-create explicit author/series IDs then persist drafts."""
+    from dataclasses import replace
+
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    from copixiv.core.models import SOURCE_PIXIV
+    from copixiv.db import models
+    from copixiv.features.novels.repo import SQLAlchemyNovelRepository
+    from copixiv.features.sources.entity_resolver import EntityResolver
+
+    session = getattr(uow_or_session, "session", uow_or_session)
+    resolver = EntityResolver(session)
+    max_aid: int | None = None
+    max_sid: int | None = None
+    for d in drafts:
+        src = str(d.source or SOURCE_PIXIV)
+        if d.author_id is not None:
+            aid = int(d.author_id)
+            akey = str(d.author_source_key or aid)
+            session.execute(
+                pg_insert(models.Author)
+                .values(author_id=aid, source=src, source_key=akey, author_name=d.author_name)
+                .on_conflict_do_nothing()
+            )
+            max_aid = aid if max_aid is None else max(max_aid, aid)
+        if d.series_id is not None:
+            sid = int(d.series_id)
+            skey = str(d.series_source_key or sid)
+            session.execute(
+                pg_insert(models.Series)
+                .values(
+                    series_id=sid,
+                    source=src,
+                    source_key=skey,
+                    series_name=d.series_name,
+                    author_id=d.author_id,
+                )
+                .on_conflict_do_nothing()
+            )
+            max_sid = sid if max_sid is None else max(max_sid, sid)
+    if max_aid is not None:
+        resolver.sync_sequence("author", "author_id", max_aid + 1)
+    if max_sid is not None:
+        resolver.sync_sequence("series", "series_id", max_sid + 1)
+    session.flush()
+    normalized = [
+        replace(d, source_key=str(d.id)) if d.source_key is None and d.id is not None else d for d in drafts
+    ]
+    return SQLAlchemyNovelRepository(session).persist_downloaded_novels(normalized)
+
+
+ESJ_LOCKED_HTML = (
+    '<html><body><div class="forum-content">'
+    '<p>內文目前施工中，請輸入密碼</p><button id="btn-send-pw">送出</button>'
+    "</div></body></html>"
+)
+
+
+def make_image_bytes(fmt: str = "PNG", color: tuple[int, int, int] = (15, 120, 220)) -> bytes:
+    """Return compact 8x8 RGB image bytes in the requested Pillow format."""
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+def make_esj_outline_html(
+    *,
+    title: str,
+    author_name: str,
+    genre: str = "原創",
+    cover_path: str = "",
+    views: str = "12.5k",
+    likes: str = "1,234",
+    tag_widgets: tuple[tuple[str, ...], ...] = (),
+    chapters: tuple[tuple[str, str, bool], ...] = (),
+) -> str:
+    """Render a compact ESJZone book detail HTML fixture."""
+    tags = "".join(
+        "<section class='widget widget-tags'>"
+        + "".join(f'<a href="/tags/{i}/">{t}</a>' for i, t in enumerate(g, 1))
+        + "</section>"
+        for g in tag_widgets
+    )
+    links = "".join(
+        f'<a href="{href}"{' target="_blank"' if ext else ""}><p>{label}</p></a>'
+        for href, label, ext in chapters
+    )
+    cover = (
+        f'<div class="product-gallery"><img src="data:image/gif;base64,R0lGOD" data-src="{cover_path}"></div>'
+        if cover_path
+        else ""
+    )
+    return (
+        f"<html><body><div class='row'>{cover}<div class='book-detail'>"
+        f"<h2>  {title}  </h2><ul class='list-unstyled'>"
+        f"<li>類型：{genre}</li><li>作者: <a href='/tags/author/'>{author_name}</a></li></ul>"
+        f"<div><span id='vtimes'>{views}</span><span id='favorite'>{likes}</span></div>"
+        f"</div></div>{tags}<div id='chapterList'><details open><summary>第一卷</summary>"
+        f"{links}</details></div></body></html>"
+    )
+
+
+def make_esj_chapter_html(
+    *,
+    title: str,
+    paragraphs: tuple[str, ...] | list[str],
+    image_srcs: tuple[str, ...] | list[str] = (),
+    poster_uid: str = "77",
+    poster_name: str = "原創作者甲",
+    published_at: str = "2026-08-15 21:05:30",
+) -> str:
+    """Render a compact ESJZone forum chapter HTML fixture."""
+    body = "".join(f"<p>{p}</p>" for p in paragraphs) + "".join(
+        f'<p><img src="{src}" /></p>' for src in image_srcs
+    )
+    return (
+        f"<html><head><title>{title} - ESJ Zone</title></head><body><h2>{title}</h2>"
+        f'<div class="single-post-meta">'
+        f'<div><a href="/my/profile?uid={poster_uid}">{poster_name}</a></div>'
+        f"<div>發佈時間：{published_at}</div></div>"
+        f'<div class="forum-content">{body}</div></body></html>'
+    )
+
+
+def make_pixiv_webview(
+    novel_id: int, *, title: str, author_id: int = 90001, text: str = "Pixiv 抓取正文內容"
+):
+    """Build a minimal WebviewNovel-compatible stub for Pixiv ingest tests."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=novel_id,
+        title=title,
+        user_id=author_id,
+        rating={"bookmark": 25, "view": 400},
+        caption="Pixiv 简介",
+        series_id=None,
+        series_title=None,
+        series_navigation=None,
+        cdate="2026-08-01T12:00:00+09:00",
+        tags=["中文", "奇幻"],
+        text=text,
+        images=[],
+        illusts=[],
+        cover_url=None,
+    )

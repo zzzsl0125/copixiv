@@ -1,4 +1,4 @@
-"""Layer 2 DB tests: Pixiv novel ingest pipeline, metadata edit policy, and batch operations."""
+"""DB tests: Pixiv novel ingest pipeline, metadata edit policy, PK isolation, and batch operations."""
 
 from __future__ import annotations
 
@@ -14,32 +14,33 @@ from tests.factories import make_local_novel
 from copixiv.core.exceptions import NotFoundError, ValidationError
 from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
+from copixiv.features.failures.repo import MAX_RETRIES, FailedNovelRepository
 from copixiv.features.novels.field_policy import editable_fields
 from copixiv.features.novels.ingest import ingest
-from copixiv.features.novels.use_cases.batch_operations import (
-    batch_delete,
-    batch_tag,
-)
-from copixiv.features.novels.use_cases.update_metadata import (
-    update_novel_metadata,
-)
+from copixiv.features.novels.repo import StoredNovel
+from copixiv.features.novels.use_cases.batch_operations import batch_delete, batch_tag
+from copixiv.features.novels.use_cases.delete_novel import delete_novel
+from copixiv.features.novels.use_cases.sync_novel import sync_novel
+from copixiv.features.novels.use_cases.update_metadata import update_novel_metadata
+from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.features.tags.repo import SQLAlchemyTagRepository
+from copixiv.sources import PixivSourcePlugin, SourceRegistry
 from copixiv.storage.file_storage import FileStorage
 from copixiv.tasks.batch import BatchExportArgs, batch_export
 from copixiv.tasks.executor import TaskContext
 
 
-def _fake_webview(
-    novel_id: int,
-    *,
+def _wv(
+    nid: int,
     title: str,
     author_id: int = 10,
     text: str = "这是中文正文内容",
-    series_id: int | None = None,
-    series_title: str | None = None,
+    series_id=None,
+    series_title=None,
+    cdate="2026-01-02T03:04:05+09:00",
 ):
     return SimpleNamespace(
-        id=novel_id,
+        id=nid,
         title=title,
         user_id=author_id,
         rating={"bookmark": 120, "view": 500},
@@ -47,7 +48,7 @@ def _fake_webview(
         series_id=series_id,
         series_title=series_title,
         series_navigation=None,
-        cdate="2026-01-02T03:04:05+09:00",
+        cdate=cdate,
         tags=["中文", "科幻"],
         text=text,
         images=[],
@@ -56,16 +57,16 @@ def _fake_webview(
     )
 
 
-def _fake_novel_info(
-    novel_id: int,
-    *,
+def _info(
+    nid: int,
     title: str,
     author_id: int = 10,
     author_name: str = "Auth10",
     series=None,
+    create_date="2026-01-02T03:04:05+09:00",
 ):
     return SimpleNamespace(
-        id=novel_id,
+        id=nid,
         title=title,
         caption="中文简介",
         tags=[SimpleNamespace(name="中文"), SimpleNamespace(name="日常")],
@@ -73,138 +74,130 @@ def _fake_novel_info(
         series=series,
         total_bookmarks=200,
         total_view=1000,
-        text_length=len("这是中文正文内容"),
-        create_date="2026-01-02T03:04:05+09:00",
+        text_length=8,
+        create_date=create_date,
     )
 
 
-class _DummyAssetBatch:
-    async def await_all(self) -> list[tuple[int, str]]:
+class _DummyBatch:
+    def __init__(self, done: bool = False) -> None:
+        self._done = done
+        self.outcomes: dict[int, str] = {}
+
+    async def await_all(self):
         return []
 
-    def drain_outcomes(self) -> dict[int, str]:
-        return {}
+    def drain_outcomes(self):
+        out, self.outcomes = self.outcomes, {}
+        return out
 
 
-class _DummyImageDownloader:
-    def __init__(self) -> None:
+class _DummyDownloader:
+    def __init__(self, done: bool = False) -> None:
+        self._done = done
         self.processed: list[int] = []
 
-    def new_batch(self) -> _DummyAssetBatch:
-        return _DummyAssetBatch()
+    def new_batch(self) -> _DummyBatch:
+        return _DummyBatch(self._done)
 
     async def process_novel_assets(self, data, *, force: bool = False, batch=None) -> None:
-        del force, batch
         self.processed.append(data.id)
+        if self._done and batch is not None:
+            batch.outcomes[data.id] = "done"
 
 
 @pytest.mark.asyncio
-async def test_ingest_persists_new_updates_existing_metadata_and_records_failures(
-    committed_session_factory,
-    fake_pixiv_client,
-    tmp_path: Path,
+async def test_ingest_persists_updates_metadata_and_records_failures(
+    committed_session_factory, fake_pixiv_client, tmp_path: Path
 ):
-    storage = FileStorage(str(tmp_path))
-    downloader = _DummyImageDownloader()
-    fake_pixiv_client.webview_responses[101] = _fake_webview(101, title="Novel 101")
+    storage, dlr = FileStorage(str(tmp_path)), _DummyDownloader()
+    fake_pixiv_client.webview_responses.update({101: _wv(101, "Novel 101"), 102: None})
     fake_pixiv_client.user_detail_responses[10] = {"user": {"id": 10, "name": "AuthorTen"}}
-    # Novel 102 returns None -> recorded in failed_novel
-    fake_pixiv_client.webview_responses[102] = None
 
-    outcome = await ingest(
-        ids=[101, 102],
+    out = await ingest(
+        source_keys=["101", "102"],
         session_factory=committed_session_factory,
         client=fake_pixiv_client,
         file_storage=storage,
-        image_downloader=downloader,
+        image_downloader=dlr,
     )
-    assert outcome.new_count == 1
-    assert outcome.new_titles == ["Novel 101"]
-    assert outcome.failed_ids == [102]
-    assert downloader.processed == [101]
+    assert (out.new_count, out.new_titles, out.failed_ids) == (1, ["Novel 101"], [102])
 
-    with committed_session_factory() as session:
-        n101 = session.get(models.Novel, 101)
-        assert n101 is not None
-        assert n101.has_epub is False
-        assert n101.file_missing is False
+    with committed_session_factory() as s:
+        n101 = s.execute(
+            select(models.Novel).where(models.Novel.source == "pixiv", models.Novel.source_key == "101")
+        ).scalar_one()
+        assert n101.id > 0
+        assert dlr.processed == [n101.id]
         assert Path(n101.path).is_file()
-        author10 = session.get(models.Author, 10)
-        assert author10 is not None
-        assert author10.author_name == "AuthorTen"
-        failed102 = session.execute(
-            select(models.FailedNovel).where(
-                models.FailedNovel.source == "pixiv",
-                models.FailedNovel.source_key == "102",
-            )
-        ).scalar_one_or_none()
-        assert failed102 is not None
-        assert failed102.novel_id == 102
-
-        # Mark 101 has_epub=True manually; a metadata-only ingest via novelInfo must preserve True
+        assert (
+            s.execute(
+                select(models.Author.author_name).where(
+                    models.Author.source == "pixiv", models.Author.source_key == "10"
+                )
+            ).scalar_one()
+            == "AuthorTen"
+        )
+        assert (
+            s.execute(
+                select(models.FailedNovel.source_key).where(models.FailedNovel.source == "pixiv")
+            ).scalar_one()
+            == "102"
+        )
+        n101_db_id = n101.id
         n101.has_epub = True
-        session.commit()
+        s.commit()
 
-    info101 = _fake_novel_info(101, title="Novel 101 Updated")
-    outcome2 = await ingest(
-        [info101],
+    out2 = await ingest(
+        [_info(101, "Novel 101 Updated")],
         session_factory=committed_session_factory,
         client=fake_pixiv_client,
         file_storage=storage,
-        image_downloader=downloader,
+        image_downloader=dlr,
     )
-    assert outcome2.new_count == 0
-    with committed_session_factory() as session:
-        n101_after = session.get(models.Novel, 101)
-        assert n101_after is not None
-        assert n101_after.title == "Novel 101 Updated"
-        assert n101_after.has_epub is True
+    assert out2.new_count == 0
+    with committed_session_factory() as s:
+        row = s.get(models.Novel, n101_db_id)
+        assert row is not None
+        assert row.title == "Novel 101 Updated"
+        assert row.has_epub is True
 
 
 @pytest.mark.asyncio
 async def test_update_novel_metadata_policy_and_unlink_semantics(
-    committed_session_factory,
-    fake_pixiv_client,
-    tmp_path: Path,
+    committed_session_factory, fake_pixiv_client, tmp_path: Path
 ):
     assert "title" in editable_fields("local")
     assert "title" not in editable_fields("pixiv")
-
     uow = SqlUnitOfWork(committed_session_factory)
     with uow.begin():
         uow.session.add(models.Author(author_id=77, author_name="LocalAuth", source_key="77"))
         uow.session.add(models.Series(series_id=88, series_name="LocalSeries", author_id=77, source_key="88"))
-        uow.session.add(
-            models.Novel(
-                id=501,
-                title="PixivBook",
-                author_id=77,
-                path=str(tmp_path / "501.txt"),
-                source="pixiv",
-                source_key="501",
-                has_epub=False,
-                file_missing=False,
-                create_time=datetime.now(UTC),
-            )
-        )
-        uow.session.add(
-            make_local_novel(
-                502,
-                title="LocalOrig",
-                author_id=77,
-                path=str(tmp_path / "502.txt"),
-            )
+        uow.session.flush()
+        uow.session.add_all(
+            [
+                models.Novel(
+                    id=501,
+                    title="PixivBook",
+                    author_id=77,
+                    path=str(tmp_path / "501.txt"),
+                    source="pixiv",
+                    source_key="501",
+                    create_time=datetime.now(UTC),
+                ),
+                make_local_novel(502, title="LocalOrig", author_id=77, path=str(tmp_path / "502.txt")),
+            ]
         )
 
-    with pytest.raises(ValidationError, match="没有要更新的字段"):
-        await update_novel_metadata(502, {}, uow=uow, client=fake_pixiv_client)
-    with pytest.raises(ValidationError, match="章节号必须是正整数"):
-        await update_novel_metadata(501, {"series_index": 0}, uow=uow, client=fake_pixiv_client)
-    with pytest.raises(ValidationError, match="仅本地书可编辑"):
-        await update_novel_metadata(501, {"title": "CannotChange"}, uow=uow, client=fake_pixiv_client)
+    for nid, payload, msg in (
+        (502, {}, "没有要更新的字段"),
+        (501, {"series_index": 0}, "章节号必须是正整数"),
+        (501, {"title": "CannotChange"}, "仅本地书可编辑"),
+    ):
+        with pytest.raises(ValidationError, match=msg):
+            await update_novel_metadata(nid, payload, uow=uow)
 
-    # Local novel can attach author/series, then unlink them
-    updated = await update_novel_metadata(
+    upd = await update_novel_metadata(
         502,
         {
             "title": "LocalRenamed",
@@ -215,50 +208,44 @@ async def test_update_novel_metadata_policy_and_unlink_semantics(
             "create_time": "2026-10-19",
         },
         uow=uow,
-        client=fake_pixiv_client,
     )
-    from copixiv.features.novels.repo import StoredNovel
-
-    assert isinstance(updated, StoredNovel)
-    assert not hasattr(updated, "caption")
-    assert updated.title == "LocalRenamed"
-    assert updated.series_name == "LocalSeries"
-    assert updated.series_index == 3
-    assert set(updated.tags) == {"taga", "tagb", "tagc"}
-    assert updated.create_time is not None
-    assert updated.create_time.astimezone(UTC) == datetime(2026, 10, 19, 0, 0, tzinfo=UTC)
-
-    unlinked = await update_novel_metadata(
-        502,
-        {"author_id": None, "series_id": None},
-        uow=uow,
-        client=fake_pixiv_client,
+    assert isinstance(upd, StoredNovel)
+    assert not hasattr(upd, "caption")
+    assert (upd.title, upd.series_name, upd.series_index, set(upd.tags)) == (
+        "LocalRenamed",
+        "LocalSeries",
+        3,
+        {"taga", "tagb", "tagc"},
     )
-    # In v3 display names come strictly from JOIN author/series
-    assert unlinked.author_id is None
-    assert unlinked.author_name is None
-    assert unlinked.series_id is None
-    assert unlinked.series_name is None
-    assert unlinked.series_index is None
+    assert upd.create_time is not None
+    assert upd.create_time.astimezone(UTC) == datetime(2026, 10, 19, tzinfo=UTC)
+
+    unl = await update_novel_metadata(502, {"author_id": None, "series_id": None}, uow=uow)
+    assert (unl.author_id, unl.author_name, unl.series_id, unl.series_name, unl.series_index) == (
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
 
 
 @pytest.mark.asyncio
-async def test_batch_tag_delete_and_download_by_ids(
-    committed_session_factory,
-    tmp_path: Path,
+async def test_batch_tag_export_delete_and_delete_oserror_resilience(
+    committed_session_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    storage = FileStorage(str(tmp_path / "download"))
-    exports_dir = tmp_path / "exports"
-    p1 = tmp_path / "download" / "b1.txt"
-    p2 = tmp_path / "download" / "b2.txt"
+    storage, exports_dir = FileStorage(str(tmp_path / "download")), tmp_path / "exports"
+    p1, p2 = tmp_path / "download" / "b1.txt", tmp_path / "download" / "b2.txt"
     p1.parent.mkdir(parents=True, exist_ok=True)
     p1.write_text("body 1", encoding="utf-8")
     p2.write_text("body 2", encoding="utf-8")
-
+    p3 = storage.save_novel_text(3001, "ToDel", "body", source="pixiv")
     now = datetime.now(UTC)
+
     uow = SqlUnitOfWork(committed_session_factory)
     with uow.begin():
         uow.session.add(models.Author(author_id=10, author_name="Auth10", source_key="10"))
+        uow.session.flush()
         uow.session.add_all(
             [
                 models.Novel(
@@ -267,10 +254,6 @@ async def test_batch_tag_delete_and_download_by_ids(
                     author_id=10,
                     path=str(p1),
                     char_count=6,
-                    likes=5,
-                    views=20,
-                    has_epub=False,
-                    file_missing=False,
                     create_time=now,
                     tags=["old"],
                     source="pixiv",
@@ -282,94 +265,74 @@ async def test_batch_tag_delete_and_download_by_ids(
                     author_id=10,
                     path=str(p2),
                     char_count=6,
-                    likes=5,
-                    views=20,
-                    has_epub=False,
-                    file_missing=False,
                     create_time=now,
                     tags=[],
                     source="pixiv",
                     source_key="1002",
                 ),
+                models.Novel(
+                    id=3001,
+                    title="ToDel",
+                    author_id=10,
+                    path=str(p3),
+                    create_time=now,
+                    source="pixiv",
+                    source_key="3001",
+                ),
             ]
         )
-        uow.session.add(
-            models.FailedNovel(source="pixiv", source_key="1001", novel_id=1001, error_message="err")
-        )
-        tag_repo = SQLAlchemyTagRepository(uow.session)
-        tag_repo.create_alias({"source": "alias_src", "target": "alias_dst"})
-
-    added = batch_tag("add_tags", [1001, 1002], ["alias_src"], uow=uow)
-    assert added == 2
-    removed = batch_tag("remove_tags", [1001], ["old"], uow=uow)
-    assert removed == 1
-
-    with uow.begin():
-        tags_1001 = uow.session.get(models.Novel, 1001).tags
-        assert "alias_dst" in tags_1001
-        assert "old" not in tags_1001
-
-    # Batch export by explicit IDs (missing IDs ignored; unknown-only fails with ValidationError)
-    with uow.begin():
-        task_row = models.TaskHistory(
-            name="export_by_ids",
-            task_func="batch_export",
-            status="running",
-            start_time=datetime.now(UTC),
-        )
-        uow.session.add(task_row)
+        uow.session.add(models.FailedNovel(source="pixiv", source_key="1001", error_message="err"))
+        SQLAlchemyTagRepository(uow.session).create_alias({"source": "alias_src", "target": "alias_dst"})
+        tr = models.TaskHistory(name="exp", task_func="batch_export", status="running", start_time=now)
+        uow.session.add(tr)
         uow.session.flush()
-        exp_task_id = task_row.id
+        tid = tr.id
+
+    assert batch_tag("add_tags", [1001, 1002], ["alias_src"], uow=uow) == 2
+    assert batch_tag("remove_tags", [1001], ["old"], uow=uow) == 1
+    with uow.begin():
+        tags = uow.session.get(models.Novel, 1001).tags  # type: ignore[union-attr]
+        assert "alias_dst" in tags
+        assert "old" not in tags
 
     ctx = TaskContext(
         uow=uow,
         session_factory=committed_session_factory,
         file_storage=storage,
         exports_dir=str(exports_dir),
-        task_id=exp_task_id,
+        task_id=tid,
     )
-    export_res = await batch_export(
-        BatchExportArgs(novel_ids=[1001, 1002, 999999], format_mode="txt"),
-        ctx,
-    )
-    assert "批量导出完成：共 2/3 篇" in export_res.summary
-    zip_path = exports_dir / f"batch_export_{exp_task_id}.zip"
-    assert zip_path.is_file()
-    with zipfile.ZipFile(zip_path) as zf:
+    res = await batch_export(BatchExportArgs(novel_ids=[1001, 1002, 999999], format_mode="txt"), ctx)
+    assert "批量导出完成：共 2/3 篇" in res.summary
+    with zipfile.ZipFile(exports_dir / f"batch_export_{tid}.zip") as zf:
         assert len(zf.namelist()) == 2
-
     with pytest.raises(ValidationError):
         await batch_export(BatchExportArgs(novel_ids=[999999]), ctx)
 
-    # Batch delete cleans DB rows, failed_novel ledger, and files on disk
-    affected = batch_delete([1001, 1002, 999999], uow=uow, file_storage=storage)
-    assert affected == 2
+    assert batch_delete([1001, 1002, 999999], uow=uow, file_storage=storage) == 2
     assert not p1.exists()
     assert not p2.exists()
-    with uow.begin():
-        assert uow.session.get(models.Novel, 1001) is None
-        assert uow.session.get(models.FailedNovel, 1001) is None
-        author = uow.session.get(models.Author, 10)
-        assert author is not None
+
+    # Single delete resilience against OSError after DB commit
+    monkeypatch.setattr(storage, "delete_novel_files", lambda _p: (_ for _ in ()).throw(OSError("ro")))
+    delete_novel(3001, uow=uow, file_storage=storage)
+    with pytest.raises(NotFoundError):
+        delete_novel(3001, uow=uow, file_storage=storage)
 
 
 @pytest.mark.asyncio
-async def test_sync_novel_preserves_author_name_on_fetch_failure_and_clears_series_index(
-    committed_session_factory,
-    fake_pixiv_client,
-    tmp_path: Path,
+async def test_sync_novel_series_transitions_and_redownload_skips_ledger(
+    committed_session_factory, fake_pixiv_client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from copixiv.features.novels.use_cases.sync_novel import sync_novel
-
     uow = SqlUnitOfWork(committed_session_factory)
     with uow.begin():
         uow.session.add(models.Author(author_id=20, author_name="KeepMe", source_key="20"))
-        uow.session.add(models.Series(series_id=300, series_name="OldSeries", author_id=20, source_key="300"))
+        uow.session.add(models.Series(series_id=300, series_name="OldS", author_id=20, source_key="300"))
         uow.session.flush()
         uow.session.add(
             models.Novel(
                 id=2001,
-                title="OldTitle",
+                title="Old",
                 author_id=20,
                 series_id=300,
                 series_index=5,
@@ -380,137 +343,56 @@ async def test_sync_novel_preserves_author_name_on_fetch_failure_and_clears_seri
             )
         )
 
+    reg = SourceRegistry([PixivSourcePlugin(client=fake_pixiv_client)])
+    # Removed from series + user_detail fetch failure preserves author_name
     fake_pixiv_client.user_detail_responses[20] = None
-    # Novel 2001 was removed from series on Pixiv (series_id=None)
-    fake_pixiv_client.webview_responses[2001] = _fake_webview(
-        2001,
-        title="NewTitle",
-        author_id=20,
+    fake_pixiv_client.webview_responses[2001] = _wv(2001, "NewTitle", author_id=20)
+    u1 = await sync_novel(2001, uow=uow, download_dir=str(tmp_path), source_registry=reg)
+    assert (u1.title, u1.author_name, u1.series_id, u1.series_index) == ("NewTitle", "KeepMe", None, None)
+
+    # Moved into a new series resolves series_index
+    fake_pixiv_client.webview_responses[2001] = _wv(
+        2001, "Moved", author_id=20, series_id=601, series_title="NewS"
     )
+    fake_pixiv_client.series_responses[601] = {"novels": [SimpleNamespace(id=6000), SimpleNamespace(id=2001)]}
+    u2 = await sync_novel(2001, uow=uow, download_dir=str(tmp_path), source_registry=reg)
+    assert u2.series_id not in (None, 300)
+    assert (u2.series_name, u2.series_index) == ("NewS", 2)
 
-    updated = await sync_novel(
-        2001,
-        uow=uow,
-        client=fake_pixiv_client,
-        download_dir=str(tmp_path),
+    # force=True redownload must skip get_skip_keys and merge done outcomes -> has_epub=True
+    monkeypatch.setattr(
+        FailedNovelRepository,
+        "get_skip_keys",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not call")),
     )
-    assert updated.title == "NewTitle"
-    assert updated.author_name == "KeepMe"
-    assert updated.series_id is None
-    assert updated.series_index is None
-
-
-def test_delete_novel_single_lookup_and_oserror_resilience(
-    committed_session_factory,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from copixiv.features.novels.use_cases.delete_novel import delete_novel
-
-    uow = SqlUnitOfWork(committed_session_factory)
-    storage = FileStorage(str(tmp_path))
-    file_path = storage.save_novel_text(3001, "ToDel", "body")
-
-    with uow.begin():
-        uow.session.add(models.Author(author_id=30, author_name="Auth30", source_key="30"))
-        uow.session.flush()
-        uow.session.add(
-            models.Novel(
-                id=3001,
-                title="ToDel",
-                author_id=30,
-                path=str(file_path),
-                source="pixiv",
-                source_key="3001",
-                create_time=datetime.now(UTC),
-            )
-        )
-
-    def _boom(_path: str) -> None:
-        raise OSError("disk read-only")
-
-    monkeypatch.setattr(storage, "delete_novel_files", _boom)
-
-    delete_novel(3001, uow=uow, file_storage=storage)  # Must not raise OSError after DB commit
-
-    with uow.begin():
-        assert uow.session.get(models.Novel, 3001) is None
-
-    with pytest.raises(NotFoundError):
-        delete_novel(3001, uow=uow, file_storage=storage)
-
-
-@pytest.mark.asyncio
-async def test_ingest_merges_done_ids_and_skips_get_skip_ids_on_redownload(
-    committed_session_factory,
-    fake_pixiv_client,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from copixiv.features.failures.repo import FailedNovelRepository
-
-    class _DoneBatch:
-        def __init__(self) -> None:
-            self.outcomes: dict[int, str] = {}
-
-        async def await_all(self) -> list[tuple[int, str]]:
-            return []
-
-        def drain_outcomes(self) -> dict[int, str]:
-            out, self.outcomes = self.outcomes, {}
-            return out
-
-    class _DoneImageDownloader:
-        def new_batch(self) -> _DoneBatch:
-            return _DoneBatch()
-
-        async def process_novel_assets(self, data, *, force: bool = False, batch=None) -> None:
-            del force
-            batch.outcomes[data.id] = "done"
-
-    def _forbid_get_skip_ids(self, ids):
-        del self, ids
-        raise AssertionError("get_skip_ids must not be called when redownload=True")
-
-    monkeypatch.setattr(FailedNovelRepository, "get_skip_ids", _forbid_get_skip_ids)
-
-    storage = FileStorage(str(tmp_path))
-    fake_pixiv_client.webview_responses[4001] = _fake_webview(
-        4001,
-        title="WithImg",
-        author_id=40,
-        text="正文 [uploadedimage:1]",
+    fake_pixiv_client.webview_responses[4001] = _wv(
+        4001, "WithImg", author_id=40, text="正文 [uploadedimage:1]"
     )
     fake_pixiv_client.user_detail_responses[40] = {"user": {"id": 40, "name": "Auth40"}}
-
-    outcome = await ingest(
-        novels=[_fake_novel_info(4001, title="WithImg", author_id=40, author_name="Auth40")],
+    out = await ingest(
+        novels=[_info(4001, "WithImg", author_id=40, author_name="Auth40")],
         session_factory=committed_session_factory,
         client=fake_pixiv_client,
-        file_storage=storage,
-        image_downloader=_DoneImageDownloader(),
+        file_storage=FileStorage(str(tmp_path)),
+        image_downloader=_DummyDownloader(done=True),
         force=True,
     )
-    assert outcome.new_count == 1
-    with committed_session_factory() as session:
-        n4001 = session.get(models.Novel, 4001)
-        assert n4001 is not None
-        assert n4001.has_epub is True
-        assert n4001.file_missing is False
+    assert out.new_count == 1
+    with committed_session_factory() as s:
+        assert (
+            s.execute(select(models.Novel.has_epub).where(models.Novel.source_key == "4001")).scalar_one()
+            is True
+        )
 
 
 @pytest.mark.asyncio
-async def test_ingest_existing_meta_resolves_missing_series_index_and_skips_retired_or_indexed(
-    committed_session_factory,
-    fake_pixiv_client,
-    tmp_path: Path,
+async def test_ingest_series_index_resolution_and_failure_retry_limits(
+    committed_session_factory, fake_pixiv_client, tmp_path: Path
 ):
-    storage = FileStorage(str(tmp_path))
-    downloader = _DummyImageDownloader()
-
-    with committed_session_factory() as session:
-        session.add(models.Author(author_id=50, author_name="Auth50", source_key="50"))
-        session.add_all(
+    now = datetime.now(UTC)
+    with committed_session_factory() as s:
+        s.add(models.Author(author_id=50, author_name="Auth50", source_key="50"))
+        s.add_all(
             [
                 models.Series(series_id=500, series_name="S500", author_id=50, source_key="500"),
                 models.Series(
@@ -519,241 +401,255 @@ async def test_ingest_existing_meta_resolves_missing_series_index_and_skips_reti
                     author_id=50,
                     source_key="501",
                     index_sync_failures=3,
-                    index_sync_retired_at=datetime.now(UTC),
+                    index_sync_retired_at=now,
                 ),
             ]
         )
-        session.flush()
-        now = datetime.now(UTC)
-        session.add_all(
+        s.flush()
+        s.add_all(
             [
-                # Standalone novel later added to series 500 -> must resolve index
-                models.Novel(
-                    id=5001,
-                    title="Standalone->Series",
-                    author_id=50,
-                    source_key="5001",
-                    create_time=now,
-                ),
-                # Already indexed in series 500 -> must NOT trigger roster fetch on its own
+                models.Novel(id=5001, title="S2S", author_id=50, source_key="5001", create_time=now),
                 models.Novel(
                     id=5002,
-                    title="AlreadyIndexed",
+                    title="Idx",
                     author_id=50,
                     series_id=500,
                     series_index=1,
                     source_key="5002",
                     create_time=now,
                 ),
-                # Missing index in retired series 501 -> must NOT poll roster every round
                 models.Novel(
                     id=5003,
-                    title="RetiredSeries",
+                    title="Ret",
                     author_id=50,
                     series_id=501,
                     series_index=None,
                     source_key="5003",
                     create_time=now,
                 ),
+                models.Novel(id=7001, title="RetryOk", author_id=50, source_key="7001", create_time=now),
+                models.Novel(id=7002, title="RetryMax", author_id=50, source_key="7002", create_time=now),
             ]
         )
-        session.commit()
+        s.add_all(
+            [
+                models.FailedNovel(source="pixiv", source_key="7001", error_message="EPUB", failed_times=1),
+                models.FailedNovel(
+                    source="pixiv", source_key="7002", error_message="EPUB", failed_times=MAX_RETRIES
+                ),
+            ]
+        )
+        s.commit()
 
     fake_pixiv_client.series_responses[500] = {"novels": [SimpleNamespace(id=5002), SimpleNamespace(id=5001)]}
-
-    # First run: only 5001 needs roster resolution -> fetches series 500 once, skips 501
+    fake_pixiv_client.webview_responses[7001] = _wv(7001, "RetryOk", author_id=50)
     await ingest(
         [
-            _fake_novel_info(
-                5001,
-                title="Standalone->Series",
-                author_id=50,
-                series=SimpleNamespace(id=500, title="S500"),
-            ),
-            _fake_novel_info(
-                5002,
-                title="AlreadyIndexed",
-                author_id=50,
-                series=SimpleNamespace(id=500, title="S500"),
-            ),
-            _fake_novel_info(
-                5003,
-                title="RetiredSeries",
-                author_id=50,
-                series=SimpleNamespace(id=501, title="S501"),
-            ),
+            _info(5001, "S2S", author_id=50, series=SimpleNamespace(id=500, title="S500")),
+            _info(5002, "Idx", author_id=50, series=SimpleNamespace(id=500, title="S500")),
+            _info(5003, "Ret", author_id=50, series=SimpleNamespace(id=501, title="S501")),
+            _info(7001, "RetryOk", author_id=50),
+            _info(7002, "RetryMax", author_id=50),
         ],
         session_factory=committed_session_factory,
         client=fake_pixiv_client,
-        file_storage=storage,
-        image_downloader=downloader,
+        file_storage=FileStorage(str(tmp_path)),
+        image_downloader=_DummyDownloader(),
     )
-    assert fake_pixiv_client.calls == [("novel_series", (500, True))]
+    assert ("novel_series", (500, True)) in fake_pixiv_client.calls
+    assert ("webview_novel", 7001) in fake_pixiv_client.calls
+    assert (
+        "webview_novel",
+        7002,
+    ) not in fake_pixiv_client.calls
+    with committed_session_factory() as s:
+        assert (s.get(models.Novel, 5001).series_id, s.get(models.Novel, 5001).series_index) == (500, 2)  # type: ignore[union-attr]
+        assert s.execute(select(models.FailedNovel.source_key)).scalars().all() == ["7002"]
 
-    with committed_session_factory() as session:
-        n5001 = session.get(models.Novel, 5001)
-        assert n5001 is not None
-        assert n5001.series_id == 500
-        assert n5001.series_index == 2
-
-    # Second run: 5001 is now indexed -> zero novel_series calls
     fake_pixiv_client.calls.clear()
     await ingest(
         [
-            _fake_novel_info(
-                5001,
-                title="Standalone->Series",
-                author_id=50,
-                series=SimpleNamespace(id=500, title="S500"),
-            ),
-            _fake_novel_info(
-                5003,
-                title="RetiredSeries",
-                author_id=50,
-                series=SimpleNamespace(id=501, title="S501"),
-            ),
+            _info(5001, "S2S", author_id=50, series=SimpleNamespace(id=500, title="S500")),
+            _info(5003, "Ret", author_id=50, series=SimpleNamespace(id=501, title="S501")),
         ],
         session_factory=committed_session_factory,
         client=fake_pixiv_client,
-        file_storage=storage,
-        image_downloader=downloader,
+        file_storage=FileStorage(str(tmp_path)),
+        image_downloader=_DummyDownloader(),
     )
     assert fake_pixiv_client.calls == []
 
 
 @pytest.mark.asyncio
-async def test_sync_novel_resolves_series_index_when_added_to_or_moved_between_series(
-    committed_session_factory,
-    fake_pixiv_client,
-    tmp_path: Path,
+async def test_ingest_pixiv_colliding_with_esj_primary_keys_does_not_skip_or_corrupt(
+    committed_session_factory, fake_pixiv_client, tmp_path: Path
 ):
-    from copixiv.features.novels.use_cases.sync_novel import sync_novel
-
-    uow = SqlUnitOfWork(committed_session_factory)
-    with uow.begin():
-        uow.session.add(models.Author(author_id=60, author_name="Auth60", source_key="60"))
-        uow.session.add(models.Series(series_id=600, series_name="OldS", author_id=60, source_key="600"))
-        uow.session.flush()
-        uow.session.add(
+    """Pixiv external IDs colliding with ESJ surrogate PKs allocate new IDs and leave ESJ untouched."""
+    esj_aid, esj_sid, esj_nid = 90010, 90020, 90030
+    esj_path = str(tmp_path / "esj" / "book_90020" / "0001_ESJ原章节_90030.txt")
+    with committed_session_factory() as s:
+        s.add(models.Author(author_id=esj_aid, source="esj", source_key="uid:999", author_name="ESJ原作者"))
+        s.flush()
+        s.add(
+            models.Series(
+                series_id=esj_sid,
+                source="esj",
+                source_key="1746021105",
+                series_name="ESJ原书",
+                author_id=esj_aid,
+            )
+        )
+        s.flush()
+        s.add(
             models.Novel(
-                id=6001,
-                title="Moved",
-                author_id=60,
-                series_id=600,
-                series_index=5,
-                path=str(tmp_path / "6001.txt"),
-                source="pixiv",
-                source_key="6001",
+                id=esj_nid,
+                source="esj",
+                source_key="1746021105/123",
+                title="ESJ原章节",
+                author_id=esj_aid,
+                series_id=esj_sid,
+                series_index=1,
+                path=esj_path,
+                likes=5000,
+                views=99999,
+                char_count=3210,
+                tags=["esj_tag"],
+                body_locked=True,
                 create_time=datetime.now(UTC),
             )
         )
-
-    fake_pixiv_client.webview_responses[6001] = _fake_webview(
-        6001,
-        title="Moved",
-        author_id=60,
-        series_id=601,
-        series_title="NewS",
-    )
-    fake_pixiv_client.series_responses[601] = {"novels": [SimpleNamespace(id=6000), SimpleNamespace(id=6001)]}
-
-    updated = await sync_novel(
-        6001,
-        uow=uow,
-        client=fake_pixiv_client,
-        download_dir=str(tmp_path),
-    )
-    assert updated.series_id == 601
-    assert updated.series_name == "NewS"
-    assert updated.series_index == 2
-
-
-@pytest.mark.asyncio
-async def test_ingest_retries_existing_novel_with_retryable_failure_and_stops_at_max(
-    committed_session_factory,
-    fake_pixiv_client,
-    tmp_path: Path,
-):
-    from copixiv.features.failures.repo import MAX_RETRIES
+        s.flush()
+        er = EntityResolver(s)
+        for tbl, pk, nxt in (
+            ("author", "author_id", esj_aid + 1),
+            ("series", "series_id", esj_sid + 1),
+            ("novel", "id", esj_nid + 1),
+        ):
+            er.sync_sequence(tbl, pk, nxt)
+        s.commit()
 
     storage = FileStorage(str(tmp_path))
-    downloader = _DummyImageDownloader()
-
-    with committed_session_factory() as session:
-        session.add(models.Author(author_id=70, author_name="Auth70", source_key="70"))
-        session.flush()
-        now = datetime.now(UTC)
-        session.add_all(
-            [
-                models.Novel(
-                    id=7001,
-                    title="RetryableAsset",
-                    author_id=70,
-                    has_epub=False,
-                    file_missing=False,
-                    source_key="7001",
-                    create_time=now,
-                ),
-                models.Novel(
-                    id=7002,
-                    title="ExhaustedAsset",
-                    author_id=70,
-                    has_epub=False,
-                    file_missing=False,
-                    source_key="7002",
-                    create_time=now,
-                ),
-            ]
-        )
-        session.add_all(
-            [
-                models.FailedNovel(
-                    source="pixiv",
-                    source_key="7001",
-                    novel_id=7001,
-                    error_message="EPUB 不完整",
-                    failed_times=1,
-                ),
-                models.FailedNovel(
-                    source="pixiv",
-                    source_key="7002",
-                    novel_id=7002,
-                    error_message="EPUB 不完整",
-                    failed_times=MAX_RETRIES,
-                ),
-            ]
-        )
-        session.commit()
-
-    fake_pixiv_client.webview_responses[7001] = _fake_webview(7001, title="RetryableAsset", author_id=70)
-    await ingest(
+    fake_pixiv_client.webview_responses[esj_nid] = _wv(
+        esj_nid,
+        "Pixiv新书",
+        author_id=esj_aid,
+        series_id=esj_sid,
+        series_title="Pixiv新系列",
+        text="正文 [uploadedimage:1]",
+    )
+    fake_pixiv_client.user_detail_responses[esj_aid] = {"user": {"id": esj_aid, "name": "Pixiv新作者"}}
+    out = await ingest(
         [
-            _fake_novel_info(7001, title="RetryableAsset", author_id=70, author_name="Auth70"),
-            _fake_novel_info(7002, title="ExhaustedAsset", author_id=70, author_name="Auth70"),
+            _info(
+                esj_nid,
+                "Pixiv新书",
+                author_id=esj_aid,
+                author_name="Pixiv新作者",
+                series=SimpleNamespace(id=esj_sid, title="Pixiv新系列", index=1),
+            )
         ],
         session_factory=committed_session_factory,
         client=fake_pixiv_client,
         file_storage=storage,
-        image_downloader=downloader,
+        image_downloader=_DummyDownloader(done=True),
     )
-    assert ("webview_novel", 7001) in fake_pixiv_client.calls
-    assert ("webview_novel", 7002) not in fake_pixiv_client.calls
-    with committed_session_factory() as session:
+    assert (out.new_count, out.new_titles) == (1, ["Pixiv新书"])
+    assert (
+        "webview_novel",
+        esj_nid,
+    ) in fake_pixiv_client.calls
+
+    with committed_session_factory() as s:
+        en = s.get(models.Novel, esj_nid)
+        assert en is not None
         assert (
-            session.execute(
-                select(models.FailedNovel).where(
-                    models.FailedNovel.source == "pixiv",
-                    models.FailedNovel.source_key == "7001",
+            en.source,
+            en.title,
+            en.likes,
+            en.views,
+            en.char_count,
+            en.tags,
+            en.path,
+        ) == ("esj", "ESJ原章节", 5000, 99999, 3210, ["esj_tag"], esj_path)
+        assert s.get(models.Author, esj_aid).author_name == "ESJ原作者"  # type: ignore[union-attr]
+        assert s.get(models.Series, esj_sid).series_name == "ESJ原书"  # type: ignore[union-attr]
+        pn = s.execute(
+            select(models.Novel).where(
+                models.Novel.source == "pixiv", models.Novel.source_key == str(esj_nid)
+            )
+        ).scalar_one()
+        assert pn.id != esj_nid
+        assert pn.has_epub is True
+        assert Path(pn.path).is_file()
+        assert s.get(models.Author, pn.author_id).author_id != esj_aid  # type: ignore[union-attr]
+        assert s.get(models.Series, pn.series_id).series_id != esj_sid  # type: ignore[union-attr]
+        pn_id = pn.id
+
+    # Repeat ingest deduplicates cleanly; direct source_keys bypasses ESJ body_locked=True
+    fake_pixiv_client.calls.clear()
+    out2 = await ingest(
+        [
+            _info(
+                esj_nid,
+                "Pixiv新书_v2",
+                author_id=esj_aid,
+                author_name="Pixiv新作者",
+                series=SimpleNamespace(id=esj_sid, title="Pixiv新系列", index=1),
+            )
+        ],
+        session_factory=committed_session_factory,
+        client=fake_pixiv_client,
+        file_storage=storage,
+        image_downloader=_DummyDownloader(done=True),
+    )
+    assert out2.new_count == 0
+    assert ("webview_novel", esj_nid) not in fake_pixiv_client.calls
+    with committed_session_factory() as s:
+        assert s.get(models.Novel, esj_nid).title == "ESJ原章节"  # type: ignore[union-attr]
+        assert s.get(models.Novel, pn_id).title == "Pixiv新书_v2"  # type: ignore[union-attr]
+
+    fake_pixiv_client.calls.clear()
+    await ingest(
+        source_keys=[str(esj_nid)],
+        force=True,
+        session_factory=committed_session_factory,
+        client=fake_pixiv_client,
+        file_storage=storage,
+        image_downloader=_DummyDownloader(done=True),
+    )
+    assert ("webview_novel", esj_nid) in fake_pixiv_client.calls
+    with committed_session_factory() as s:
+        assert s.get(models.Novel, esj_nid).body_locked is True  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_ingest_allocates_ids_ascending_and_preserves_second_precision_create_date(
+    committed_session_factory, fake_pixiv_client, tmp_path: Path
+):
+    """Newest-first feed items still allocate older < newer IDs and preserve listing timestamps."""
+    older = _info(8100, "Older", author_id=80, author_name="Auth80", create_date="2026-12-22T14:25:36+09:00")
+    newer = _info(8200, "Newer", author_id=80, author_name="Auth80", create_date="2026-12-25T03:12:45+09:00")
+    fake_pixiv_client.webview_responses[8100] = _wv(8100, "Older", author_id=80, cdate="2026-12-22")
+    fake_pixiv_client.webview_responses[8200] = _wv(8200, "Newer", author_id=80, cdate="2026-12-25")
+    fake_pixiv_client.user_detail_responses[80] = {"user": {"id": 80, "name": "Auth80"}}
+
+    out = await ingest(
+        [newer, older],
+        session_factory=committed_session_factory,
+        client=fake_pixiv_client,
+        file_storage=FileStorage(str(tmp_path)),
+        image_downloader=_DummyDownloader(),
+    )
+    assert out.new_count == 2
+    with committed_session_factory() as s:
+        rows = {
+            r.source_key: r
+            for r in s.execute(
+                select(models.Novel).where(
+                    models.Novel.source == "pixiv", models.Novel.source_key.in_(["8100", "8200"])
                 )
-            ).scalar_one_or_none()
-            is None
-        )
-        assert (
-            session.execute(
-                select(models.FailedNovel).where(
-                    models.FailedNovel.source == "pixiv",
-                    models.FailedNovel.source_key == "7002",
-                )
-            ).scalar_one_or_none()
-            is not None
-        )
+            ).scalars()
+        }
+        assert rows["8100"].id < rows["8200"].id
+        assert rows["8100"].create_time.astimezone(UTC) == datetime(2026, 12, 22, 5, 25, 36, tzinfo=UTC)
+        assert rows["8200"].create_time.astimezone(UTC) == datetime(2026, 12, 24, 18, 12, 45, tzinfo=UTC)

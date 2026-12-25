@@ -6,13 +6,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from tests.factories import make_local_novel
+from tests.factories import make_local_novel, seed_novels
 
 from copixiv.core.draft import build_novel
 from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.library.ingest import ingest_uploads
-from copixiv.features.novels.ingest import persist_novels
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.novels.use_cases.batch_edit_metadata import (
     batch_edit_metadata,
@@ -29,7 +28,7 @@ async def test_parent_name_sync_across_write_paths(uow: SqlUnitOfWork, tmp_path:
 
     # 1. persist_novels: syncs Author.author_name, Series.series_name, Series.author_id
     with uow.begin():
-        persist_novels(
+        seed_novels(
             uow,
             [
                 build_novel(
@@ -54,8 +53,10 @@ async def test_parent_name_sync_across_write_paths(uow: SqlUnitOfWork, tmp_path:
         assert s100.series_name == "S100"
         assert s100.author_id == 10
 
-    # 2. ingest_uploads: syncs preset author name
+    # 2. ingest_uploads: syncs preset author name on existing author row
     with uow.begin():
+        uow.session.add(models.Author(author_id=20, source="pixiv", source_key="20", author_name=None))
+        uow.session.flush()
         res = ingest_uploads(
             uow.session,
             storage,
@@ -94,7 +95,7 @@ async def test_parent_name_sync_across_write_paths(uow: SqlUnitOfWork, tmp_path:
 
 def test_passive_upsert_skips_view_and_small_like_churn(uow: SqlUnitOfWork):
     with uow.begin():
-        persist_novels(
+        seed_novels(
             uow,
             [
                 build_novel(
@@ -109,13 +110,13 @@ def test_passive_upsert_skips_view_and_small_like_churn(uow: SqlUnitOfWork):
             ],
         )
 
-    # Pure view bump + tiny like jitter (<5) without force_update -> skipped
+    # Pure view bump + tiny like jitter (<5) via refresh_passive_metadata -> skipped
     with uow.begin():
-        persist_novels(
-            uow,
+        SQLAlchemyNovelRepository(uow.session).refresh_passive_metadata(
             [
                 build_novel(
                     id=7001,
+                    source_key="7001",
                     title="Quiet",
                     author_id=1,
                     author_name="A",
@@ -132,11 +133,11 @@ def test_passive_upsert_skips_view_and_small_like_churn(uow: SqlUnitOfWork):
 
     # Like delta >= 5 -> triggers update (refreshing both like and view)
     with uow.begin():
-        persist_novels(
-            uow,
+        SQLAlchemyNovelRepository(uow.session).refresh_passive_metadata(
             [
                 build_novel(
                     id=7001,
+                    source_key="7001",
                     title="Quiet",
                     author_id=1,
                     author_name="A",
@@ -151,13 +152,13 @@ def test_passive_upsert_skips_view_and_small_like_churn(uow: SqlUnitOfWork):
         assert row.likes == 106
         assert row.views == 980
 
-    # Explicit force_update -> always applies even for tiny deltas
+    # persist_downloaded_novels always applies even for tiny deltas
     with uow.begin():
-        persist_novels(
-            uow,
+        SQLAlchemyNovelRepository(uow.session).persist_downloaded_novels(
             [
                 build_novel(
                     id=7001,
+                    source_key="7001",
                     title="Quiet",
                     author_id=1,
                     author_name="A",
@@ -166,7 +167,6 @@ def test_passive_upsert_skips_view_and_small_like_churn(uow: SqlUnitOfWork):
                     char_count=1000,
                 )
             ],
-            force_update=["author_id"],
         )
         row = uow.session.get(models.Novel, 7001)
         assert row is not None

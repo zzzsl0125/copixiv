@@ -104,7 +104,6 @@ def test_default_export_format_wired_across_downloads_and_batch_preview(
                 likes=500,
                 char_count=1000,
                 create_time=now,
-                ingested_at=now,
             )
         )
         s.commit()
@@ -178,7 +177,6 @@ def test_typed_selection_endpoints_handle_mixed_novels_and_folded_series(
                     char_count=1000,
                     tags=["magic"],
                     create_time=now,
-                    ingested_at=now,
                 ),
                 models.Novel(
                     id=20,
@@ -189,7 +187,6 @@ def test_typed_selection_endpoints_handle_mixed_novels_and_folded_series(
                     char_count=2000,
                     tags=["romance"],
                     create_time=now,
-                    ingested_at=now,
                 ),
                 models.Novel(
                     id=30,
@@ -203,7 +200,6 @@ def test_typed_selection_endpoints_handle_mixed_novels_and_folded_series(
                     char_count=1500,
                     tags=["magic"],
                     create_time=now,
-                    ingested_at=now,
                 ),
             ]
         )
@@ -270,7 +266,7 @@ def test_entity_combobox_create_import_and_patch_has_zero_pixiv_side_effects(
                 "user": {"id": 88801, "name": "PixivImportedAuthor"},
             }
         }
-        app.state.client = fake
+        app.state.source_registry.get(SOURCE_PIXIV).set_client(fake)
 
         # 1. PATCH with unknown author_id fails locally WITHOUT calling Pixiv API!
         bad_patch = client.patch("/api/novels/500", json={"author_id": 88801})

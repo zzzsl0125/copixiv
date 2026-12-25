@@ -339,13 +339,13 @@ async def test_fetch_novel_and_assets_has_epub_only_none_when_stored_path_and_no
                 )
 
         # Pre-create the text file on disk so body_unchanged() returns True (rewrote=False)
-        expected_path = storage.save_novel_text(77, "SameTitle", "已有正文内容")
+        expected_path = storage.save_novel_text(77, "SameTitle", "已有正文内容", source="pixiv")
 
         try:
             batch1 = pipeline.new_batch()
             # New DB row (stored_path=None) even though file was already on disk -> has_epub preserved
             draft_new = await fetch_novel_and_assets(
-                77,
+                "77",
                 _FakeClient(),  # type: ignore[arg-type]
                 storage,
                 pipeline,
@@ -361,7 +361,7 @@ async def test_fetch_novel_and_assets_has_epub_only_none_when_stored_path_and_no
             batch2 = pipeline.new_batch()
             # Existing DB row (stored_path set) and unchanged -> has_epub=None
             draft_existing = await fetch_novel_and_assets(
-                77,
+                "77",
                 _FakeClient(),  # type: ignore[arg-type]
                 storage,
                 pipeline,

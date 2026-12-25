@@ -313,3 +313,17 @@ def test_epub_builder_zero_embedded_images_does_not_overwrite_existing_epub(tmp_
     assert res.output_path == existing_epub
     assert existing_epub.read_bytes() == sentinel_bytes
     assert not list(target_txt.parent.glob(".*.tmp"))
+
+
+def test_render_illust_img_html_escapes_xml_special_chars_in_img_id():
+    from copixiv.storage.epub.builder import _render_illust_img_html
+
+    img_id = 'a&b<"c">'
+    snippet = _render_illust_img_html(f"images/{img_id}.jpg", f"Image {img_id}")
+    assert 'src="images/a&amp;b&lt;&quot;c&quot;&gt;.jpg"' in snippet
+    assert 'alt="Image a&amp;b&lt;&quot;c&quot;&gt;"' in snippet
+    el = ET.fromstring(snippet)
+    img = el.find("img")
+    assert img is not None
+    assert img.attrib["src"] == f"images/{img_id}.jpg"
+    assert img.attrib["alt"] == f"Image {img_id}"

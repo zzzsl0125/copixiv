@@ -121,9 +121,12 @@ async def test_native_oauth_webview_and_api_endpoints_with_respx():
 
             wv = await client.webview_novel(1001)
             draft = build_from_webview(wv)
-            assert draft.id == 1001
-            assert draft.author_id == 88
-            assert draft.series_id == 500
+            assert draft.id is None
+            assert draft.source_key == "1001"
+            assert draft.author_id is None
+            assert draft.author_source_key == "88"
+            assert draft.series_id is None
+            assert draft.series_source_key == "500"
             assert draft.series_index == 3
             assert draft.images is None
 

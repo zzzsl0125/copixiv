@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import pytest
+from tests.factories import seed_novels
 
 from copixiv.core.draft import build_novel
 from copixiv.core.exceptions import ValidationError
 from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
-from copixiv.features.novels.ingest import persist_novels
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
 from copixiv.features.tags.repo import SQLAlchemyTagRepository
 
@@ -26,7 +26,7 @@ def _candidate_counts(tag_repo: SQLAlchemyTagRepository, target_tag: str) -> dic
 
 def test_rust_tag_index_tracks_insert_update_delete_without_pg_tag_table(uow: SqlUnitOfWork):
     with uow.begin():
-        persist_novels(
+        seed_novels(
             uow,
             [
                 build_novel(
@@ -90,7 +90,7 @@ def test_rust_tag_index_tracks_insert_update_delete_without_pg_tag_table(uow: Sq
 
 def test_aliased_tags_excluded_until_alias_deleted(uow: SqlUnitOfWork):
     with uow.begin():
-        persist_novels(
+        seed_novels(
             uow,
             [
                 build_novel(
@@ -155,7 +155,7 @@ def test_alias_single_hop_and_cycle_guards(uow: SqlUnitOfWork):
 
 def test_apply_alias_retroactively_deduplicates_tags_and_updates_counts(uow: SqlUnitOfWork):
     with uow.begin():
-        persist_novels(
+        seed_novels(
             uow,
             [
                 build_novel(
@@ -195,7 +195,7 @@ def test_apply_alias_retroactively_deduplicates_tags_and_updates_counts(uow: Sql
 
 def test_suggest_aliases_end_to_end_via_rust_tag_index(uow: SqlUnitOfWork):
     with uow.begin():
-        persist_novels(
+        seed_novels(
             uow,
             [
                 build_novel(id=101, title="N1", author_id=1, author_name="A", tags=["百合", "百合漫画"]),
@@ -229,7 +229,7 @@ def test_suggest_aliases_end_to_end_via_rust_tag_index(uow: SqlUnitOfWork):
         assert tag_repo.suggest_aliases(limit=5, offset=0, target_tag="aliased_tgt")["items"] == []
 
         # New novel committed -> TagIndex syncs incrementally without restart
-        persist_novels(
+        seed_novels(
             uow,
             [build_novel(id=104, title="N4", author_id=1, author_name="A", tags=["百合小説"])],
         )
