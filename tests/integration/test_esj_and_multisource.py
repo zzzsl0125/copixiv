@@ -1266,3 +1266,193 @@ def test_esj_chapter_url_search_resolves_folded_series_card(committed_session_fa
         assert len(novels) == 1
         assert novels[0]["series_id"] == sid
         assert novels[0]["is_series"] is True
+
+
+@pytest.mark.asyncio
+async def test_esj_body_locked_survives_force_ingest_book_and_ingest_chapter(
+    committed_session_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """body_locked ESJ chapters keep .txt/.epub/has_epub/char_count untouched under force=True."""
+    _fast_sleep_patch(monkeypatch)
+    uow = SqlUnitOfWork(committed_session_factory)
+    http_manager, _reg, source_service, _storage, pipeline, ingestor = _make_ingestor_stack(
+        committed_session_factory, tmp_path
+    )
+    source_service.update_config(uow, SOURCE_ESJ, enabled=True, config={"request_interval_sec": 0.0})
+
+    png_bytes = make_image_bytes("PNG", (10, 120, 200))
+    outline_v1 = make_esj_outline_html(
+        title="鎖定測試書",
+        author_name="作者鎖",
+        views="100",
+        likes="10",
+        tag_widgets=(("奇幻",),),
+        chapters=(
+            ("/forum/500/5001.html", "第一章 鎖定章", False),
+            ("/forum/500/5002.html", "第二章 正常章", False),
+        ),
+    )
+
+    try:
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{_ESJ}/detail/500.html").mock(return_value=httpx.Response(200, text=outline_v1))
+            mock.get(f"{_ESJ}/forum/500/5001.html").mock(
+                return_value=_ch_resp("第一章 鎖定章", "原始正文", image_srcs=["/assets/img/l1.png"])
+            )
+            mock.get(f"{_ESJ}/forum/500/5002.html").mock(
+                return_value=_ch_resp("第二章 正常章", "正常初版正文")
+            )
+            mock.get(f"{_ESJ}/assets/img/l1.png").mock(return_value=httpx.Response(200, content=png_bytes))
+            await ingestor.ingest_book(SOURCE_ESJ, "500", force=False)
+
+        with committed_session_factory() as s:
+            n1 = s.execute(select(models.Novel).where(models.Novel.source_key == "500/5001")).scalar_one()
+            n2 = s.execute(select(models.Novel).where(models.Novel.source_key == "500/5002")).scalar_one()
+            n1_id, n2_id = int(n1.id), int(n2.id)
+            assert n1.path is not None
+            assert n2.path is not None
+            n1_txt = Path(n1.path)
+            n1_epub = n1_txt.with_suffix(".epub")
+            n2_txt = Path(n2.path)
+            assert n1.has_epub is True
+            assert n1_epub.exists()
+
+        sentinel_txt = "【本地鎖定修改正文，絕不可覆蓋】"
+        sentinel_epub = b"SENTINEL_EPUB_BYTES_12345"
+        n1_txt.write_text(sentinel_txt, encoding="utf-8")
+        n1_epub.write_bytes(sentinel_epub)
+        with uow.begin():
+            row = uow.session.get(models.Novel, n1_id)
+            assert row is not None
+            row.body_locked = True
+            row.char_count = 999
+
+        outline_v2 = make_esj_outline_html(
+            title="鎖定測試書",
+            author_name="作者鎖",
+            views="88,888",
+            likes="7,777",
+            tag_widgets=(("奇幻", "新標籤"),),
+            chapters=(
+                ("/forum/500/5002.html", "第二章 正常章", False),
+                ("/forum/500/5001.html", "第一章 鎖定章", False),
+            ),
+        )
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{_ESJ}/detail/500.html").mock(return_value=httpx.Response(200, text=outline_v2))
+            mock.get(f"{_ESJ}/forum/500/5002.html").mock(
+                return_value=_ch_resp("第二章 正常章修訂", "正常章強制刷新後正文")
+            )
+            await ingestor.ingest_book(SOURCE_ESJ, "500", force=True)
+
+        assert n1_txt.read_text(encoding="utf-8") == sentinel_txt
+        assert n1_epub.read_bytes() == sentinel_epub
+        assert n2_txt.read_text(encoding="utf-8") == "正常章強制刷新後正文"
+        with committed_session_factory() as s:
+            r1 = s.get(models.Novel, n1_id)
+            r2 = s.get(models.Novel, n2_id)
+            assert r1 is not None
+            assert r2 is not None
+            assert (r1.has_epub, r1.char_count, r1.series_index, r1.likes, r1.views) == (
+                True,
+                999,
+                2,
+                7777,
+                88888,
+            )
+            assert "新標籤" in r1.tags
+            assert r2.series_index == 1
+
+        outline_v3 = make_esj_outline_html(
+            title="鎖定測試書",
+            author_name="作者鎖",
+            views="111,111",
+            likes="9,999",
+            tag_widgets=(("奇幻", "單章標籤"),),
+            chapters=(
+                ("/forum/500/5002.html", "第二章 正常章", False),
+                ("/forum/500/5001.html", "第一章 鎖定章新標題", False),
+            ),
+        )
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{_ESJ}/detail/500.html").mock(return_value=httpx.Response(200, text=outline_v3))
+            mock.get(f"{_ESJ}/forum/500/5001.html").mock(
+                return_value=_ch_resp(
+                    "第一章 鎖定章新標題",
+                    "遠端新正文應被忽略",
+                    image_srcs=["/assets/img/should_not_fetch.png"],
+                )
+            )
+            await ingestor.ingest_chapter(SOURCE_ESJ, "500", "5001", force=True)
+
+        assert n1_txt.read_text(encoding="utf-8") == sentinel_txt
+        assert n1_epub.read_bytes() == sentinel_epub
+        with committed_session_factory() as s:
+            r1 = s.get(models.Novel, n1_id)
+            assert r1 is not None
+            assert (r1.title, r1.has_epub, r1.char_count, r1.likes, r1.views) == (
+                "第一章 鎖定章新標題",
+                True,
+                999,
+                9999,
+                111111,
+            )
+            assert "單章標籤" in r1.tags
+    finally:
+        await pipeline.aclose()
+        await http_manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_esj_sync_chapter_with_images_builds_epub(
+    committed_session_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """sync_chapter builds EPUB and flips has_epub=True when newly synced body adds images."""
+    _fast_sleep_patch(monkeypatch)
+    uow = SqlUnitOfWork(committed_session_factory)
+    http_manager, _reg, source_service, _storage, pipeline, ingestor = _make_ingestor_stack(
+        committed_session_factory, tmp_path
+    )
+    source_service.update_config(uow, SOURCE_ESJ, enabled=True, config={"request_interval_sec": 0.0})
+
+    outline = make_esj_outline_html(
+        title="插圖同步書",
+        author_name="作者圖",
+        chapters=(("/forum/600/6001.html", "第一章", False),),
+    )
+    png_bytes = make_image_bytes("PNG", (30, 180, 90))
+
+    try:
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{_ESJ}/detail/600.html").mock(return_value=httpx.Response(200, text=outline))
+            mock.get(f"{_ESJ}/forum/600/6001.html").mock(return_value=_ch_resp("第一章", "純文字正文"))
+            await ingestor.ingest_book(SOURCE_ESJ, "600", force=False)
+
+        with committed_session_factory() as s:
+            n1 = s.execute(select(models.Novel).where(models.Novel.source_key == "600/6001")).scalar_one()
+            n1_id = int(n1.id)
+            assert n1.path is not None
+            n1_epub = Path(n1.path).with_suffix(".epub")
+            assert n1.has_epub is False
+            assert not n1_epub.exists()
+
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{_ESJ}/detail/600.html").mock(return_value=httpx.Response(200, text=outline))
+            mock.get(f"{_ESJ}/forum/600/6001.html").mock(
+                return_value=_ch_resp(
+                    "第一章 插圖版",
+                    "含圖正文",
+                    image_srcs=["/assets/img/sync_pic.png"],
+                )
+            )
+            mock.get(f"{_ESJ}/assets/img/sync_pic.png").mock(
+                return_value=httpx.Response(200, content=png_bytes)
+            )
+            updated = await ingestor.sync_chapter(n1_id, uow=uow)
+
+        assert updated.has_epub is True
+        assert n1_epub.exists()
+        assert epub_state.inspect_epub(n1_epub) == (True, True)
+    finally:
+        await pipeline.aclose()
+        await http_manager.aclose()

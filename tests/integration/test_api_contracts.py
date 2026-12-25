@@ -150,7 +150,7 @@ def test_scheduled_tasks_lifecycle_notify_and_legacy_cron(db_session_factory, tm
         assert client.delete(f"/api/tasks/scheduled/{tid}").status_code == 204
 
 
-def test_credentials_validation_masking_and_reorder_skips_reload(
+def test_credentials_validation_masking_and_reorder_reloads(
     db_session_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     app = make_test_app(db_session_factory, tmp_path)
@@ -209,13 +209,14 @@ def test_credentials_validation_masking_and_reorder_skips_reload(
             "acc2": False,
         }
 
-        reloads: list[object] = []
+        reloads: list[list[dict[str, object]]] = []
         monkeypatch.setattr(pool, "reload_from_tokens", lambda t: reloads.append(t))
         assert (
             client.post("/api/sources/pixiv/credentials/reorder", json=[d2["id"], d1["id"]]).status_code
             == 200
         )
-        assert reloads == []
+        assert len(reloads) == 1
+        assert [row["name"] for row in reloads[0]] == ["acc2", "acc1"]
         monkeypatch.undo()
         assert client.delete(f"/api/sources/pixiv/credentials/{d2['id']}").status_code == 204
         assert [a.username for a in pool.accounts] == ["acc1"]

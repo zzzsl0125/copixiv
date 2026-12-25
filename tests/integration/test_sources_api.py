@@ -409,12 +409,31 @@ def test_credentials_crud_unique_follow_masking_and_reorder(
         assert client.post("/api/sources/pixiv/credentials/reorder", json=[c2["id"], c1["id"]]).json() == {
             "ok": True
         }
-        assert reloads == []
+        assert len(reloads) == 1
+        assert [row["name"] for row in reloads[0]] == ["long_acc", "short_acc"]
         monkeypatch.undo()
         assert [(i["id"], i["sort_index"]) for i in client.get("/api/sources/pixiv/credentials").json()] == [
             (c2["id"], 0),
             (c1["id"], 1),
         ]
+
+        esj_c1 = client.post(
+            "/api/sources/esj/credentials",
+            json={"name": "esj1", "kind": "cookie", "secret": {"cookie": "PHPSESSID=1"}},
+        ).json()
+        esj_c2 = client.post(
+            "/api/sources/esj/credentials",
+            json={"name": "esj2", "kind": "cookie", "secret": {"cookie": "PHPSESSID=2"}},
+        ).json()
+        esj_http = app.state.http_manager.get_client(SOURCE_ESJ)
+        esj_http.cookies.set("PHPSESSID", "stale", domain="www.esjzone.cc", path="/")
+        esj_plugin = app.state.source_registry.get(SOURCE_ESJ)
+        esj_plugin._client._session_set(esj_http).add(("https://www.esjzone.cc", esj_c1["id"], "u"))
+        assert client.post(
+            "/api/sources/esj/credentials/reorder", json=[esj_c2["id"], esj_c1["id"]]
+        ).json() == {"ok": True}
+        assert len(esj_http.cookies.jar) == 0
+        assert len(esj_plugin._client._logged_in_sessions) == 0
 
         assert (
             client.put(f"/api/sources/pixiv/credentials/{c1['id']}", json={"valid": False}).status_code == 200
@@ -438,6 +457,10 @@ def test_entity_resolver_and_tag_alias_resolver(uow: SqlUnitOfWork):
         assert ae > 0
         assert er.resolve_author("esj", "ext_1", name="E2") == ae
         assert er.resolve_author("esj", "ext_2", name="E3") != ae
+        # Case-insensitive deduplication for ESJ name: keys without DB migration.
+        alice_upper = er.resolve_author(SOURCE_ESJ, "name:Alice", name="Alice")
+        alice_lower = er.resolve_author(SOURCE_ESJ, "name:alice", name="alice")
+        assert alice_lower == alice_upper
         se = er.resolve_series("esj", "es_1", name="ES1", author_id=ae)
         assert se > 0
         assert er.resolve_series("esj", "es_1", name="ES2", author_id=ae) == se
@@ -600,3 +623,28 @@ async def test_fetch_special_follow_and_delete_author_hooks(committed_session_fa
     finally:
         await dlr.aclose()
         await hm.aclose()
+
+
+def test_source_service_parse_ref_uses_cached_runtime_config_without_on_reload(
+    committed_session_factory,
+):
+    from copixiv.core.sources import ParsedSourceRef, SourceRuntimeConfig
+    from copixiv.sources import build_default_source_registry
+
+    hm = SourceHttpManager()
+    reg = build_default_source_registry(http_manager=hm)
+    svc = SourceService(committed_session_factory, reg, hm)
+    svc._runtime_cache[SOURCE_ESJ] = SourceRuntimeConfig.from_values(
+        SOURCE_ESJ, True, {"base_url": "https://alt-mirror.example"}
+    )
+    esj_plugin = reg.get(SOURCE_ESJ)
+    assert esj_plugin is not None
+    assert esj_plugin.parse_ref("https://alt-mirror.example/detail/555.html") is None
+    assert svc.parse_ref("https://alt-mirror.example/detail/555.html") == ParsedSourceRef(
+        source=SOURCE_ESJ,
+        kind="book",
+        series_key="555",
+        chapter_key=None,
+        normalized_ref="https://alt-mirror.example/detail/555.html",
+    )
+    asyncio.run(hm.aclose())

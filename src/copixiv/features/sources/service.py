@@ -14,6 +14,7 @@ from copixiv.core.settings import is_masked_secret, mask_secret_value
 from copixiv.core.sources import (
     FOLD_SERIES_SETTING_KEY,
     CredentialKindSpec,
+    ParsedSourceRef,
     SourceCapability,
     SourceCredentialRecord,
     SourcePlugin,
@@ -483,6 +484,22 @@ class SourceService:
             self.get_runtime_config(source),
         )
 
+    def parse_ref(
+        self,
+        raw: str,
+        preferred_source: str | None = None,
+    ) -> ParsedSourceRef | None:
+        """Parse a URL or ID reference using cached runtime configs for all registered sources."""
+        runtime_configs = {
+            plugin.manifest.source: self.get_runtime_config(plugin.manifest.source)
+            for plugin in self.registry.all_plugins()
+        }
+        return self.registry.parse_ref(
+            raw,
+            preferred_source=preferred_source,
+            runtime_configs=runtime_configs,
+        )
+
     # ------------------------------------------------------------------
     # Config & test API operations
     # ------------------------------------------------------------------
@@ -694,12 +711,14 @@ class SourceService:
         source: str,
         ids: list[int],
     ) -> int:
-        """Persist new credential priority ordering for *source* without reloading runtime pools."""
+        """Persist new credential priority ordering for *source* and hot-reload its runtime."""
         self._require_plugin(source)
-        return run_write_transaction_sync(
+        count = run_write_transaction_sync(
             uow,
             lambda tx: SQLAlchemySourceRepository(tx.session).reorder_credentials(source, ids),
         )
+        self.reload_source(uow, source)
+        return count
 
 
 __all__ = ["SourceService"]

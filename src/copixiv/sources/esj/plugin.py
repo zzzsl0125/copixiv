@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from copixiv.core.exceptions import ValidationError
 from copixiv.core.models import SOURCE_ESJ
@@ -23,7 +23,7 @@ from copixiv.core.sources import (
     SourceTestResult,
 )
 from copixiv.log import logger
-from copixiv.sources.base import BaseSourcePlugin
+from copixiv.sources.base import BaseSourcePlugin, BookChapterPluginMixin
 from copixiv.sources.esj.client import (
     EsjChallengeError,
     EsjClient,
@@ -45,10 +45,73 @@ from copixiv.sources.esj.parser import (
 from copixiv.sources.http import SourceHttpManager
 
 
-class EsjSourcePlugin(BaseSourcePlugin):
+class EsjSourcePlugin(BookChapterPluginMixin, BaseSourcePlugin):
     """Source plugin for ESJZone books and forum chapters."""
 
     config_model = EsjConfig
+    manifest: ClassVar[SourceManifest] = SourceManifest(
+        source=SOURCE_ESJ,
+        display_name="ESJZone",
+        badge_label="ESJ",
+        badge_class="bg-indigo-100 text-indigo-800",
+        enabled_by_default=False,
+        capabilities=frozenset(
+            {
+                SourceCapability.FETCH_BY_REF,
+                SourceCapability.SYNC_NOVEL,
+                SourceCapability.RETRY_FAILURE,
+                SourceCapability.AUTH_POOL,
+                SourceCapability.AUTHOR_FEED,
+                SourceCapability.TEST_CONNECTION,
+            }
+        ),
+        editable_fields=("series_index", "tags", "create_time"),
+        allow_proxy_config=True,
+        shelf=SourceShelfDef(
+            label="ESJ",
+            source=SOURCE_ESJ,
+            icon="book-marked",
+            intake_action="ref_fetch",
+            intake_placeholder="输入 ESJ 书本或章节 URL...",
+            intake_button_text="抓取 ESJ",
+        ),
+        credential_kinds=(
+            CredentialKindSpec(
+                kind="cookie",
+                label="Cookie 凭据",
+                secret_fields=(
+                    CredentialFieldSpec(
+                        key="cookie",
+                        label="Cookie",
+                        field_type="secret",
+                        required=True,
+                    ),
+                ),
+                meta_fields=(),
+                supports_reorder=True,
+            ),
+            CredentialKindSpec(
+                kind="password",
+                label="账号密码",
+                secret_fields=(
+                    CredentialFieldSpec(
+                        key="username",
+                        label="账号",
+                        field_type="string",
+                        required=True,
+                    ),
+                    CredentialFieldSpec(
+                        key="password",
+                        label="密码",
+                        field_type="secret",
+                        required=True,
+                    ),
+                ),
+                meta_fields=(),
+                supports_reorder=True,
+            ),
+        ),
+    )
 
     def __init__(
         self,
@@ -67,75 +130,6 @@ class EsjSourcePlugin(BaseSourcePlugin):
             default_request_interval=self._default_request_interval,
         )
 
-        self.manifest = SourceManifest(
-            source=SOURCE_ESJ,
-            display_name="ESJZone",
-            badge_label="ESJ",
-            badge_class="bg-indigo-100 text-indigo-800",
-            enabled_by_default=False,
-            capabilities=frozenset(
-                {
-                    SourceCapability.FETCH_BY_REF,
-                    SourceCapability.SYNC_NOVEL,
-                    SourceCapability.RETRY_FAILURE,
-                    SourceCapability.AUTH_POOL,
-                    SourceCapability.AUTHOR_FEED,
-                    SourceCapability.TEST_CONNECTION,
-                }
-            ),
-            editable_fields=("series_index", "tags", "create_time"),
-            allow_proxy_config=True,
-            shelf=SourceShelfDef(
-                section_id="esj",
-                label="ESJ",
-                source=SOURCE_ESJ,
-                min_like=0,
-                min_text=0,
-                order_by="create_time",
-                order_direction="DESC",
-                icon="book-marked",
-                intake_action="ref_fetch",
-                intake_placeholder="输入 ESJ 书本或章节 URL...",
-                intake_button_text="抓取 ESJ",
-            ),
-            credential_kinds=(
-                CredentialKindSpec(
-                    kind="cookie",
-                    label="Cookie 凭据",
-                    secret_fields=(
-                        CredentialFieldSpec(
-                            key="cookie",
-                            label="Cookie",
-                            field_type="secret",
-                            required=True,
-                        ),
-                    ),
-                    meta_fields=(),
-                    supports_reorder=True,
-                ),
-                CredentialKindSpec(
-                    kind="password",
-                    label="账号密码",
-                    secret_fields=(
-                        CredentialFieldSpec(
-                            key="username",
-                            label="账号",
-                            field_type="string",
-                            required=True,
-                        ),
-                        CredentialFieldSpec(
-                            key="password",
-                            label="密码",
-                            field_type="secret",
-                            required=True,
-                        ),
-                    ),
-                    meta_fields=(),
-                    supports_reorder=True,
-                ),
-            ),
-        )
-
     def default_config(self) -> dict[str, Any]:
         return EsjConfig(
             request_interval_sec=self._default_request_interval,
@@ -148,9 +142,16 @@ class EsjSourcePlugin(BaseSourcePlugin):
         validated["base_url"] = normalize_esj_base_url(validated.get("base_url"))
         return validated
 
-    def parse_ref(self, raw: str, *, allow_bare_id: bool = False) -> ParsedSourceRef | None:
+    def parse_ref(
+        self,
+        raw: str,
+        *,
+        allow_bare_id: bool = False,
+        config: SourceRuntimeConfig | None = None,
+    ) -> ParsedSourceRef | None:
         """Parse an ESJZone URL (including custom configured mirror), ``esj:`` ref, or bare ID."""
-        return parse_esj_ref(raw, allow_bare_id=allow_bare_id, base_url=self._base_url)
+        base_url = resolve_esj_base_url(config) if config is not None else self._base_url
+        return parse_esj_ref(raw, allow_bare_id=allow_bare_id, base_url=base_url)
 
     def resolve_author_attribution(
         self,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.orm import Session
@@ -106,6 +106,24 @@ class EntityResolver:
                 )
                 self._mark_author_novels_dirty(aid)
             return aid
+
+        if source_key.startswith("name:"):
+            ci_row = self.session.execute(
+                select(models.Author.author_id, models.Author.author_name)
+                .where(
+                    models.Author.source == source,
+                    func.lower(models.Author.source_key) == source_key.lower(),
+                )
+                .order_by(models.Author.author_id.asc())
+            ).first()
+            if ci_row is not None:
+                aid = int(ci_row[0])
+                if name and not ci_row[1]:
+                    self.session.execute(
+                        update(models.Author).where(models.Author.author_id == aid).values(author_name=name)
+                    )
+                    self._mark_author_novels_dirty(aid)
+                return aid
 
         self.session.execute(
             postgresql_insert(models.Author)

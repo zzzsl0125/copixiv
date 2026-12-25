@@ -7,6 +7,15 @@ function createNovelShellState() {
   const selectedSeriesIds = ref<Set<number>>(new Set())
   const isInCollectionView = ref(false)
   const refreshNonce = ref(0)
+  const uploadModalOpen = ref(false)
+
+  function openUploadModal() {
+    uploadModalOpen.value = true
+  }
+
+  function closeUploadModal() {
+    uploadModalOpen.value = false
+  }
 
   function enterBatchMode() {
     isBatchMode.value = true
@@ -37,11 +46,14 @@ function createNovelShellState() {
     selectedSeriesIds,
     isInCollectionView,
     refreshNonce,
+    uploadModalOpen,
     enterBatchMode,
     exitBatchMode,
     toggleBatchMode,
     clearSelection,
     bumpRefreshNonce,
+    openUploadModal,
+    closeUploadModal,
   }
 }
 

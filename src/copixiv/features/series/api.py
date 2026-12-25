@@ -9,13 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from copixiv.core.exceptions import NotFoundError, ValidationError
 from copixiv.core.models import SOURCE_LOCAL, SOURCE_PIXIV
-from copixiv.core.sources import local_name_key
+from copixiv.core.sources import EntityLookupSource, SourceCapability, local_name_key
 from copixiv.db.tx import run_write_transaction, run_write_transaction_sync
 from copixiv.deps import SourceRegistryDep, SourceServiceDep, UowDep
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.series.repo import SQLAlchemySeriesRepository
 from copixiv.features.sources.entity_resolver import EntityResolver
-from copixiv.sources.pixiv import PixivSourcePlugin
 
 
 class SeriesSearchItem(BaseModel):
@@ -108,8 +107,12 @@ async def import_pixiv_series(
         raise ValidationError("Pixiv 书源未启用，无法导入 Pixiv 系列")
 
     plugin = source_service.registry.get(SOURCE_PIXIV) or source_registry.get(SOURCE_PIXIV)
-    if not isinstance(plugin, PixivSourcePlugin):
-        raise ValidationError("Pixiv 书源未注册，无法导入 Pixiv 系列")
+    if (
+        plugin is None
+        or not plugin.manifest.has_capability(SourceCapability.LOOKUP_ENTITY)
+        or not isinstance(plugin, EntityLookupSource)
+    ):
+        raise ValidationError("Pixiv 书源未注册或不支持系列查询，无法导入 Pixiv 系列")
 
     try:
         looked_up = await plugin.lookup_series(source_key)

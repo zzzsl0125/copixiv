@@ -19,7 +19,10 @@ export {
   useSources,
   useSourceCredentials,
   sourceBadgeFor,
+  hasSourceSettingsCard,
+  CONFIGURED_SOURCE_KEYS,
   isMaskedSecret,
+  type ConfiguredSourceKey,
   type DynamicShelfEntry,
   type SourceBadge,
 } from './useSources'

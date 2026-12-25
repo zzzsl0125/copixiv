@@ -2244,37 +2244,12 @@
             "title": "Label",
             "type": "string"
           },
-          "min_like": {
-            "default": 0,
-            "title": "Min Like",
-            "type": "integer"
-          },
-          "min_text": {
-            "default": 0,
-            "title": "Min Text",
-            "type": "integer"
-          },
-          "order_by": {
-            "default": "create_time",
-            "title": "Order By",
-            "type": "string"
-          },
-          "order_direction": {
-            "default": "DESC",
-            "title": "Order Direction",
-            "type": "string"
-          },
-          "section_id": {
-            "title": "Section Id",
-            "type": "string"
-          },
           "source": {
             "title": "Source",
             "type": "string"
           }
         },
         "required": [
-          "section_id",
           "label",
           "source"
         ],
@@ -6120,7 +6095,7 @@
     },
     "/api/sources/{source}/credentials/reorder": {
       "post": {
-        "description": "Reorder credential priority for *source* without triggering runtime reload.",
+        "description": "Reorder credential priority for *source* and hot-reload its runtime.",
         "operationId": "reorder_source_credentials_api_sources__source__credentials_reorder_post",
         "parameters": [
           {

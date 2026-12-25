@@ -805,7 +805,7 @@ export interface paths {
         put?: never;
         /**
          * Reorder Source Credentials
-         * @description Reorder credential priority for *source* without triggering runtime reload.
+         * @description Reorder credential priority for *source* and hot-reload its runtime.
          */
         post: operations["reorder_source_credentials_api_sources__source__credentials_reorder_post"];
         delete?: never;
@@ -2208,28 +2208,6 @@ export interface components {
             intake_placeholder: string;
             /** Label */
             label: string;
-            /**
-             * Min Like
-             * @default 0
-             */
-            min_like: number;
-            /**
-             * Min Text
-             * @default 0
-             */
-            min_text: number;
-            /**
-             * Order By
-             * @default create_time
-             */
-            order_by: string;
-            /**
-             * Order Direction
-             * @default DESC
-             */
-            order_direction: string;
-            /** Section Id */
-            section_id: string;
             /** Source */
             source: string;
         };

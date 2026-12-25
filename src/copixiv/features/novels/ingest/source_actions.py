@@ -14,9 +14,14 @@ from dataclasses import replace
 from typing import Any, Protocol, cast
 
 from copixiv.core.draft import NovelDraft, NovelInfoLike, build_from_webview, safe_get
-from copixiv.core.exceptions import NotFoundError, NovelNotFoundError, ValidationError
+from copixiv.core.exceptions import (
+    NotFoundError,
+    NovelNotFoundError,
+    SourceChallengeError,
+    ValidationError,
+)
 from copixiv.core.models import SOURCE_PIXIV
-from copixiv.core.sources import ParsedSourceRef, SourceCapability
+from copixiv.core.sources import AuthorFeedSource, BookChapterSource, ParsedSourceRef, SourceCapability
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
@@ -36,7 +41,6 @@ from copixiv.features.series.repo import SQLAlchemySeriesRepository
 from copixiv.features.series.service import resolve_series_indices
 from copixiv.log import logger
 from copixiv.pixiv.client import PixivClient
-from copixiv.sources.esj.client import EsjChallengeError
 from copixiv.sources.pixiv import PixivSourcePlugin
 from copixiv.sources.registry import SourceRegistry
 from copixiv.storage.file_storage import FileStorage
@@ -530,7 +534,7 @@ class BookChapterIngestAdapter:
                     )
             except asyncio.CancelledError:
                 raise
-            except (EsjChallengeError, ValidationError):
+            except (SourceChallengeError, ValidationError):
                 raise
             except Exception as exc:
                 logger.warning(f"source_fetch: 抓取 {parsed.normalized_ref or parsed.series_key} 失败: {exc}")
@@ -562,7 +566,11 @@ class BookChapterIngestAdapter:
     ) -> BookIngestOutcome:
         del keys
         plugin = self._source_registry.get(self._source) if self._source_registry is not None else None
-        if plugin is None or not plugin.manifest.has_capability(SourceCapability.AUTHOR_FEED):
+        if (
+            plugin is None
+            or not plugin.manifest.has_capability(SourceCapability.AUTHOR_FEED)
+            or not isinstance(plugin, AuthorFeedSource)
+        ):
             return BookIngestOutcome()
 
         runtime, creds = await load_source_runtime_and_creds(
@@ -601,7 +609,7 @@ class BookChapterIngestAdapter:
                 )
             except asyncio.CancelledError:
                 raise
-            except EsjChallengeError:
+            except SourceChallengeError:
                 raise
             except Exception as exc:
                 logger.warning(f"特别关注 {display} 书本 {book_id} 抓取失败: {exc}")
@@ -626,11 +634,13 @@ def get_source_ingest_adapter(
             source_registry=registry,
             source_service=source_service,
         )
-    return BookChapterIngestAdapter(
-        source,
-        source_registry=registry,
-        source_service=source_service,
-    )
+    if isinstance(plugin, BookChapterSource):
+        return BookChapterIngestAdapter(
+            source,
+            source_registry=registry,
+            source_service=source_service,
+        )
+    raise ValidationError(f"书源 {source} 不支持抓取或同步操作")
 
 
 __all__ = [

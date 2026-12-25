@@ -128,13 +128,13 @@ def resolve_chapter_password(
     runtime: SourceRuntimeConfig,
     explicit_password: str | None = None,
 ) -> str | None:
-    """Resolve chapter password: explicit arg > ``book/chapter`` > ``book`` > ``*``."""
+    """Resolve chapter password: explicit arg > ``book/chapter`` > ``book/*`` > ``book`` > ``*``."""
     if explicit_password is not None and explicit_password.strip():
         return explicit_password
     raw_map = runtime.values.get("chapter_passwords")
     if not isinstance(raw_map, Mapping):
         return None
-    for candidate in (f"{book_id}/{chapter_id}", book_id, "*"):
+    for candidate in (f"{book_id}/{chapter_id}", f"{book_id}/*", book_id, "*"):
         val = raw_map.get(candidate)
         if isinstance(val, str) and val != "":
             return val

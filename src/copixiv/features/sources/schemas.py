@@ -50,13 +50,8 @@ class CredentialKindSpecSchema(BaseModel):
 class SourceShelfDefSchema(BaseModel):
     """Sidebar shelf and intake definition advertised by a source."""
 
-    section_id: str
     label: str
     source: str
-    min_like: int = 0
-    min_text: int = 0
-    order_by: str = "create_time"
-    order_direction: str = "DESC"
     icon: str = "book"
     intake_action: IntakeAction = "none"
     intake_placeholder: str = ""

@@ -10,12 +10,15 @@ import ErrorAlert from '../components/ui/ErrorAlert.vue'
 import BatchBar from '../components/features/BatchBar.vue'
 import SeriesBar from '../components/features/SeriesBar.vue'
 import ExclusionBar from '../components/features/ExclusionBar.vue'
+import SourceShelfBar from '../components/features/SourceShelfBar.vue'
 import NovelModalsHost from '../components/features/NovelModalsHost.vue'
 import AliasSuggestModal from '../components/features/AliasSuggestModal.vue'
 import {
   canonicalFilterKey,
   useBatchMode,
+  useNovelShellState,
   useNovels,
+  useSources,
   useSystem,
   useToast,
   useVirtualMasonry,
@@ -30,6 +33,7 @@ import {
   type BatchOperationResult,
   type Novel,
   type SearchHistory,
+  type SourceFetchResponse,
   type TagPreference,
 } from '../types'
 import type { NovelDeletedPayload } from '../components/features/EditNovelModal.vue'
@@ -64,6 +68,15 @@ const {
 } = useNovels({ onlyBlocked: viewingExcluded })
 
 const { likeTiers, defaultExportFormat } = useSystem()
+const { shelves } = useSources()
+const { uploadModalOpen, openUploadModal, closeUploadModal } = useNovelShellState()
+const activeSourceShelf = computed(() => {
+  const src = filters.value.source
+  if (!src) return null
+  const entry = shelves.value.find((s) => s.source === src)
+  if (!entry || entry.shelf.intake_action === 'none') return null
+  return entry
+})
 const activeAuthorLabel = computed(() => {
   const aid = filters.value.author_id
   if (aid == null) return null
@@ -421,6 +434,20 @@ const handleNovelDeleted = (payload: NovelDeletedPayload) => {
   void nextTick().then(measure)
   toast.success(deletedSeriesId != null ? '已删除系列' : '已删除小说')
 }
+
+const handleSourceFetched = (_payload: SourceFetchResponse) => {
+  void invalidateNovels()
+}
+
+const handleUploaded = (summary: { created: number; duplicate: number; failed: number }) => {
+  if (summary.created > 0 || summary.duplicate > 0) {
+    void invalidateNovels()
+    const parts: string[] = []
+    if (summary.created > 0) parts.push(`新增 ${summary.created} 本`)
+    if (summary.duplicate > 0) parts.push(`重复 ${summary.duplicate} 本`)
+    toast.success(`上传完成：${parts.join('，')}`)
+  }
+}
 </script>
 
 <template>
@@ -438,6 +465,14 @@ const handleNovelDeleted = (payload: NovelDeletedPayload) => {
         @clear-all="void resetFilters()"
         @toggle-sidebar="emit('toggle-sidebar')"
         @logo-click="handleLogoClick"
+      />
+      <SourceShelfBar
+        v-if="!batchMode && activeSourceShelf"
+        :shelf="activeSourceShelf.shelf"
+        :source="activeSourceShelf.source"
+        :display-name="activeSourceShelf.displayName"
+        @upload="openUploadModal()"
+        @fetched="handleSourceFetched"
       />
       <ExclusionBar
         v-if="(hasActiveQuery || Boolean(filters.source)) && (hasExcluded || viewingExcluded)"
@@ -568,7 +603,7 @@ const handleNovelDeleted = (payload: NovelDeletedPayload) => {
       :batch-edit-open="batchEditOpen"
       :export-open="exportOpen"
       :editing-novel="editingNovel"
-      :upload-open="false"
+      :upload-open="uploadModalOpen"
       :batch-scope="batchScope"
       :scope-label="scopeLabel"
       :merge-series="!isSeriesDrilldown"
@@ -577,10 +612,12 @@ const handleNovelDeleted = (payload: NovelDeletedPayload) => {
       @close-batch-edit="batchEditOpen = false"
       @close-export="exportOpen = false"
       @close-edit="editingNovel = null"
+      @close-upload="closeUploadModal()"
       @batch-success="(payload) => void handleBatchOperationSuccess(payload)"
       @export-task-submitted="handleExportTaskSubmitted"
       @novel-updated="handleNovelUpdated"
       @novel-deleted="handleNovelDeleted"
+      @uploaded="handleUploaded"
       @error="toast.error"
     />
     <AliasSuggestModal

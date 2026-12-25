@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Literal
 
 from copixiv.core.sources import (
@@ -76,6 +76,7 @@ class SourceRegistry:
         raw: str,
         *,
         preferred_source: str | None = None,
+        runtime_configs: Mapping[str, SourceRuntimeConfig] | None = None,
     ) -> ParsedSourceRef | None:
         """Resolve a URL or prefixed/bare ID reference via registered plugins."""
         if not raw:
@@ -87,14 +88,16 @@ class SourceRegistry:
         if preferred_source is not None:
             preferred = self._plugins.get(preferred_source)
             if preferred is not None:
-                parsed = preferred.parse_ref(cleaned, allow_bare_id=True)
+                cfg = runtime_configs.get(preferred_source) if runtime_configs is not None else None
+                parsed = preferred.parse_ref(cleaned, allow_bare_id=True, config=cfg)
                 if parsed is not None:
                     return parsed
 
         for source, plugin in self._plugins.items():
             if source == preferred_source:
                 continue
-            parsed = plugin.parse_ref(cleaned, allow_bare_id=False)
+            cfg = runtime_configs.get(source) if runtime_configs is not None else None
+            parsed = plugin.parse_ref(cleaned, allow_bare_id=False, config=cfg)
             if parsed is not None:
                 return parsed
 

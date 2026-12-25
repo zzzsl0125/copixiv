@@ -150,6 +150,10 @@ function buildPayload(): Record<string, unknown> | null {
   }
   if (props.source.source === 'esj') {
     const d = esjDraft.value
+    if (!d.base_url.trim()) {
+      formError.value = '站点域名不能为空'
+      return null
+    }
     if (allowProxyConfig.value && d.proxy_mode === 'custom' && !d.proxy_url.trim()) {
       formError.value = '自定义代理模式下必须填写代理地址'
       return null
@@ -160,6 +164,10 @@ function buildPayload(): Record<string, unknown> | null {
       if (!k && !row.value) continue
       if (!k) {
         formError.value = '章节密码表中存在空键名'
+        return null
+      }
+      if (Object.hasOwn(chapter_passwords, k)) {
+        formError.value = `章节密码表中存在重复键名：${k}`
         return null
       }
       chapter_passwords[k] = row.value

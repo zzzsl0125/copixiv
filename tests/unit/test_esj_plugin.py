@@ -38,6 +38,7 @@ from copixiv.sources.esj import (
     parse_esj_count,
     parse_esj_datetime,
     parse_esj_ref,
+    resolve_chapter_password,
 )
 from copixiv.sources.esj.parser import parse_book_list
 from copixiv.sources.http import SourceHttpManager
@@ -707,3 +708,40 @@ async def test_esj_redirect_login_verification_reauth_retry_and_immutable_labels
             assert sleeps[0] == 3.0
     finally:
         await hm.aclose()
+
+
+def test_resolve_chapter_password_precedence_and_wildcard_syntax():
+    rt_all = _rt(
+        chapter_passwords={
+            "10/20": "exact_pw",
+            "10/*": "glob_pw",
+            "10": "legacy_book_pw",
+            "*": "global_pw",
+        }
+    )
+    assert resolve_chapter_password("10", "20", rt_all, explicit_password="explicit_pw") == "explicit_pw"
+    assert resolve_chapter_password("10", "20", rt_all, explicit_password="   ") == "exact_pw"
+    assert resolve_chapter_password("10", "20", rt_all) == "exact_pw"
+    assert resolve_chapter_password("10", "99", rt_all) == "glob_pw"
+
+    rt_legacy = _rt(chapter_passwords={"10": "legacy_book_pw", "*": "global_pw"})
+    assert resolve_chapter_password("10", "99", rt_legacy) == "legacy_book_pw"
+    assert resolve_chapter_password("99", "1", rt_legacy) == "global_pw"
+
+    rt_none = _rt(chapter_passwords={})
+    assert resolve_chapter_password("10", "20", rt_none) is None
+
+
+def test_esj_parse_ref_accepts_runtime_config_without_on_reload():
+    plugin = EsjSourcePlugin()
+    custom_cfg = _rt(base_url="https://mirror.esj-alt.example")
+    url = "https://mirror.esj-alt.example/detail/12345.html"
+    assert plugin.parse_ref(url) is None
+    assert plugin.parse_ref(url, config=custom_cfg) == _ref(
+        "book", "12345", "https://mirror.esj-alt.example/detail/12345.html"
+    )
+    reg = SourceRegistry([plugin])
+    assert reg.parse_ref(url) is None
+    assert reg.parse_ref(url, runtime_configs={SOURCE_ESJ: custom_cfg}) == _ref(
+        "book", "12345", "https://mirror.esj-alt.example/detail/12345.html"
+    )

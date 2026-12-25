@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from copixiv.core.sources import (
+    BookChapterSource,
     ExternalBookOutline,
     ExternalChapter,
     SourceCredentialRecord,
-    SourcePlugin,
     SourceRuntimeConfig,
 )
 from copixiv.db.tx import read_transaction
@@ -144,6 +144,7 @@ class _ExistingChapterRow:
     source_key: str
     path: str | None
     title: str
+    body_locked: bool = False
 
 
 @dataclass(frozen=True)
@@ -203,9 +204,8 @@ def _resolve_author_attribution(
     chapter: ExternalChapter | None = None,
 ) -> tuple[str, str]:
     """Delegate author attribution to *plugin* with a source-agnostic fallback."""
-    fn = getattr(plugin, "resolve_author_attribution", None)
-    if callable(fn):
-        return fn(outline, chapter)
+    if isinstance(plugin, BookChapterSource):
+        return plugin.resolve_author_attribution(outline, chapter)
     if outline.author is None and chapter is not None and chapter.author is not None:
         name = (chapter.author.name or "").strip() or "佚名"
         return chapter.author.source_key or f"name:{name}", name
@@ -221,9 +221,8 @@ def _resolve_book_author(
     fetched_items: Sequence[_FetchedChapterItem],
 ) -> tuple[str, str]:
     """Delegate book/series-level author attribution to *plugin*."""
-    fn = getattr(plugin, "resolve_book_author", None)
-    if callable(fn):
-        return fn(outline, [item.chapter for item in fetched_items])
+    if isinstance(plugin, BookChapterSource):
+        return plugin.resolve_book_author(outline, [item.chapter for item in fetched_items])
     return _resolve_author_attribution(plugin, outline, None)
 
 
@@ -234,9 +233,8 @@ def _merge_sticky_book_author(
     batch_items: Sequence[_FetchedChapterItem],
 ) -> tuple[str, str]:
     """Delegate sticky book-author preservation across chapter flushes to *plugin*."""
-    fn = getattr(plugin, "merge_sticky_book_author", None)
-    if callable(fn):
-        return fn(current, outline, [item.chapter for item in batch_items])
+    if isinstance(plugin, BookChapterSource):
+        return plugin.merge_sticky_book_author(current, outline, [item.chapter for item in batch_items])
     candidate = _resolve_book_author(plugin, outline, batch_items)
     return candidate if current is None else current
 
@@ -291,7 +289,7 @@ def _extract_retry_target(item: Any) -> _RetryTarget:
 
 
 async def _invoke_fetch_chapter(
-    plugin: SourcePlugin,
+    plugin: BookChapterSource,
     book_key: str,
     chapter_key: str,
     runtime: SourceRuntimeConfig,
@@ -299,7 +297,7 @@ async def _invoke_fetch_chapter(
     *,
     password: str | None = None,
 ) -> ExternalChapter:
-    """Invoke ``plugin.fetch_chapter`` using the standard ``SourcePlugin`` signature."""
+    """Invoke ``plugin.fetch_chapter`` using the standard ``BookChapterSource`` signature."""
     if password is not None:
         return await plugin.fetch_chapter(book_key, chapter_key, runtime, creds, password=password)
     return await plugin.fetch_chapter(book_key, chapter_key, runtime, creds)

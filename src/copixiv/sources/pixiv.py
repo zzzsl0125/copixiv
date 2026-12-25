@@ -6,7 +6,7 @@ import asyncio
 import re
 import time
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -75,6 +75,64 @@ class PixivSourcePlugin(BaseSourcePlugin):
     """Source plugin for Pixiv novels, wrapping ``AccountPool`` and ``PixivClient``."""
 
     config_model = PixivConfig
+    manifest: ClassVar[SourceManifest] = SourceManifest(
+        source=SOURCE_PIXIV,
+        display_name="Pixiv",
+        badge_label="",
+        badge_class="",
+        capabilities=frozenset(
+            {
+                SourceCapability.FETCH_BY_REF,
+                SourceCapability.SYNC_NOVEL,
+                SourceCapability.RETRY_FAILURE,
+                SourceCapability.AUTH_POOL,
+                SourceCapability.AUTHOR_FEED,
+                SourceCapability.LOOKUP_ENTITY,
+                SourceCapability.TEST_CONNECTION,
+            }
+        ),
+        editable_fields=("series_index", "tags", "create_time"),
+        allow_proxy_config=True,
+        strict_image_epub=True,
+        shelf=SourceShelfDef(
+            label="Pixiv",
+            source=SOURCE_PIXIV,
+            icon="pixiv",
+            intake_action="ref_fetch",
+            intake_placeholder="粘贴 Pixiv 小说/系列链接或作品 ID（如 12345678）",
+            intake_button_text="抓取",
+        ),
+        credential_kinds=(
+            CredentialKindSpec(
+                kind="refresh_token",
+                label="Refresh Token",
+                secret_fields=(
+                    CredentialFieldSpec(
+                        key="refresh_token",
+                        label="Refresh Token",
+                        field_type="secret",
+                        required=True,
+                    ),
+                ),
+                meta_fields=(
+                    CredentialFieldSpec(
+                        key="premium",
+                        label="Pixiv 会员",
+                        field_type="boolean",
+                        default=False,
+                    ),
+                    CredentialFieldSpec(
+                        key="is_follow",
+                        label="追更账号",
+                        field_type="boolean",
+                        default=False,
+                    ),
+                ),
+                supports_reorder=True,
+                unique_meta_flags=("is_follow",),
+            ),
+        ),
+    )
 
     def __init__(
         self,
@@ -93,70 +151,6 @@ class PixivSourcePlugin(BaseSourcePlugin):
         self._default_cooling_duration = default_cooling_duration
         self._default_max_concurrency = default_max_concurrency
         self._default_task_timeout = default_task_timeout
-
-        self.manifest = SourceManifest(
-            source=SOURCE_PIXIV,
-            display_name="Pixiv",
-            badge_label="",
-            badge_class="",
-            capabilities=frozenset(
-                {
-                    SourceCapability.FETCH_BY_REF,
-                    SourceCapability.SYNC_NOVEL,
-                    SourceCapability.RETRY_FAILURE,
-                    SourceCapability.AUTH_POOL,
-                    SourceCapability.AUTHOR_FEED,
-                    SourceCapability.LOOKUP_ENTITY,
-                    SourceCapability.TEST_CONNECTION,
-                }
-            ),
-            editable_fields=("series_index", "tags", "create_time"),
-            allow_proxy_config=True,
-            strict_image_epub=True,
-            shelf=SourceShelfDef(
-                section_id="source_pixiv",
-                label="Pixiv",
-                source=SOURCE_PIXIV,
-                min_like=0,
-                min_text=0,
-                order_by="create_time",
-                order_direction="DESC",
-                icon="pixiv",
-                intake_action="ref_fetch",
-                intake_placeholder="粘贴 Pixiv 小说/系列链接或作品 ID（如 12345678）",
-                intake_button_text="抓取",
-            ),
-            credential_kinds=(
-                CredentialKindSpec(
-                    kind="refresh_token",
-                    label="Refresh Token",
-                    secret_fields=(
-                        CredentialFieldSpec(
-                            key="refresh_token",
-                            label="Refresh Token",
-                            field_type="secret",
-                            required=True,
-                        ),
-                    ),
-                    meta_fields=(
-                        CredentialFieldSpec(
-                            key="premium",
-                            label="Pixiv 会员",
-                            field_type="boolean",
-                            default=False,
-                        ),
-                        CredentialFieldSpec(
-                            key="is_follow",
-                            label="追更账号",
-                            field_type="boolean",
-                            default=False,
-                        ),
-                    ),
-                    supports_reorder=True,
-                    unique_meta_flags=("is_follow",),
-                ),
-            ),
-        )
 
     @classmethod
     def create_default(
@@ -253,8 +247,15 @@ class PixivSourcePlugin(BaseSourcePlugin):
             task_timeout_sec=self._default_task_timeout,
         ).model_dump()
 
-    def parse_ref(self, raw: str, *, allow_bare_id: bool = False) -> ParsedSourceRef | None:
+    def parse_ref(
+        self,
+        raw: str,
+        *,
+        allow_bare_id: bool = False,
+        config: SourceRuntimeConfig | None = None,
+    ) -> ParsedSourceRef | None:
         """Parse a Pixiv novel/series URL, ``pixiv:<id>`` / ``pixiv:series:<id>`` ref, or bare ID."""
+        del config
         if not raw:
             return None
         cleaned = raw.strip()

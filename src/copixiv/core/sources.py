@@ -280,13 +280,8 @@ class SourceShelfDef(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    section_id: str
     label: str
     source: str
-    min_like: int = 0
-    min_text: int = 0
-    order_by: str = "create_time"
-    order_direction: str = "DESC"
     icon: str = "book"
     intake_action: IntakeAction = "none"
     intake_placeholder: str = ""
@@ -501,13 +496,20 @@ class FallbackSourcePolicy:
 class SourcePlugin(Protocol):
     """In-process plugin contract implemented by every novel source."""
 
-    manifest: SourceManifest
+    @property
+    def manifest(self) -> SourceManifest: ...
 
     def default_config(self) -> dict[str, Any]: ...
 
     def validate_config(self, raw: dict[str, Any]) -> dict[str, Any]: ...
 
-    def parse_ref(self, raw: str, *, allow_bare_id: bool = False) -> ParsedSourceRef | None: ...
+    def parse_ref(
+        self,
+        raw: str,
+        *,
+        allow_bare_id: bool = False,
+        config: SourceRuntimeConfig | None = None,
+    ) -> ParsedSourceRef | None: ...
 
     def build_external_url(
         self,
@@ -515,6 +517,30 @@ class SourcePlugin(Protocol):
         source_key: str,
         config: SourceRuntimeConfig,
     ) -> str | None: ...
+
+    async def on_author_deleted(
+        self,
+        author_source_key: str,
+        runtime: SourceRuntimeConfig,
+        credentials: Sequence[SourceCredentialRecord],
+    ) -> None: ...
+
+    async def test_connection(
+        self,
+        runtime: SourceRuntimeConfig,
+        credentials: Sequence[SourceCredentialRecord],
+    ) -> SourceTestResult: ...
+
+    def on_reload(
+        self,
+        runtime: SourceRuntimeConfig,
+        credentials: Sequence[SourceCredentialRecord],
+    ) -> None: ...
+
+
+@runtime_checkable
+class BookChapterSource(Protocol):
+    """Capability protocol for multi-chapter book/chapter web sources."""
 
     async def fetch_book_outline(
         self,
@@ -541,39 +567,56 @@ class SourcePlugin(Protocol):
         credentials: Sequence[SourceCredentialRecord],
     ) -> ExternalChapter | None: ...
 
+    def resolve_author_attribution(
+        self,
+        outline: ExternalBookOutline,
+        chapter: ExternalChapter | None = None,
+    ) -> tuple[str, str]: ...
+
+    def resolve_book_author(
+        self,
+        outline: ExternalBookOutline,
+        chapters: Sequence[ExternalChapter],
+    ) -> tuple[str, str]: ...
+
+    def merge_sticky_book_author(
+        self,
+        current: tuple[str, str] | None,
+        outline: ExternalBookOutline,
+        chapters: Sequence[ExternalChapter],
+    ) -> tuple[str, str]: ...
+
+
+@runtime_checkable
+class EntityLookupSource(Protocol):
+    """Capability protocol for sources supporting remote author/series lookup."""
+
+    async def lookup_author(self, source_key: str) -> str | None: ...
+
+    async def lookup_series(self, source_key: str) -> tuple[str, str | None, str | None] | None: ...
+
+
+@runtime_checkable
+class AuthorFeedSource(Protocol):
+    """Capability protocol for sources providing followed-author update feeds."""
+
     async def fetch_author_feed(
         self,
         author_source_keys: Sequence[str],
         runtime: SourceRuntimeConfig,
         credentials: Sequence[SourceCredentialRecord],
-    ) -> list[Any]: ...
-
-    async def on_author_deleted(
-        self,
-        author_source_key: str,
-        runtime: SourceRuntimeConfig,
-        credentials: Sequence[SourceCredentialRecord],
-    ) -> None: ...
-
-    async def test_connection(
-        self,
-        runtime: SourceRuntimeConfig,
-        credentials: Sequence[SourceCredentialRecord],
-    ) -> SourceTestResult: ...
-
-    def on_reload(
-        self,
-        runtime: SourceRuntimeConfig,
-        credentials: Sequence[SourceCredentialRecord],
-    ) -> None: ...
+    ) -> Sequence[Any]: ...
 
 
 __all__ = [
+    "AuthorFeedSource",
+    "BookChapterSource",
     "CredentialFieldSpec",
     "CredentialFieldType",
     "CredentialKindSpec",
     "DEFAULT_ESJ_BASE_URL",
     "DEFAULT_FOLD_SERIES_SOURCES",
+    "EntityLookupSource",
     "EsjConfig",
     "ExternalAuthor",
     "ExternalBookOutline",

@@ -18,6 +18,7 @@ import {
   SlidersHorizontal,
   Star,
   Tags,
+  Upload,
 } from '@lucide/vue'
 import type { SectionId } from '../config'
 import type { NovelFilters, OrderBy } from '../types'
@@ -46,7 +47,8 @@ const {
   resetSidebarFilters,
   hasCustomSidebarFilters,
 } = useNovelQueryState()
-const { isBatchMode, isInCollectionView, enterBatchMode, toggleBatchMode } = useNovelShellState()
+const { isBatchMode, isInCollectionView, enterBatchMode, toggleBatchMode, openUploadModal } =
+  useNovelShellState()
 const { enabledSources } = useSources()
 const { likeTiers, textTiers } = useSystem()
 
@@ -124,6 +126,20 @@ const toggleSortDirection = () => {
   if (filters.value.order_by === 'random') return
   const nextDir = filters.value.order_direction === 'ASC' ? 'DESC' : 'ASC'
   updateFilter('order_direction', nextDir)
+}
+
+const canUploadLocal = computed(() =>
+  enabledSources.value.some(
+    (item) => item.source === 'local' || item.manifest.capabilities?.includes('file_upload'),
+  ),
+)
+
+const handleUploadClick = () => {
+  if (route.path !== '/') {
+    void router.push('/')
+  }
+  openUploadModal()
+  emit('close')
 }
 
 /**
@@ -250,6 +266,16 @@ const navIconClass = 'mr-3 h-4.5 w-4.5 text-gray-400 group-hover:text-gray-500 s
             <AlertTriangle :class="navIconClass" />
             失败记录
           </router-link>
+          <button
+            v-if="canUploadLocal"
+            type="button"
+            data-testid="nav-upload-local"
+            :class="[navItemClass(false), 'w-full cursor-pointer']"
+            @click="handleUploadClick"
+          >
+            <Upload :class="navIconClass" />
+            上传本地书
+          </button>
           <button
             type="button"
             data-testid="nav-batch-mode"

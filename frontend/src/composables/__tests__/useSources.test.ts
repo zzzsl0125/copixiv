@@ -258,13 +258,8 @@ describe('useSources & useSourceCredentials', () => {
       manifest: {
         ...makeSource('pixiv').manifest,
         shelf: {
-          section_id: 'source_pixiv',
           label: 'Pixiv',
           source: 'pixiv',
-          min_like: 0,
-          min_text: 0,
-          order_by: 'id',
-          order_direction: 'DESC',
           icon: 'sparkles',
           intake_action: 'ref_fetch',
           intake_placeholder: '',
@@ -280,13 +275,8 @@ describe('useSources & useSourceCredentials', () => {
         badge_label: 'ESJ',
         badge_class: 'bg-indigo-100 text-indigo-800',
         shelf: {
-          section_id: 'esj',
           label: 'ESJ',
           source: 'esj',
-          min_like: 0,
-          min_text: 0,
-          order_by: 'id',
-          order_direction: 'DESC',
           icon: 'globe',
           intake_action: 'ref_fetch',
           intake_placeholder: '',

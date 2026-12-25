@@ -36,6 +36,7 @@ from copixiv.features.novels.schemas import (
     SortIdsResponse,
 )
 from copixiv.features.search_history import record_search_history
+from copixiv.features.sources.service import SourceService
 from copixiv.features.tags.resolver import TagAliasResolver
 from copixiv.sources.registry import SourceRegistry
 
@@ -48,6 +49,7 @@ def build_query_conditions(
     params: NovelFilterParams,
     *,
     source_registry: SourceRegistry | None = None,
+    source_service: SourceService | None = None,
     tag_resolver: TagAliasResolver | None = None,
 ) -> tuple[SearchConditions, SearchConditions]:
     """Compile structured query parameters into ``(all_conditions, recordable_conditions)``.
@@ -97,11 +99,12 @@ def build_query_conditions(
 
     clean_q = params.q.strip() if params.q else ""
     if clean_q:
-        parsed = (
-            source_registry.parse_ref(clean_q, preferred_source=clean_source or None)
-            if source_registry is not None
-            else None
-        )
+        if source_service is not None:
+            parsed = source_service.parse_ref(clean_q, preferred_source=clean_source or None)
+        elif source_registry is not None:
+            parsed = source_registry.parse_ref(clean_q, preferred_source=clean_source or None)
+        else:
+            parsed = None
         if parsed is not None:
             if not clean_source:
                 conditions.append(("source", parsed.source))
@@ -123,6 +126,7 @@ def _resolve_filter_spec(
     params: NovelFilterParams,
     *,
     source_registry: SourceRegistry | None,
+    source_service: SourceService | None = None,
     order_by: str | None = None,
     order_direction: str | None = None,
     cursor: dict | None = None,
@@ -132,6 +136,7 @@ def _resolve_filter_spec(
     conditions, recordable = build_query_conditions(
         params,
         source_registry=source_registry,
+        source_service=source_service,
         tag_resolver=tag_resolver,
     )
 
@@ -202,6 +207,7 @@ def get_novels(
             uow.session,
             params,
             source_registry=source_registry,
+            source_service=source_service,
             order_by=params.order_by,
             order_direction=params.order_direction,
             cursor=cursor_dict,
@@ -232,12 +238,18 @@ def get_novels(
 @router.get("/count", response_model=NovelCountResponse)
 def count_novels(
     uow: UowDep,
+    source_service: SourceServiceDep,
     source_registry: SourceRegistryDep,
     params: Annotated[NovelFilterParams, Query()],
 ):
     """Bounded count of visible cards matching structured filters."""
     with uow.begin(read_only=True):
-        spec, _ = _resolve_filter_spec(uow.session, params, source_registry=source_registry)
+        spec, _ = _resolve_filter_spec(
+            uow.session,
+            params,
+            source_registry=source_registry,
+            source_service=source_service,
+        )
         total = SQLAlchemyNovelRepository(uow.session).count_novels(spec)
     return NovelCountResponse(
         total=total.value,
@@ -248,12 +260,18 @@ def count_novels(
 @router.get("/ids", response_model=NovelIdsResponse)
 def get_matching_novel_ids(
     uow: UowDep,
+    source_service: SourceServiceDep,
     source_registry: SourceRegistryDep,
     params: Annotated[NovelFilterParams, Query()],
 ):
     """All visible typed ``{novel_ids, series_ids}`` matching the current filters."""
     with uow.begin(read_only=True):
-        spec, _ = _resolve_filter_spec(uow.session, params, source_registry=source_registry)
+        spec, _ = _resolve_filter_spec(
+            uow.session,
+            params,
+            source_registry=source_registry,
+            source_service=source_service,
+        )
         novel_ids, series_ids = SQLAlchemyNovelRepository(uow.session).list_matching_keys(spec)
     return NovelIdsResponse(
         novel_ids=novel_ids,
@@ -313,11 +331,17 @@ def get_novels_by_ids(
 def match_novel_ids(
     body: MatchIdsRequest,
     uow: UowDep,
+    source_service: SourceServiceDep,
     source_registry: SourceRegistryDep,
 ):
     """Intersect a typed selection with the current structured filter scope."""
     with uow.begin(read_only=True):
-        scope_spec, _ = _resolve_filter_spec(uow.session, body, source_registry=source_registry)
+        scope_spec, _ = _resolve_filter_spec(
+            uow.session,
+            body,
+            source_registry=source_registry,
+            source_service=source_service,
+        )
         matched_novels, matched_series = SQLAlchemyNovelRepository(uow.session).filter_keys_in_scope(
             body.novel_ids,
             body.series_ids,

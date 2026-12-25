@@ -53,7 +53,7 @@ def fetch_by_refs(
     resolved_sources: list[str] = []
     checked_sources: set[str] = set()
     for ref in cleaned_refs:
-        parsed = source_service.registry.parse_ref(ref, preferred_source=preferred_source)
+        parsed = source_service.parse_ref(ref, preferred_source=preferred_source)
         if parsed is None:
             raise ValidationError(f"无法识别的引用: {ref}")
         if parsed.source not in checked_sources:
@@ -199,12 +199,16 @@ async def delete_source_credential(
 
 
 @router.post("/{source}/credentials/reorder")
-def reorder_source_credentials(
+async def reorder_source_credentials(
     source: str,
     ids: list[int],
     uow: UowDep,
     source_service: SourceServiceDep,
+    http_manager: SourceHttpManagerDep,
 ):
-    """Reorder credential priority for *source* without triggering runtime reload."""
-    source_service.reorder_credentials(uow, source, ids)
+    """Reorder credential priority for *source* and hot-reload its runtime."""
+    try:
+        await asyncio.to_thread(source_service.reorder_credentials, uow, source, ids)
+    finally:
+        await http_manager.aclose_retired()
     return {"ok": True}

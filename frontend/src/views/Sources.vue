@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import { TabsList, TabsRoot, TabsTrigger } from 'reka-ui'
 import { CheckCircle2, RefreshCw, Wifi, XCircle } from '@lucide/vue'
 import { getApiErrorMessage } from '../api'
-import { useSources, useSystem, useToast } from '../composables'
+import { hasSourceSettingsCard, useSources, useSystem, useToast } from '../composables'
 import type { SourceItem, SourceTestResult } from '../types'
 import PageHeader from '../components/features/PageHeader.vue'
 import SectionHeader from '../components/features/SectionHeader.vue'
@@ -224,7 +224,7 @@ function handleSaveSourceConfigPatch(
         </section>
 
         <SourceSettingsCard
-          v-if="['pixiv', 'esj', 'local'].includes(activeSource.source) || activeSource.manifest.allow_proxy_config"
+          v-if="hasSourceSettingsCard(activeSource)"
           :source="activeSource"
           :global-proxy-summary="globalProxySummary"
           :save-config="handleSaveSourceConfigPatch"

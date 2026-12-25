@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 
+from copixiv.core.draft import build_novel
 from copixiv.core.exceptions import NotFoundError, SourceChallengeError, ValidationError
 from copixiv.core.sources import (
+    BookChapterSource,
     ExternalBookOutline,
     ExternalChapterEntry,
     SourceCapability,
@@ -20,7 +22,7 @@ from copixiv.core.sources import (
     SourcePlugin,
     SourceRuntimeConfig,
 )
-from copixiv.core.text import parse_tags
+from copixiv.core.text import has_image_placeholders, parse_tags
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
 from copixiv.db.tx import read_transaction, run_write_transaction
@@ -35,6 +37,7 @@ from copixiv.log import logger
 from copixiv.sources.registry import SourceRegistry
 
 from .book_persist import (
+    _settle_chapter_assets,
     load_existing_rows_by_key,
     load_series_sibling_paths,
     persist_and_process_chapters,
@@ -48,9 +51,11 @@ from .book_types import (
     _ExistingChapterRow,
     _extract_retry_target,
     _FetchedChapterItem,
+    _format_create_time,
     _invoke_fetch_chapter,
     _merge_sticky_book_author,
     _normalize_utc_datetime,
+    _PersistBatchResult,
     _RetryTarget,
     _split_chapter_key,
     load_source_runtime_and_creds,
@@ -107,7 +112,7 @@ class BookChapterIngestor:
         source: str,
         *,
         capability: SourceCapability | None = None,
-    ) -> SourcePlugin:
+    ) -> BookChapterSource:
         if self._source_service is not None:
             plugin: SourcePlugin | None = self._source_service.require_enabled(source)
         else:
@@ -120,6 +125,8 @@ class BookChapterIngestor:
 
         if capability is not None and not plugin.manifest.has_capability(capability):
             raise ValidationError(f"书源 {plugin.manifest.display_name} 不支持该操作")
+        if not isinstance(plugin, BookChapterSource):
+            raise ValidationError(f"书源 {plugin.manifest.display_name} 不支持章节抓取操作")
         return plugin
 
     async def _record_failure(
@@ -158,7 +165,7 @@ class BookChapterIngestor:
         self,
         *,
         uow: SqlUnitOfWork,
-        plugin: SourcePlugin,
+        plugin: BookChapterSource,
         runtime: SourceRuntimeConfig,
         creds: Sequence[SourceCredentialRecord],
         source: str,
@@ -354,7 +361,9 @@ class BookChapterIngestor:
         metadata_updates: list[tuple[ExternalChapterEntry, _ExistingChapterRow]] = []
         for entry in non_external_entries:
             existing = existing_by_key.get(entry.source_key)
-            if force or (existing is None and entry.source_key not in skip_keys):
+            if existing is not None and existing.body_locked:
+                metadata_updates.append((entry, existing))
+            elif force or (existing is None and entry.source_key not in skip_keys):
                 to_fetch.append(entry)
             elif existing is not None:
                 metadata_updates.append((entry, existing))
@@ -619,7 +628,7 @@ class BookChapterIngestor:
                 series_dir=series_dir,
             )
 
-        def _persist_sync(tx: SqlUnitOfWork) -> None:
+        def _persist_sync(tx: SqlUnitOfWork) -> tuple[bool, dict[str, Any]]:
             session = tx.session
             novel_row = session.get(models.Novel, novel_id)
             if novel_row is None:
@@ -657,6 +666,7 @@ class BookChapterIngestor:
                         author_id=author_id,
                     )
 
+            locked_now = bool(novel_row.body_locked)
             if chapter.title:
                 novel_row.title = chapter.title
             if author_id is not None:
@@ -671,7 +681,7 @@ class BookChapterIngestor:
                 normalized_ct = _normalize_utc_datetime(chapter.create_time)
                 if normalized_ct is not None:
                     novel_row.create_time = normalized_ct
-            if chapter.content and not bool(novel_row.body_locked):
+            if chapter.content and not locked_now:
                 novel_row.char_count = len(chapter.content)
                 if saved_path is not None and (not novel_row.path or anchor is None):
                     novel_row.path = str(saved_path)
@@ -691,7 +701,72 @@ class BookChapterIngestor:
             session.flush()
             engine_delta.record_novel_upserts(session, [novel_id])
 
-        await run_write_transaction(uow, _persist_sync)
+            author_row = session.get(models.Author, novel_row.author_id) if novel_row.author_id else None
+            series_obj = session.get(models.Series, novel_row.series_id) if novel_row.series_id else None
+            return locked_now, {
+                "title": novel_row.title,
+                "author_id": novel_row.author_id,
+                "author_name": author_row.author_name if author_row is not None else None,
+                "author_source_key": author_row.source_key if author_row is not None else None,
+                "series_id": novel_row.series_id,
+                "series_name": series_obj.series_name if series_obj is not None else None,
+                "series_source_key": series_obj.source_key if series_obj is not None else None,
+                "series_index": novel_row.series_index,
+                "create_time": novel_row.create_time,
+                "has_epub": novel_row.has_epub,
+                "tags": list(novel_row.tags or ()),
+                "path": novel_row.path or (str(saved_path) if saved_path is not None else ""),
+            }
+
+        persisted_locked, persisted_meta = await run_write_transaction(uow, _persist_sync)
+
+        if (
+            chapter.content
+            and not body_locked
+            and not persisted_locked
+            and saved_path is not None
+            and self._image_downloader is not None
+            and (chapter.images or chapter.cover_url or has_image_placeholders(chapter.content))
+        ):
+            book_key = source_key.split("/", 1)[0].strip() if "/" in source_key else ""
+            draft = replace(
+                build_novel(
+                    id=novel_id,
+                    title=persisted_meta["title"],
+                    author_id=persisted_meta["author_id"],
+                    author_name=persisted_meta["author_name"],
+                    author_source_key=persisted_meta["author_source_key"],
+                    path=persisted_meta["path"],
+                    likes=int(chapter.like),
+                    views=int(chapter.view),
+                    char_count=len(chapter.content),
+                    series_id=persisted_meta["series_id"],
+                    series_name=persisted_meta["series_name"],
+                    series_source_key=persisted_meta["series_source_key"],
+                    series_index=persisted_meta["series_index"],
+                    create_time=_format_create_time(persisted_meta["create_time"]),
+                    has_epub=persisted_meta["has_epub"],
+                    file_missing=False,
+                    tags=persisted_meta["tags"],
+                    content=chapter.content,
+                    images=dict(chapter.images) if chapter.images else None,
+                    cover_url=chapter.cover_url,
+                    source=novel_source,
+                    source_key=source_key,
+                    download_dir=self._file_storage.download_dir,
+                ),
+                rewrote_body=True,
+            )
+            await _settle_chapter_assets(
+                uow,
+                image_downloader=self._image_downloader,
+                source=novel_source,
+                book_key=book_key,
+                drafts=[draft],
+                asset_drafts=[draft],
+                force=False,
+                result=_PersistBatchResult(),
+            )
 
         updated = await read_transaction(
             uow,

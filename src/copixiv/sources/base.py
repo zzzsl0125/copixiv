@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
@@ -34,10 +34,49 @@ def _format_pydantic_error(exc: PydanticValidationError) -> str:
     return f"{loc}: {msg}" if loc else msg
 
 
+class BookChapterPluginMixin:
+    """Default author-attribution helpers shared by multi-chapter book sources."""
+
+    def resolve_author_attribution(
+        self,
+        outline: ExternalBookOutline,
+        chapter: ExternalChapter | None = None,
+    ) -> tuple[str, str]:
+        """Resolve ``(author_source_key, author_name)`` for a chapter or outline."""
+        if outline.author is None and chapter is not None and chapter.author is not None:
+            name = (chapter.author.name or "").strip() or "佚名"
+            key = chapter.author.source_key or f"name:{name}"
+            return key, name
+        if outline.author is not None:
+            name = (outline.author.name or "").strip() or "佚名"
+            key = outline.author.source_key or f"name:{name}"
+            return key, name
+        return "name:佚名", "佚名"
+
+    def resolve_book_author(
+        self,
+        outline: ExternalBookOutline,
+        chapters: Sequence[ExternalChapter],
+    ) -> tuple[str, str]:
+        """Resolve book/series-level ``(author_source_key, author_name)``."""
+        del chapters
+        return self.resolve_author_attribution(outline, None)
+
+    def merge_sticky_book_author(
+        self,
+        current: tuple[str, str] | None,
+        outline: ExternalBookOutline,
+        chapters: Sequence[ExternalChapter],
+    ) -> tuple[str, str]:
+        """Preserve the authoritative book author across incremental chapter flushes."""
+        candidate = self.resolve_book_author(outline, chapters)
+        return candidate if current is None else current
+
+
 class BaseSourcePlugin:
     """Shared base class implementing default :class:`SourcePlugin` behaviour."""
 
-    manifest: SourceManifest
+    manifest: ClassVar[SourceManifest]
     config_model: type[BaseModel] | None = None
 
     def default_config(self) -> dict[str, Any]:
@@ -80,45 +119,16 @@ class BaseSourcePlugin:
                 raise ValidationError("自定义代理模式下必须填写代理地址")
         return validated
 
-    def parse_ref(self, raw: str, *, allow_bare_id: bool = False) -> ParsedSourceRef | None:
+    def parse_ref(
+        self,
+        raw: str,
+        *,
+        allow_bare_id: bool = False,
+        config: SourceRuntimeConfig | None = None,
+    ) -> ParsedSourceRef | None:
         """Parse a user-supplied URL or ID reference; defaults to unsupported."""
-        del raw, allow_bare_id
+        del raw, allow_bare_id, config
         return None
-
-    def resolve_author_attribution(
-        self,
-        outline: ExternalBookOutline,
-        chapter: ExternalChapter | None = None,
-    ) -> tuple[str, str]:
-        """Resolve ``(author_source_key, author_name)`` for a chapter or outline."""
-        if outline.author is None and chapter is not None and chapter.author is not None:
-            name = (chapter.author.name or "").strip() or "佚名"
-            key = chapter.author.source_key or f"name:{name}"
-            return key, name
-        if outline.author is not None:
-            name = (outline.author.name or "").strip() or "佚名"
-            key = outline.author.source_key or f"name:{name}"
-            return key, name
-        return "name:佚名", "佚名"
-
-    def resolve_book_author(
-        self,
-        outline: ExternalBookOutline,
-        chapters: Sequence[ExternalChapter],
-    ) -> tuple[str, str]:
-        """Resolve book/series-level ``(author_source_key, author_name)``."""
-        del chapters
-        return self.resolve_author_attribution(outline, None)
-
-    def merge_sticky_book_author(
-        self,
-        current: tuple[str, str] | None,
-        outline: ExternalBookOutline,
-        chapters: Sequence[ExternalChapter],
-    ) -> tuple[str, str]:
-        """Preserve the authoritative book author across incremental chapter flushes."""
-        candidate = self.resolve_book_author(outline, chapters)
-        return candidate if current is None else current
 
     def build_external_url(
         self,
@@ -129,50 +139,6 @@ class BaseSourcePlugin:
         """Return an external origin URL for an entity; defaults to ``None``."""
         del kind, source_key, config
         return None
-
-    async def fetch_book_outline(
-        self,
-        series_key: str,
-        runtime: SourceRuntimeConfig,
-        credentials: Sequence[SourceCredentialRecord],
-    ) -> ExternalBookOutline:
-        """Fetch a multi-chapter book outline (implemented by book/chapter web sources)."""
-        del series_key, runtime, credentials
-        raise NotImplementedError(f"{self.manifest.source} does not support fetch_book_outline")
-
-    async def fetch_chapter(
-        self,
-        book_key: str,
-        chapter_key: str,
-        runtime: SourceRuntimeConfig,
-        credentials: Sequence[SourceCredentialRecord],
-        *,
-        password: str | None = None,
-    ) -> ExternalChapter:
-        """Fetch a single chapter payload (implemented by remote chapter sources)."""
-        del book_key, chapter_key, runtime, credentials, password
-        raise NotImplementedError(f"{self.manifest.source} does not support fetch_chapter")
-
-    async def fetch_novel_for_sync(
-        self,
-        source_key: str,
-        stored_path: str | None,
-        runtime: SourceRuntimeConfig,
-        credentials: Sequence[SourceCredentialRecord],
-    ) -> ExternalChapter | None:
-        """Re-fetch authoritative metadata/content for single-novel sync."""
-        del source_key, stored_path, runtime, credentials
-        raise NotImplementedError(f"{self.manifest.source} does not support fetch_novel_for_sync")
-
-    async def fetch_author_feed(
-        self,
-        author_source_keys: Sequence[str],
-        runtime: SourceRuntimeConfig,
-        credentials: Sequence[SourceCredentialRecord],
-    ) -> list[Any]:
-        """Fetch recent works for followed authors (implemented by ``AUTHOR_FEED`` sources)."""
-        del author_source_keys, runtime, credentials
-        raise NotImplementedError(f"{self.manifest.source} does not support fetch_author_feed")
 
     async def on_author_deleted(
         self,
@@ -203,4 +169,4 @@ class BaseSourcePlugin:
         return None
 
 
-__all__ = ["BaseSourcePlugin"]
+__all__ = ["BaseSourcePlugin", "BookChapterPluginMixin"]

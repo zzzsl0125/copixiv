@@ -27,8 +27,8 @@ if TYPE_CHECKING:
 EDITABLE_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         SOURCE_LOCAL: LocalSourcePlugin.manifest.editable_fields,
-        SOURCE_PIXIV: PixivSourcePlugin().manifest.editable_fields,
-        SOURCE_ESJ: EsjSourcePlugin().manifest.editable_fields,
+        SOURCE_PIXIV: PixivSourcePlugin.manifest.editable_fields,
+        SOURCE_ESJ: EsjSourcePlugin.manifest.editable_fields,
     }
 )
 

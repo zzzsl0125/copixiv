@@ -35,6 +35,21 @@ export interface DynamicShelfEntry {
   shelf: SourceShelfDef
 }
 
+/** Sources with dedicated typed settings forms inside SourceSettingsCard. */
+export const CONFIGURED_SOURCE_KEYS = ['pixiv', 'esj', 'local'] as const
+export type ConfiguredSourceKey = (typeof CONFIGURED_SOURCE_KEYS)[number]
+const CONFIGURED_SOURCE_KEY_SET: ReadonlySet<string> = new Set(CONFIGURED_SOURCE_KEYS)
+
+/**
+ * Whether a source should render SourceSettingsCard (dedicated form or generic proxy section).
+ */
+export function hasSourceSettingsCard(item: SourceItem): boolean {
+  return (
+    CONFIGURED_SOURCE_KEY_SET.has(item.source) ||
+    Boolean(item.manifest.allow_proxy_config)
+  )
+}
+
 /** Backend masks secret fields as ``****`` (<=4 chars) or ``****`` + last 4 chars. */
 export const isMaskedSecret = (value: string): boolean =>
   value === '****' || /^\*{4}.{4}$/.test(value)

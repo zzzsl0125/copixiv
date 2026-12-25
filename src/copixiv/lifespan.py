@@ -28,12 +28,10 @@ from copixiv.log import logger
 from copixiv.notify.telegram import RuntimeTelegramNotifier
 from copixiv.query_engine import attach_and_start_engine
 from copixiv.sources import (
-    LocalSourcePlugin,
     PixivSourcePlugin,
     SourceHttpManager,
-    SourceRegistry,
+    build_default_source_registry,
 )
-from copixiv.sources.esj import EsjSourcePlugin
 from copixiv.storage.epub.builder import EpubBuilder
 from copixiv.storage.file_storage import FileStorage
 from copixiv.tasks.manager import TaskManagerSystem
@@ -89,17 +87,13 @@ def create_lifespan(
             http_manager = SourceHttpManager(proxy_url)
             stack.push_async_callback(http_manager.aclose)
 
-            pixiv_plugin = PixivSourcePlugin.create_default(http_manager=http_manager)
-
-            source_registry = SourceRegistry(
-                [
-                    pixiv_plugin,
-                    LocalSourcePlugin(),
-                    EsjSourcePlugin(http_manager=http_manager),
-                ]
+            source_registry = build_default_source_registry(
+                http_manager=http_manager,
+                wire_pixiv_client=True,
             )
             source_service = SourceService(sf, source_registry, http_manager)
-            if pixiv_plugin.account_pool is not None:
+            pixiv_plugin = source_registry.get(SOURCE_PIXIV)
+            if isinstance(pixiv_plugin, PixivSourcePlugin) and pixiv_plugin.account_pool is not None:
                 pixiv_plugin.account_pool.set_on_invalid(
                     lambda token: source_service.mark_credential_invalid(
                         SOURCE_PIXIV,

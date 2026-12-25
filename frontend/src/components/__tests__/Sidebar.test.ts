@@ -28,14 +28,9 @@ import Sidebar from '../Sidebar.vue'
 
 function makeShelf(source: string, label: string, overrides: Partial<SourceShelfDef> = {}): SourceShelfDef {
   return {
-    section_id: `shelf_${source}`,
     source,
     label,
     icon: 'book-marked',
-    min_like: 0,
-    min_text: 0,
-    order_by: 'create_time',
-    order_direction: 'DESC',
     intake_action: 'none',
     intake_button_text: '',
     intake_placeholder: '',

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 from copixiv.core.models import SOURCE_LOCAL, UNKNOWN_AUTHOR
 from copixiv.core.sources import (
@@ -191,7 +191,7 @@ class LocalSourcePlugin(BaseSourcePlugin):
 
     config_model = LocalConfig
 
-    manifest = SourceManifest(
+    manifest: ClassVar[SourceManifest] = SourceManifest(
         source=SOURCE_LOCAL,
         display_name="本地上传",
         badge_label="本地",
@@ -207,13 +207,8 @@ class LocalSourcePlugin(BaseSourcePlugin):
         ),
         allow_proxy_config=False,
         shelf=SourceShelfDef(
-            section_id="source_local",
             label="Local",
             source=SOURCE_LOCAL,
-            min_like=0,
-            min_text=0,
-            order_by="create_time",
-            order_direction="DESC",
             icon="hard-drive",
             intake_action="file_upload",
             intake_button_text="上传书籍",

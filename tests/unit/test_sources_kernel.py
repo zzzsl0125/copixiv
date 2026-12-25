@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 
 import httpx
 import pytest
@@ -10,10 +10,13 @@ from pydantic import ValidationError as PydanticValidationError
 from tests.factories import make_simple_epub
 
 from copixiv.core.exceptions import ValidationError as DomainValidationError
-from copixiv.core.models import SOURCE_ESJ, SOURCE_LOCAL, SOURCE_PIXIV, UNKNOWN_AUTHOR
+from copixiv.core.models import SOURCE_ESJ, SOURCE_LOCAL, SOURCE_PIXIV, UNKNOWN_AUTHOR, NovelSource
 from copixiv.core.sources import (
     FALLBACK_EDITABLE_FIELDS,
     FOLD_SERIES_SETTING_KEY,
+    AuthorFeedSource,
+    BookChapterSource,
+    EntityLookupSource,
     EsjConfig,
     FallbackSourcePolicy,
     LocalConfig,
@@ -22,15 +25,21 @@ from copixiv.core.sources import (
     SourceCapability,
     SourceCredentialRecord,
     SourceManifest,
+    SourcePlugin,
     SourceRuntimeConfig,
+    SourceShelfDef,
     default_fold_series_for,
     make_fallback_manifest,
     resolve_fold_series,
 )
+from copixiv.features.novels import field_policy
+from copixiv.features.sources.schemas import SourceConfigPayload, SourceShelfDefSchema
 from copixiv.pixiv.accounts import AccountPool
 from copixiv.pixiv.client import PixivClient
 from copixiv.pixiv.http import PIXIV_IMAGE_HEADERS
+from copixiv.sources import build_default_source_registry
 from copixiv.sources.base import BaseSourcePlugin
+from copixiv.sources.esj import EsjSourcePlugin
 from copixiv.sources.http import SourceHttpManager
 from copixiv.sources.local import (
     UNNAMED_TITLE,
@@ -55,7 +64,14 @@ class _SimpleBareIdPlugin(BaseSourcePlugin):
         editable_fields=("title",),
     )
 
-    def parse_ref(self, raw: str, *, allow_bare_id: bool = False) -> ParsedSourceRef | None:
+    def parse_ref(
+        self,
+        raw: str,
+        *,
+        allow_bare_id: bool = False,
+        config: SourceRuntimeConfig | None = None,
+    ) -> ParsedSourceRef | None:
+        del config
         if raw.isdigit():
             return (
                 ParsedSourceRef(source="simple", kind="book", series_key=raw, normalized_ref=f"simple:{raw}")
@@ -140,8 +156,10 @@ def test_source_runtime_config_from_values(raw_mode: Any, raw_url: Any, exp_mode
 
 
 def test_source_registry_lookups_and_parse_ref_routing():
-    bad = BaseSourcePlugin()
-    bad.manifest = SourceManifest(source="", display_name="Broken")
+    class _BrokenPlugin(BaseSourcePlugin):
+        manifest = SourceManifest(source="", display_name="Broken")
+
+    bad = _BrokenPlugin()
     with pytest.raises(ValueError, match="must not be empty"):
         SourceRegistry().register(bad)
 
@@ -424,3 +442,65 @@ def test_local_source_plugin_and_fold_series_defaults():
         PixivSourcePlugin().validate_config({FOLD_SERIES_SETTING_KEY: "true"})[FOLD_SERIES_SETTING_KEY]
         is True
     )
+
+
+def test_source_exhaustiveness_classvar_manifest_and_capability_protocols():
+    reg = build_default_source_registry()
+    registered = set(reg.sources())
+    expected_sources = {s.value for s in NovelSource}
+    assert registered == expected_sources
+    assert set(field_policy.EDITABLE_FIELDS) == expected_sources
+
+    payload_models = {arg for arg in get_args(SourceConfigPayload) if isinstance(arg, type)}
+    zombie_fields = {"section_id", "min_like", "min_text", "order_by", "order_direction"}
+    assert not (zombie_fields & set(SourceShelfDef.model_fields))
+    assert not (zombie_fields & set(SourceShelfDefSchema.model_fields))
+
+    for plugin in reg.all_plugins():
+        cls = type(plugin)
+        assert isinstance(plugin, SourcePlugin)
+        assert isinstance(cls.__dict__.get("manifest"), SourceManifest), (
+            f"{cls.__name__}.manifest must be a ClassVar"
+        )
+        assert field_policy.EDITABLE_FIELDS[cls.manifest.source] == cls.manifest.editable_fields
+        assert getattr(cls, "config_model", None) in payload_models
+        if cls.manifest.shelf is not None:
+            assert not (zombie_fields & set(cls.manifest.shelf.model_dump()))
+
+    pixiv = PixivSourcePlugin()
+    local = LocalSourcePlugin()
+    esj = EsjSourcePlugin()
+
+    assert isinstance(esj, BookChapterSource)
+    assert not isinstance(pixiv, BookChapterSource)
+    assert not isinstance(local, BookChapterSource)
+
+    assert isinstance(pixiv, EntityLookupSource)
+    assert not isinstance(esj, EntityLookupSource)
+    assert not isinstance(local, EntityLookupSource)
+
+    assert isinstance(pixiv, AuthorFeedSource)
+    assert isinstance(esj, AuthorFeedSource)
+    assert not isinstance(local, AuthorFeedSource)
+
+    assert not hasattr(BaseSourcePlugin, "fetch_book_outline")
+    assert not hasattr(BaseSourcePlugin, "fetch_chapter")
+    assert not hasattr(BaseSourcePlugin, "fetch_novel_for_sync")
+    assert not hasattr(BaseSourcePlugin, "fetch_author_feed")
+    assert not hasattr(BaseSourcePlugin, "resolve_author_attribution")
+
+
+@pytest.mark.asyncio
+async def test_build_default_source_registry_wire_pixiv_client():
+    with pytest.raises(ValueError, match="http_manager"):
+        build_default_source_registry(wire_pixiv_client=True)
+
+    hm = SourceHttpManager()
+    try:
+        reg = build_default_source_registry(http_manager=hm, wire_pixiv_client=True)
+        pixiv = reg.get(SOURCE_PIXIV)
+        assert isinstance(pixiv, PixivSourcePlugin)
+        assert pixiv.has_client
+        assert pixiv.account_pool is not None
+    finally:
+        await hm.aclose()
