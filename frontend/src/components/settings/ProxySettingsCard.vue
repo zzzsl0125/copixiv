@@ -3,6 +3,7 @@ import { ref, watch } from 'vue'
 import { Globe, RotateCcw, Save } from '@lucide/vue'
 import { getApiErrorMessage } from '../../api'
 import { useToast } from '../../composables'
+import { INPUT_CLS } from '../../lib/ui'
 import type { SystemConfig, SystemConfigUpdate } from '../../types'
 import SettingCard from '../ui/SettingCard.vue'
 import SettingRow from '../ui/SettingRow.vue'
@@ -38,7 +39,6 @@ async function handleSave() {
     toast.success('全局代理设置已保存')
   } catch (err: unknown) {
     formError.value = getApiErrorMessage(err, '保存全局代理失败')
-    toast.error(formError.value)
   } finally {
     saving.value = false
   }
@@ -96,7 +96,7 @@ async function handleSave() {
         type="text"
         data-testid="input-global-proxy"
         placeholder="例如 http://127.0.0.1:7890（留空则直连）"
-        class="block w-full px-3 py-1.5 text-sm font-mono border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+        :class="`${INPUT_CLS} font-mono`"
       />
     </SettingRow>
   </SettingCard>

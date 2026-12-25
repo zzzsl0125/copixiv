@@ -38,17 +38,13 @@ bash ../scripts/diag_frontend.sh  # 构建 + 伺服诊断
 - 系列卡片动作：`GET /api/novels/series/{series_id}/download` 按需即时合并下载（TXT / EPUB3）、`POST /api/novels/series/{series_id}/favourite`、`PATCH /api/novels/series/{series_id}`、`POST /api/novels/series/{series_id}/sync`、`DELETE /api/novels/series/{series_id}`
 - 数据源管理：`/sources` 页通过 `/api/sources` 动态发现已注册插件、编辑配置/凭据及发起即时抓书任务
 - 批量辅助：`POST /api/novels/by-ids`（按选中 ID 顺序返回卡片投影）、`POST /api/novels/sort-ids`（支持 `id` / `like` / `view` / `text` / `create_time`）、`POST /api/novels/match-ids` 与 `GET /api/novels/{ids,count}` 均按当前筛选语义支持 `exclude_blocked`；批量编辑/标签/删除/导出默认启用 `expand_series` / `merge_series`（在章节钻取视图下为 `false`）
-- 凭据列表：`/api/sources/{source}/credentials` 与兼容端点 `GET /api/tokens` 返回掩码凭据（`****xxxx`），编辑时不要把掩码写回
+- 凭据列表：`/api/sources/{source}/credentials` 返回掩码凭据（`****xxxx`），编辑时不要把掩码写回
 
-## 可选 API Key
+## API 客户端与访问控制
 
-后端 `config.yaml` 的 `security.api_key` 默认关闭。若启用，构建时注入 key：
+所有 API 请求通过 `src/api/client.ts` 基于 `openapi-fetch`（类型来自 `src/types/api.generated.ts`）发起，始终使用同源 `/api` 前缀；带进度的文件上传通过 `uploadWithProgress`（XHR）发送，直接下载链接通过 `buildApiUrl` 构造。
 
-```bash
-VITE_API_KEY=你的key npm run build
-```
-
-所有 Axios 请求会通过 `src/api/client.ts` 统一附加 `X-API-Key` 头；单篇下载和批量下载链接会自动附带 `?api_key=` 查询参数。
+访问控制由后端 `config.yaml` 中的 `server.allowed_cidrs`、`server.allowed_hosts` 与 `server.allowed_origins` 统一负责（同源部署无需前端注入 API Key）。
 
 ## 排障
 

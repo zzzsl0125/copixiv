@@ -26,3 +26,7 @@ export function barBtnClass(variant: 'default' | 'primary' | 'danger' = 'default
   if (variant === 'primary') return `${base} text-white bg-blue-500 hover:bg-blue-600`
   return `${base} text-gray-700 bg-gray-100 hover:bg-gray-200`
 }
+
+/** 设置卡片表单输入框共用类名。 */
+export const INPUT_CLS =
+  'block w-full px-3 py-1.5 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500'

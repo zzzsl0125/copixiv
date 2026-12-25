@@ -207,7 +207,7 @@ const uploadMore = () => {
             kind="author"
             label="预设作者"
             :initial-name="presetAuthorName"
-            placeholder="搜索名称、ID 或 Pixiv UID…"
+            placeholder="搜索名称、ID 或外部键…"
             empty-note="留空 = 按文件名解析作者"
             input-test-id="upload-preset-author-input"
             @selected-name="presetAuthorName = $event"

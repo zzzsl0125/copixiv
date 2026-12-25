@@ -13,6 +13,7 @@ import {
   resolveLikeTiers,
   resolveTextTiers,
 } from '../../lib/filterTiers'
+import { INPUT_CLS } from '../../lib/ui'
 import type { SystemConfig, SystemConfigUpdate } from '../../types'
 import AppSwitch from '../ui/AppSwitch.vue'
 import SettingCard from '../ui/SettingCard.vue'
@@ -24,8 +25,7 @@ const props = defineProps<{
 }>()
 
 const toast = useToast()
-const inputCls =
-  'block w-full px-3 py-1.5 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500'
+const inputCls = INPUT_CLS
 
 const excludeBlocked = ref(true)
 const defaultOrderBy = ref<BrowseOrderBy>('random')
@@ -38,8 +38,7 @@ const togglingBlocked = ref(false)
 const saving = ref(false)
 const formError = ref('')
 
-function syncFromProps() {
-  excludeBlocked.value = props.config.exclude_blocked_tag_novels
+function syncFormFields() {
   defaultOrderBy.value = props.config.default_order_by
   likeTiersText.value = formatLikeTiersInput(
     resolveLikeTiers(props.config),
@@ -54,7 +53,34 @@ function syncFromProps() {
   formError.value = ''
 }
 
-watch(() => props.config, syncFromProps, { immediate: true, deep: true })
+function syncFromProps() {
+  excludeBlocked.value = props.config.exclude_blocked_tag_novels
+  syncFormFields()
+}
+
+// Keep the instant-effect switch and buffered form fields synced independently
+// so toggling exclude_blocked_tag_novels (or saving another card) never wipes unsaved edits.
+watch(
+  () => props.config.exclude_blocked_tag_novels,
+  (next) => {
+    excludeBlocked.value = next
+  },
+  { immediate: true },
+)
+
+watch(
+  [
+    () => props.config.default_order_by,
+    () => JSON.stringify(resolveLikeTiers(props.config)),
+    () => props.config.default_min_like,
+    () => JSON.stringify(resolveTextTiers(props.config)),
+    () => props.config.default_min_text,
+    () => props.config.default_page_size,
+    () => props.config.search_history_limit,
+  ],
+  syncFormFields,
+  { immediate: true },
+)
 
 const likeTiersPreview = computed(() => {
   const parsed = parseLikeTiersInput(likeTiersText.value)
@@ -119,7 +145,6 @@ async function handleSave() {
     toast.success('浏览偏好已保存')
   } catch (err: unknown) {
     formError.value = getApiErrorMessage(err, '保存浏览偏好失败')
-    toast.error(formError.value)
   } finally {
     saving.value = false
   }

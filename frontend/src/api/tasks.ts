@@ -38,16 +38,16 @@ export const taskApi = {
     unwrapVoid(res, '删除计划任务失败')
   },
 
-  async runScheduledTask(id: number): Promise<unknown> {
+  async runScheduledTask(id: number): Promise<{ ok: boolean }> {
     const res = await apiClient.POST('/api/tasks/scheduled/{task_id}/run', {
       params: { path: { task_id: id } },
     })
-    return unwrap(res, '运行计划任务失败')
+    return unwrap(res, '运行计划任务失败') as { ok: boolean }
   },
 
-  async reorderScheduledTasks(taskIds: number[]): Promise<unknown> {
+  async reorderScheduledTasks(taskIds: number[]): Promise<{ ok: boolean }> {
     const res = await apiClient.POST('/api/tasks/scheduled/reorder', { body: taskIds })
-    return unwrap(res, '排序失败')
+    return unwrap(res, '排序失败') as { ok: boolean }
   },
 
   async getTaskHistory(

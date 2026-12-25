@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { Plus, RotateCcw, Save, SlidersHorizontal, Trash2 } from '@lucide/vue'
 import { getApiErrorMessage } from '../../api'
 import { useToast } from '../../composables'
+import { INPUT_CLS } from '../../lib/ui'
 import type { EsjConfig, LocalConfig, PixivConfig, SourceItem } from '../../types'
 import AppSwitch from '../ui/AppSwitch.vue'
 import SettingCard from '../ui/SettingCard.vue'
@@ -22,8 +23,7 @@ const props = defineProps<{
 
 const toast = useToast()
 
-const inputCls =
-  'block w-full px-3 py-1.5 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500'
+const inputCls = INPUT_CLS
 
 let nextRowId = 1
 const saving = ref(false)
@@ -114,10 +114,12 @@ function syncFromSource(item: SourceItem): void {
   }
 }
 
+// Compare serialized config values via an array of getters so unrelated object-identity
+// refreshes (e.g. toggling `enabled` on Sources.vue) do not wipe unsaved draft edits.
 watch(
-  () => [props.source.source, props.source.config] as const,
+  [() => props.source.source, () => JSON.stringify(props.source.config)],
   () => syncFromSource(props.source),
-  { immediate: true, deep: true },
+  { immediate: true },
 )
 
 const currentProxyMode = computed(() => {
@@ -207,7 +209,6 @@ async function handleSave(): Promise<void> {
     toast.success('书源配置已保存')
   } catch (err: unknown) {
     formError.value = getApiErrorMessage(err, '保存书源配置失败')
-    toast.error(formError.value)
   } finally {
     saving.value = false
   }

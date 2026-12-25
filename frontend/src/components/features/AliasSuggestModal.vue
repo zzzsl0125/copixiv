@@ -26,6 +26,11 @@ const hasMore = ref(true)
 const currentSuggestion = computed(() => suggestions.value[0] || null)
 const selectedCandidates = ref<Set<number>>(new Set())
 const customTarget = ref('')
+const canSubmit = computed(
+  () =>
+    Boolean(currentSuggestion.value) &&
+    (Boolean(customTarget.value.trim()) || selectedCandidates.value.size > 0),
+)
 
 const fetchSuggestions = async () => {
   if (loading.value) return
@@ -68,21 +73,28 @@ const nextSuggestion = () => {
 const handleSkip = () => { nextSuggestion() }
 
 const handleSave = async () => {
-  if (!currentSuggestion.value) return
+  if (!currentSuggestion.value || !canSubmit.value) return
   saving.value = true
   try {
     const targetTag = currentSuggestion.value.target.name
+    let mutated = false
     if (customTarget.value.trim()) {
       await tagAliasApi.createTagAliasesBatch([targetTag], customTarget.value.trim())
-      emit('updated')
+      mutated = true
     } else {
       const selectedNames = currentSuggestion.value.candidates
         .filter(c => selectedCandidates.value.has(c.id))
         .map(c => c.name)
       if (selectedNames.length > 0) {
         await tagAliasApi.createTagAliasesBatch(selectedNames, targetTag)
-        emit('updated')
+        mutated = true
       }
+    }
+    if (mutated) {
+      // Mutating alias groups changes the server-side suggestion set, so reset offset
+      // before the next fetch to avoid skipping or duplicating rows.
+      currentOffset.value = 0
+      emit('updated')
     }
     nextSuggestion()
   } catch (err: unknown) { toast.error(getApiErrorMessage(err, '保存失败')) }
@@ -98,7 +110,7 @@ const toggleCandidate = (id: number) => {
 </script>
 
 <template>
-  <BaseModal :is-open="isOpen" title="别名映射建议" :loading="saving" @close="$emit('close')" @confirm="handleSave" confirm-text="保存并继续">
+  <BaseModal :is-open="isOpen" title="别名映射建议" :loading="saving" :confirm-disabled="!canSubmit" @close="$emit('close')" @confirm="handleSave" confirm-text="保存并继续">
     <div v-if="loading && suggestions.length === 0" class="py-8 text-center text-gray-500">正在加载建议...</div>
     <div v-else-if="!currentSuggestion" class="py-8 text-center text-gray-500">没有更多建议了。</div>
     <div v-else class="space-y-6">

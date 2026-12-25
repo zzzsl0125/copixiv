@@ -4,7 +4,7 @@ import { Ban, CheckCircle, Clock, Download, FileText, RefreshCw, XCircle } from 
 import LoadMore from './LoadMore.vue'
 import LogViewer from './LogViewer.vue'
 import SlideOverDrawer from '../ui/SlideOverDrawer.vue'
-import { getApiErrorMessage, novelApi, taskApi } from '../../api'
+import { getApiErrorMessage, isAbortError, novelApi, taskApi } from '../../api'
 import { downloadUrl } from '../../lib/utils'
 import type { TaskHistory } from '../../types'
 
@@ -36,6 +36,9 @@ const COMPACT_ARRAY_THRESHOLD = 5
 const drawerOpen = ref(false)
 const drawerMode = ref<'log' | 'titles'>('log')
 const drawerContent = ref('')
+const logLoading = ref(false)
+let logRequestSeq = 0
+let logAbortController: AbortController | null = null
 const drawerTitle = computed(() =>
   drawerMode.value === 'log' ? '执行日志' : '新增小说清单',
 )
@@ -43,8 +46,7 @@ const drawerLogTitle = computed(() =>
   drawerMode.value === 'log' ? 'Log Output' : 'Novel Titles',
 )
 
-const isExportTask = (item: TaskHistory): boolean =>
-  item.task_func === 'batch_export' || item.name === 'batch_export'
+const isExportTask = (item: TaskHistory): boolean => item.task_func === 'batch_export'
 
 const progressText = (item: TaskHistory): string =>
   typeof item.progress === 'string' && item.progress ? item.progress : ''
@@ -100,23 +102,51 @@ const handleDownloadExport = (item: TaskHistory) => {
   downloadUrl(novelApi.exportDownloadUrl(item.id))
 }
 
+const cancelPendingLogRequest = () => {
+  logAbortController?.abort()
+  logAbortController = null
+}
+
+const closeDrawer = () => {
+  logRequestSeq += 1
+  cancelPendingLogRequest()
+  logLoading.value = false
+  drawerOpen.value = false
+}
+
 const showLog = async (item: TaskHistory) => {
+  const seq = ++logRequestSeq
+  cancelPendingLogRequest()
   drawerMode.value = 'log'
   drawerOpen.value = true
   drawerContent.value = ''
   if (!item.has_log) {
+    logLoading.value = false
     drawerContent.value = '无输出日志'
     return
   }
+  const controller = new AbortController()
+  logAbortController = controller
+  logLoading.value = true
   try {
-    const data = await taskApi.getTaskLog(item.id)
+    const data = await taskApi.getTaskLog(item.id, controller.signal)
+    if (seq !== logRequestSeq) return
     drawerContent.value = data.log || '无输出日志'
   } catch (err) {
+    if (seq !== logRequestSeq || isAbortError(err)) return
     drawerContent.value = `日志获取失败: ${getApiErrorMessage(err, '未知错误')}`
+  } finally {
+    if (seq === logRequestSeq) {
+      logLoading.value = false
+      logAbortController = null
+    }
   }
 }
 
 const showTitles = (titles: string[]) => {
+  logRequestSeq += 1
+  cancelPendingLogRequest()
+  logLoading.value = false
   drawerMode.value = 'titles'
   drawerContent.value = titles.join('\n')
   drawerOpen.value = true
@@ -225,8 +255,16 @@ const statusIs = (status: string, ...names: string[]) =>
 
     <LoadMore :loading="loading" :no-more-data="!hasMore" :has-data="history.length > 0" @load-more="emit('loadMore')" />
 
-    <SlideOverDrawer :open="drawerOpen" :title="drawerTitle" @close="drawerOpen = false">
-      <LogViewer :log="drawerContent" :title="drawerLogTitle" />
+    <SlideOverDrawer :open="drawerOpen" :title="drawerTitle" @close="closeDrawer">
+      <div
+        v-if="logLoading"
+        data-testid="task-log-loading"
+        class="py-10 flex flex-col items-center justify-center text-sm text-gray-500"
+      >
+        <RefreshCw class="w-5 h-5 animate-spin text-blue-500 mb-2" />
+        <span>正在加载日志...</span>
+      </div>
+      <LogViewer v-else :log="drawerContent" :title="drawerLogTitle" />
     </SlideOverDrawer>
   </div>
 </template>

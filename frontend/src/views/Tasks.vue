@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { getApiErrorMessage, queryKeys, taskApi } from '../api'
-import type { ScheduledTask } from '../types'
+import type { ScheduledTask, ScheduledTaskCreate } from '../types'
 import { useConfirm, useToast } from '../composables'
 import ScheduledTaskList from '../components/features/ScheduledTaskList.vue'
 import TaskHistoryList from '../components/features/TaskHistoryList.vue'
@@ -109,19 +109,14 @@ const closeModal = () => {
   dismissModal()
 }
 
-const saveTask = async (payload: Record<string, unknown>) => {
+const saveTask = async (payload: Omit<ScheduledTaskCreate, 'sort_index'>) => {
   if (savingTask.value) return
   savingTask.value = true
   try {
     if (editingTask.value) {
-      await taskApi.updateScheduledTask(
-        editingTask.value.id,
-        payload as unknown as Parameters<typeof taskApi.updateScheduledTask>[1],
-      )
+      await taskApi.updateScheduledTask(editingTask.value.id, payload)
     } else {
-      await taskApi.createScheduledTask(
-        payload as unknown as Parameters<typeof taskApi.createScheduledTask>[0],
-      )
+      await taskApi.createScheduledTask({ ...payload, sort_index: tasks.value.length })
     }
     dismissModal()
     await queryClient.invalidateQueries({ queryKey: queryKeys.tasksScheduled() })

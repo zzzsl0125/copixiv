@@ -25,7 +25,7 @@ const unlinkSeries = ref(false)
 
 const preview = ref<BatchMetadataResult | null>(null)
 const previewLoading = ref(false)
-const previewFailed = ref(false)
+const previewError = ref<string | null>(null)
 let previewSeq = 0
 
 const hasChanges = computed(
@@ -43,7 +43,7 @@ const confirmDisabled = computed(
 const previewText = computed(() => {
   if (previewLoading.value) return '统计中…'
   const result = preview.value
-  if (!result) return '统计暂不可用；仍可提交，跳过数以服务端结果为准'
+  if (!result) return previewError.value || '统计暂不可用；仍可提交，跳过数以服务端结果为准'
   return (
     `已勾选 ${result.matched} 篇：${result.applicable} 篇可编辑书将被修改，` +
     `${result.skipped} 篇只读/不可编辑书跳过`
@@ -59,17 +59,24 @@ watch(
     unlinkAuthor.value = false
     unlinkSeries.value = false
     preview.value = null
-    previewFailed.value = false
+    previewError.value = null
     void runPreview()
   },
   { immediate: true },
+)
+
+watch(
+  () => JSON.stringify(props.scope),
+  () => {
+    if (props.isOpen) void runPreview()
+  },
 )
 
 async function runPreview() {
   const scope = props.scope
   const seq = ++previewSeq
   preview.value = null
-  previewFailed.value = false
+  previewError.value = null
   if (!scope) {
     previewLoading.value = false
     return
@@ -82,9 +89,9 @@ async function runPreview() {
     })
     if (seq !== previewSeq) return
     preview.value = result
-  } catch {
+  } catch (err: unknown) {
     if (seq !== previewSeq) return
-    previewFailed.value = true
+    previewError.value = getApiErrorMessage(err, '统计暂不可用；仍可提交，跳过数以服务端结果为准')
   } finally {
     if (seq === previewSeq) previewLoading.value = false
   }
@@ -137,7 +144,7 @@ async function handleConfirm() {
       <p
         class="text-xs rounded-md px-3 py-2 border"
         :class="
-          previewFailed
+          previewError
             ? 'bg-amber-50 border-amber-200 text-amber-800'
             : 'bg-blue-50 border-blue-200 text-blue-700'
         "
@@ -152,7 +159,7 @@ async function handleConfirm() {
           v-model:unlinked="unlinkAuthor"
           kind="author"
           label="作者"
-          placeholder="搜索名称、ID 或 Pixiv UID…"
+          placeholder="搜索名称、ID 或外部键…"
           empty-note="留空 = 不修改作者"
           unlink-note="勾选 = 解除作者关联"
           :allow-unlink="true"
@@ -166,7 +173,7 @@ async function handleConfirm() {
           v-model:unlinked="unlinkSeries"
           kind="series"
           label="系列"
-          placeholder="搜索名称、ID 或 Pixiv 系列 ID…"
+          placeholder="搜索名称、ID 或外部键…"
           empty-note="留空 = 不修改系列"
           unlink-note="勾选 = 解除系列关联，并清掉章节号"
           :allow-unlink="true"

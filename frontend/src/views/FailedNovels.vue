@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { type InfiniteData, useInfiniteQuery, useQueryClient } from '@tanstack/vue-query'
 import { AlertTriangle, ExternalLink, RefreshCw, RotateCcw } from '@lucide/vue'
 import type { FailedNovel, FailedNovelListResponse } from '../types'
@@ -18,7 +18,7 @@ const { confirm } = useConfirm()
 const queryClient = useQueryClient()
 const { systemConfig } = useSystem()
 
-const retryingIds = ref<Set<number>>(new Set())
+const retryingId = ref<number | null>(null)
 const retryingAll = ref(false)
 const resettingAll = ref(false)
 
@@ -32,13 +32,6 @@ const listQuery = useInfiniteQuery({
     return loaded < lastPage.total ? loaded : undefined
   },
 })
-
-watch(
-  () => listQuery.error.value,
-  (err) => {
-    if (err) toast.error(getApiErrorMessage(err, '加载失败记录失败'))
-  },
-)
 
 const items = computed<FailedNovel[]>(
   () => listQuery.data.value?.pages.flatMap((p) => p.items) ?? [],
@@ -55,7 +48,7 @@ const loadError = computed(() =>
 )
 
 const failedTimesCutoff = computed(() => systemConfig.value?.failed_max_retries ?? 3) // 与后端 failed_max_retries 一致：达到后自动跳过
-const anyRetrying = computed(() => retryingAll.value || retryingIds.value.size > 0)
+const anyRetrying = computed(() => retryingAll.value || retryingId.value !== null)
 
 const itemKeyLabel = (item: FailedNovel): string =>
   item.source_key || String(item.id)
@@ -103,14 +96,14 @@ async function resetOne(item: FailedNovel) {
 async function retryOne(item: FailedNovel) {
   if (anyRetrying.value) return
   const label = itemKeyLabel(item)
-  retryingIds.value = new Set([item.id])
+  retryingId.value = item.id
   try {
     const { task_id } = await failedNovelApi.retry([item.id])
     toast.success(`已入队重试 #${label}（任务 #${task_id}，可在任务管理查看进度）`)
   } catch (err) {
     toast.error(getApiErrorMessage(err, '入队重试失败'))
   } finally {
-    retryingIds.value = new Set()
+    retryingId.value = null
   }
 }
 
@@ -201,7 +194,7 @@ async function resetAll() {
       <ErrorAlert :message="loadError" :retryable="true" @retry="void listQuery.refetch()" />
 
       <EmptyState
-        v-if="!loading && items.length === 0"
+        v-if="!loading && !loadError && items.length === 0"
         title="暂无失败记录"
         description="当前没有下载失败的小说记录"
       />
@@ -302,7 +295,7 @@ async function resetAll() {
                     >
                       <RefreshCw
                         class="mr-1 h-3.5 w-3.5"
-                        :class="{ 'animate-spin': retryingIds.has(item.id) }"
+                        :class="{ 'animate-spin': retryingId === item.id }"
                       />
                       重试
                     </button>

@@ -118,15 +118,10 @@ export interface paths {
          *     ``ingest_uploads`` 只写库、逐条给出结果。每个文件按后缀 / 内容分派：
          *     TXT 解码入库、EPUB 抽正文 + 存原件（§4.1）。
          *
-         *     ``author_id`` 可选、**整批共用**：给了就把这批书挂到这位 pixiv 作者名下
-         *     （新书直接写 id；已在库的重复件也应用——用户拍板），名字由 id 解析出来
-         *     （本地 ``author`` 表优先、pixiv 兜底、**整批只解析一次**），解析不出就写
-         *     ``NULL``（"待解析"，仓库认可的中间态，可由后续抓取或手动同步补回）。
-         *     **本版刻意不做系列**（``series_id``）：系列要连名字与章节号
-         *     一起收尾（``update_metadata.py::_series_columns``），是另一件事。
-         *
-         *     **解析在写事务之外**（模块 docstring 第 1 条）：防的是"写事务里等 pixiv"
-         *     ——咨询锁与一个开着的事务被慢对端攥着。失败不致命：名字是缓存，id 是身份。
+         *     ``author_id`` 可选、**整批共用**：给了就把这批书挂到这位已入库作者名下
+         *     （新书直接写 id；已在库的重复件也应用），名字由本地 ``author`` 表解析
+         *     出来，并在写事务内校验作者存在。**本版刻意不做系列**（``series_id``）：
+         *     系列要连名字与章节号一起收尾，是另一件事。
          */
         post: operations["upload_novels_api_library_uploads_post"];
         delete?: never;
@@ -664,18 +659,11 @@ export interface paths {
         put?: never;
         /**
          * Sync Novel
-         * @description 按 id 从来源重抓这一本的元数据并落库（编辑器的「同步」）。
+         * @description Re-fetch metadata for one novel from its upstream source and persist updates.
          *
-         *     修的是"手改会与来源打架"那类错配：pixiv 书的 ``title`` / ``author_id`` /
-         *     ``series_id`` 都是只读（``field_policy.py``），错配之后的出口就是这里 ——
-         *     把来源值拉回来（docs/NOVEL_EDIT_DESIGN.md §4.3 的单本版）。
-         *
-         *     **无请求体**：动作的输入只有路径上的 id。响应与 PATCH 同形状（更新后的完整
-         *     ``NovelBase``），前端同样原地替换卡片。本地书或未启用来源 → 400；
-         *     pixiv 上已不存在 / 受限（webview 返回空）→ 404。
-         *
-         *     依赖用 ``UowDep`` 而**不是** ``get_write_uow``：抓取必须在写事务
-         *     之外，写事务由用例里的 ``run_write_transaction`` 自己开。
+         *     Returns the updated ``NovelBase`` card; local or disabled sources return 400,
+         *     and missing/inaccessible upstream items return 404. Network I/O runs outside
+         *     the write transaction managed inside ``sync_novel``.
          */
         post: operations["sync_novel_api_novels__novel_id__sync_post"];
         delete?: never;
@@ -1478,10 +1466,7 @@ export interface components {
             id: number;
             /** Last Failed At */
             last_failed_at?: string | null;
-            /**
-             * Source
-             * @default pixiv
-             */
+            /** Source */
             source: string;
             /**
              * Source Key
@@ -1665,10 +1650,7 @@ export interface components {
             series_index?: number | null;
             /** Series Name */
             series_name?: string | null;
-            /**
-             * Source
-             * @default pixiv
-             */
+            /** Source */
             source: string;
             /**
              * Tags
@@ -2578,11 +2560,8 @@ export interface components {
         };
         /** TaskMethod */
         TaskMethod: {
-            /**
-             * Arguments
-             * @default []
-             */
-            arguments: components["schemas"]["TaskArgumentField"][];
+            /** Arguments */
+            arguments?: components["schemas"]["TaskArgumentField"][];
             /**
              * Default Notify
              * @default true

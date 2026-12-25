@@ -2,7 +2,12 @@
 import { computed, ref, watch } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
 import { getApiErrorMessage, queryKeys, taskApi } from '../../api'
-import type { ScheduledTask, TaskArgumentField, TaskMethod } from '../../types'
+import type {
+  ScheduledTask,
+  ScheduledTaskCreate,
+  TaskArgumentField,
+  TaskMethod,
+} from '../../types'
 import { useSources, useToast } from '../../composables'
 import BaseModal from '../ui/BaseModal.vue'
 import AppInput from '../ui/AppInput.vue'
@@ -18,7 +23,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: []
-  save: [payload: Record<string, unknown>]
+  save: [payload: Omit<ScheduledTaskCreate, 'sort_index'>]
 }>()
 
 const toast = useToast()
@@ -37,6 +42,7 @@ let notifyTouched = false
 const methodsQuery = useQuery({
   queryKey: queryKeys.tasksMethods(),
   queryFn: ({ signal }) => taskApi.getTaskMethods(signal),
+  enabled: computed(() => props.isOpen),
   staleTime: Number.POSITIVE_INFINITY,
 })
 
@@ -138,7 +144,7 @@ const initialDynamicParams = (taskName: string): Record<string, unknown> => {
   if (!method) return {}
   const current = savedParams()
   const next: Record<string, unknown> = {}
-  for (const arg of method.arguments) {
+  for (const arg of method.arguments ?? []) {
     next[arg.name] =
       current[arg.name] !== undefined
         ? toFormValue(current[arg.name], arg)

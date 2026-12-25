@@ -3,6 +3,7 @@ import { ref, watch } from 'vue'
 import { Download, RotateCcw, Save } from '@lucide/vue'
 import { getApiErrorMessage } from '../../api'
 import { useToast } from '../../composables'
+import { INPUT_CLS } from '../../lib/ui'
 import type { FormatMode, SystemConfig, SystemConfigUpdate } from '../../types'
 import SettingCard from '../ui/SettingCard.vue'
 import SettingRow from '../ui/SettingRow.vue'
@@ -15,8 +16,7 @@ const props = defineProps<{
 }>()
 
 const toast = useToast()
-const inputCls =
-  'block w-full px-3 py-1.5 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500'
+const inputCls = INPUT_CLS
 
 const batchNaming = ref(DEFAULT_BATCH_NAMING)
 const defaultExportFormat = ref<FormatMode>('txt')
@@ -38,7 +38,18 @@ function syncFromProps() {
   formError.value = ''
 }
 
-watch(() => props.config, syncFromProps, { immediate: true, deep: true })
+watch(
+  [
+    () => props.config.batch_download_naming,
+    () => props.config.default_export_format ?? 'txt',
+    () => props.config.export_retention_hours,
+    () => props.config.failed_max_retries,
+    () => props.config.author_update_cooldown_hours,
+    () => props.config.default_task_timeout_sec,
+  ],
+  syncFromProps,
+  { immediate: true },
+)
 
 async function handleSave() {
   if (saving.value) return
@@ -82,7 +93,6 @@ async function handleSave() {
     toast.success('导出与抓取维护配置已保存')
   } catch (err: unknown) {
     formError.value = getApiErrorMessage(err, '保存配置失败')
-    toast.error(formError.value)
   } finally {
     saving.value = false
   }

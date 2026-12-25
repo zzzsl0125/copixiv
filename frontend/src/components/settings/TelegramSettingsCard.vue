@@ -2,7 +2,8 @@
 import { ref, watch } from 'vue'
 import { Bell, CheckCircle2, RefreshCw, RotateCcw, Save, Send, XCircle } from '@lucide/vue'
 import { getApiErrorMessage } from '../../api'
-import { useToast } from '../../composables'
+import { useConfirm, useToast } from '../../composables'
+import { INPUT_CLS } from '../../lib/ui'
 import type {
   SystemConfig,
   SystemConfigUpdate,
@@ -21,6 +22,7 @@ const props = defineProps<{
 }>()
 
 const toast = useToast()
+const { confirm } = useConfirm()
 const enabled = ref(false)
 const botToken = ref('')
 const chatId = ref('')
@@ -36,9 +38,31 @@ function syncFromProps() {
   formError.value = ''
 }
 
+// Sync switch, chat ID, and token independently so toggling the switch or clearing
+// the token never wipes unsaved edits in the other fields.
 watch(
-  () => [props.config.telegram_enabled, props.config.telegram_chat_id, props.config.telegram_bot_token_configured] as const,
-  syncFromProps,
+  () => props.config.telegram_enabled,
+  (next) => {
+    enabled.value = next
+  },
+  { immediate: true },
+)
+
+watch(
+  () => props.config.telegram_chat_id,
+  (next) => {
+    chatId.value = next
+    formError.value = ''
+  },
+  { immediate: true },
+)
+
+watch(
+  () => props.config.telegram_bot_token_configured,
+  () => {
+    botToken.value = ''
+    formError.value = ''
+  },
   { immediate: true },
 )
 
@@ -79,7 +103,6 @@ async function handleSave() {
     toast.success('Telegram 通知配置已保存')
   } catch (err: unknown) {
     formError.value = getApiErrorMessage(err, '保存 Telegram 配置失败')
-    toast.error(formError.value)
   } finally {
     saving.value = false
   }
@@ -87,6 +110,13 @@ async function handleSave() {
 
 async function handleClearToken() {
   if (saving.value) return
+  const confirmed = await confirm({
+    title: '清除 Bot Token',
+    description: '确定要清除已保存的 Telegram Bot Token 吗？清除后将无法发送通知。',
+    confirmText: '确认清除',
+    variant: 'danger',
+  })
+  if (!confirmed) return
   saving.value = true
   try {
     await props.save({ clear_telegram_bot_token: true })
@@ -107,12 +137,9 @@ async function handleTest() {
       chat_id: chatId.value.trim() || undefined,
     })
     testResult.value = res
-    if (res.ok) toast.success(res.message)
-    else toast.error(res.message)
   } catch (err: unknown) {
     const message = getApiErrorMessage(err, '测试通知发送失败')
     testResult.value = { ok: false, message, latency_ms: null }
-    toast.error(message)
   }
 }
 </script>
@@ -195,7 +222,7 @@ async function handleTest() {
                 ? `已配置（${config.telegram_bot_token}），输入新值覆盖`
                 : '例如 123456:ABC-DEF...'
             "
-            class="block w-full px-3 py-1.5 text-sm font-mono border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+            :class="`${INPUT_CLS} font-mono`"
           />
           <button
             v-if="config.telegram_bot_token_configured"
@@ -217,7 +244,7 @@ async function handleTest() {
           type="text"
           data-testid="input-telegram-chat-id"
           placeholder="例如 5947378292"
-          class="block w-full px-3 py-1.5 text-sm font-mono border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+          :class="`${INPUT_CLS} font-mono`"
         />
       </SettingRow>
     </div>

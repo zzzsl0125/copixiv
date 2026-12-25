@@ -29,10 +29,6 @@ export const routes = [
     component: () => import('../views/Settings.vue'),
   },
   {
-    path: '/tokens',
-    redirect: '/sources',
-  },
-  {
     path: '/failed-novels',
     name: 'failed-novels',
     component: () => import('../views/FailedNovels.vue'),

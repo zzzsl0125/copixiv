@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { getShelfIcon } from '../icons/sourceIcons'
-import { useSources, type SourceMeta } from '../../composables/useSources'
+import { useSources } from '../../composables/useSources'
 
 const props = withDefaults(
   defineProps<{
@@ -20,25 +19,9 @@ const props = withDefaults(
   },
 )
 
-const sourcesApi = useSources() as Partial<ReturnType<typeof useSources>>
+const { getSourceMeta } = useSources()
 
-const meta = computed<SourceMeta>(() => {
-  if (typeof sourcesApi.getSourceMeta === 'function') {
-    return sourcesApi.getSourceMeta(props.source)
-  }
-  const badge =
-    typeof sourcesApi.getBadge === 'function' ? sourcesApi.getBadge(props.source) : null
-  const label = badge?.label ?? (props.source ? props.source.toUpperCase() : '')
-  return {
-    source: props.source,
-    displayName: label || props.source,
-    badgeLabel: label,
-    badgeClass: badge?.class || 'bg-gray-100 text-gray-700',
-    icon: getShelfIcon(null, props.source),
-    hideCardBadge: badge === null && props.source === 'pixiv',
-    title: badge?.title ?? `source=${props.source}`,
-  }
-})
+const meta = computed(() => getSourceMeta(props.source))
 
 const effectiveShowIcon = computed(
   () => props.showIcon ?? props.variant === 'list',

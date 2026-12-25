@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { Sparkles } from '@lucide/vue'
 import { getApiErrorMessage, queryKeys, tagAliasApi, tagPreferenceApi } from '../api'
@@ -11,6 +11,7 @@ import DraggableTable, { type TableColumn } from '../components/features/Draggab
 import BaseModal from '../components/ui/BaseModal.vue'
 import AppInput from '../components/ui/AppInput.vue'
 import AppSwitch from '../components/ui/AppSwitch.vue'
+import ErrorAlert from '../components/ui/ErrorAlert.vue'
 import AliasSuggestModal from '../components/features/AliasSuggestModal.vue'
 
 defineOptions({ inheritAttrs: false })
@@ -60,13 +61,10 @@ const tagAliasesQuery = useQuery({
   enabled: computed(() => activeTab.value === 'alias'),
 })
 
-watch(
-  [() => tagPrefsQuery.error.value, () => tagAliasesQuery.error.value],
-  ([prefErr, aliasErr]) => {
-    const err = activeTab.value === 'alias' ? aliasErr : prefErr
-    if (err) toast.error(getApiErrorMessage(err, '标签/别名加载失败'))
-  },
-)
+const activeError = computed(() => {
+  const err = activeTab.value === 'alias' ? tagAliasesQuery.error.value : tagPrefsQuery.error.value
+  return err ? getApiErrorMessage(err, '标签/别名加载失败') : null
+})
 
 const allTags = computed<TagPreference[]>(() => tagPrefsQuery.data.value ?? [])
 const allAliases = computed<TagAlias[]>(() => tagAliasesQuery.data.value ?? [])
@@ -133,25 +131,30 @@ async function invalidateAfterTagChange({
 async function saveTag() {
   if (saving.value) return
   if (activeTab.value === 'alias') {
-    if (!aliasSource.value.trim() || !aliasTarget.value.trim()) return
+    const newSources = aliasSource.value
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter((s) => s)
+    const target = aliasTarget.value.trim()
+    if (!target || newSources.length === 0) {
+      toast.warning('请填写聚合标签和至少一个原标签')
+      return
+    }
     saving.value = true
     try {
-      const newSources = aliasSource.value
-        .split(/[,，\n]+/)
-        .map((s) => s.trim())
-        .filter((s) => s)
-      const target = aliasTarget.value.trim()
       if (isEditingAlias.value) {
         const existingGroup = groupedAliases.value.find(
           (g) => g.target === editingAliasOriginalTarget.value,
         )
-        if (existingGroup) {
-          await tagAliasApi.replaceTagAliasGroup(
-            editingAliasOriginalTarget.value,
-            target,
-            newSources,
-          )
+        if (!existingGroup) {
+          toast.error('未找到原别名分组，请刷新后重试')
+          return
         }
+        await tagAliasApi.replaceTagAliasGroup(
+          editingAliasOriginalTarget.value,
+          target,
+          newSources,
+        )
       } else {
         await tagAliasApi.createTagAliasesBatch(newSources, target)
       }
@@ -163,11 +166,15 @@ async function saveTag() {
       saving.value = false
     }
   } else {
-    if (!currentTag.value.trim()) return
+    const tag = currentTag.value.trim()
+    if (!tag) {
+      toast.warning('请输入标签名称')
+      return
+    }
     saving.value = true
     const pref = activeTab.value as 'favourite' | 'blocked'
     try {
-      await tagPreferenceApi.setTagPreference(currentTag.value.trim(), pref)
+      await tagPreferenceApi.setTagPreference(tag, pref)
       await invalidateAfterTagChange({ prefs: true, novels: pref === 'blocked' })
       closeModal()
     } catch (err: unknown) {
@@ -204,7 +211,7 @@ async function removeAliasGroup(group: GroupedAlias) {
   if (!confirmed) return
   try {
     await tagAliasApi.deleteTagAliasGroup(group.target)
-    await invalidateAfterTagChange({ aliases: true })
+    await invalidateAfterTagChange({ prefs: true, aliases: true, novels: true })
   } catch (err: unknown) {
     toast.error(getApiErrorMessage(err, '删除失败'))
   }
@@ -291,6 +298,8 @@ const aliasColumns: TableColumn[] = [
           </button>
         </template>
       </SectionHeader>
+
+      <ErrorAlert :message="activeError" :retryable="true" @retry="void fetchData()" />
 
       <!-- 厌恶标签的全局排除开关 -->
       <div
