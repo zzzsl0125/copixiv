@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { useQuery, useQueryClient } from '@tanstack/vue-query'
+import { useQuery } from '@tanstack/vue-query'
 import NovelCard, { type NovelStateChange } from '../components/features/NovelCard.vue'
 import NovelHeader from '../components/features/NovelHeader.vue'
 import LoadMore from '../components/features/LoadMore.vue'
@@ -8,6 +8,7 @@ import EmptyState from '../components/ui/EmptyState.vue'
 import CardSkeleton from '../components/ui/CardSkeleton.vue'
 import ErrorAlert from '../components/ui/ErrorAlert.vue'
 import BatchBar from '../components/features/BatchBar.vue'
+import SeriesBar from '../components/features/SeriesBar.vue'
 import SourceShelfBar from '../components/features/SourceShelfBar.vue'
 import ExclusionBar from '../components/features/ExclusionBar.vue'
 import NovelModalsHost from '../components/features/NovelModalsHost.vue'
@@ -23,20 +24,22 @@ import { useSources } from '../composables/useSources'
 import { hasActiveStructuredQuery } from '../config'
 import { getApiErrorMessage, novelApi, queryKeys, tagPreferenceApi } from '../api'
 import { downloadUrl } from '../lib/utils'
-import type {
-  BatchMetadataResult,
-  BatchOperationResult,
-  Novel,
-  SearchHistory,
-  TagPreference,
+import {
+  cardToSelectionKey,
+  selectionKeyString,
+  type BatchMetadataResult,
+  type BatchOperationResult,
+  type Novel,
+  type SearchHistory,
+  type TagPreference,
 } from '../types'
+import type { NovelDeletedPayload } from '../components/features/EditNovelModal.vue'
 
 const emit = defineEmits<{
   (e: 'toggle-sidebar'): void
 }>()
 
 const toast = useToast()
-const queryClient = useQueryClient()
 const viewingExcluded = ref(false)
 
 const {
@@ -115,7 +118,8 @@ const displayNovels = computed<Novel[]>(() =>
 const stickyHeaderRef = ref<HTMLElement | null>(null)
 const masonryContainerRef = ref<HTMLElement | null>(null)
 const isUploadModalOpen = ref(false)
-const activeCardId = ref<number | string | null>(null)
+const activeCardId = ref<string | null>(null)
+const getCardKey = (novel: Novel): string => selectionKeyString(cardToSelectionKey(novel))
 
 const tagPrefsQuery = useQuery({
   queryKey: queryKeys.tagPreferences(),
@@ -245,12 +249,11 @@ const handleBatchOperationSuccess = async (payload: {
     const skipped = 'skipped' in result ? result.skipped : 0
     toast.success(
       `已修改 ${result.affected} 篇的作者/系列` +
-        (skipped > 0 ? `（跳过 ${skipped} 篇 pixiv 书）` : ''),
+        (skipped > 0 ? `（跳过 ${skipped} 篇只读/不可编辑书）` : ''),
     )
   }
   clearBatchSelection()
   await invalidateNovels()
-  void queryClient.invalidateQueries({ queryKey: queryKeys.novelsAll() })
 }
 
 const handleExportTaskSubmitted = (payload: { task_id: number; matched: number }) => {
@@ -261,8 +264,8 @@ const handleExportTaskSubmitted = (payload: { task_id: number; matched: number }
 }
 
 // ---- Card interaction handlers ----
-const handleToggleActive = (id: number | string) => {
-  activeCardId.value = activeCardId.value === id ? null : id
+const handleToggleActive = (key: string) => {
+  activeCardId.value = activeCardId.value === key ? null : key
 }
 
 const applyNovelStateChange = (payload: NovelStateChange, authorId?: number) => {
@@ -319,31 +322,43 @@ const handleToggleFollow = async (novel: Novel) => {
 }
 
 const handleNovelUpdated = (updated: Novel) => {
-  if (
-    editingNovel.value &&
-    (editingNovel.value.id === updated.id ||
-      (editingNovel.value.is_series &&
-        updated.is_series &&
-        editingNovel.value.series_id != null &&
-        editingNovel.value.series_id === updated.series_id))
-  ) {
+  const prev = editingNovel.value
+  const matchedEditing =
+    prev != null &&
+    prev.id === updated.id &&
+    Boolean(prev.is_series) === Boolean(updated.is_series)
+  if (matchedEditing) {
     editingNovel.value = updated
   }
   patchNovelInCache(updated)
   patchSelectedNovel(updated)
+  const drilldownActive = filters.value.series_id != null || filters.value.author_id != null
+  const relationChanged =
+    matchedEditing &&
+    (prev.series_id !== updated.series_id || prev.author_id !== updated.author_id)
+  if (drilldownActive || relationChanged) {
+    void invalidateNovels()
+  }
   void nextTick().then(measure)
 }
 
-const handleNovelDeleted = (novelId: number) => {
-  const deletedSeriesId = editingNovel.value?.is_series ? editingNovel.value.series_id : null
-  removeNovelFromCache(novelId, deletedSeriesId)
+const handleNovelDeleted = (payload: NovelDeletedPayload) => {
+  const deletedSeriesId = payload.isSeries ? payload.seriesId : null
+  const deletedKey = selectionKeyString(
+    deletedSeriesId != null
+      ? { kind: 'series', id: deletedSeriesId }
+      : { kind: 'novel', id: payload.id },
+  )
+  removeNovelFromCache(payload.id, deletedSeriesId)
   removeBatchCard(
     deletedSeriesId != null
       ? { kind: 'series', id: deletedSeriesId }
-      : { kind: 'novel', id: novelId },
+      : { kind: 'novel', id: payload.id },
   )
-  if (activeCardId.value === novelId) activeCardId.value = null
-  if (editingNovel.value?.id === novelId) editingNovel.value = null
+  if (activeCardId.value === deletedKey) activeCardId.value = null
+  if (editingNovel.value && getCardKey(editingNovel.value) === deletedKey) {
+    editingNovel.value = null
+  }
   void nextTick().then(measure)
   toast.success(deletedSeriesId != null ? '已删除系列' : '已删除小说')
 }
@@ -386,6 +401,12 @@ const handleNovelDeleted = (novelId: number) => {
         @add-tags="tagOperation = 'add_tags'; tagModalOpen = true"
         @remove-tags="tagOperation = 'remove_tags'; tagModalOpen = true"
         @delete="deleteOpen = true"
+      />
+      <SeriesBar
+        v-if="filters.series_id != null && !batchMode"
+        :series-id="filters.series_id"
+        :series-label="activeSeriesLabel"
+        :default-export-format="defaultExportFormat"
       />
       <SourceShelfBar
         v-if="activeSourceShelf && activeSourceShelf.shelf.intake_action !== 'none' && !batchMode"
@@ -438,7 +459,7 @@ const handleNovelDeleted = (novelId: number) => {
           <NovelCard
             v-if="displayNovels[vItem.index]"
             :novel="displayNovels[vItem.index]!"
-            :is-active="activeCardId === displayNovels[vItem.index]!.id"
+            :is-active="activeCardId === getCardKey(displayNovels[vItem.index]!)"
             :tag-preference-map="tagPreferenceMap"
             :like-tiers="likeTiers"
             :default-export-format="defaultExportFormat"

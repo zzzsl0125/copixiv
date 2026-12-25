@@ -58,6 +58,7 @@ function makeNovel(id: number, overrides: Partial<Novel> = {}): Novel {
     text: 1000,
     has_epub: false,
     file_missing: false,
+    body_locked: false,
     create_time: null,
     source: 'pixiv',
     can_sync: false,

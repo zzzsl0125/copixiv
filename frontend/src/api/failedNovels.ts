@@ -1,5 +1,8 @@
 import { apiClient, unwrap, unwrapVoid } from './client'
 import type { FailedNovelListResponse } from '../types'
+import type { components } from '../types/api.generated'
+
+type BatchTaskResponse = components['schemas']['BatchTaskResponse']
 
 /** 分页大小，与后端默认 limit 一致。 */
 export const FAILED_NOVELS_PAGE_SIZE = 100
@@ -32,16 +35,16 @@ export const failedNovelApi = {
   },
 
   /** 入队后台重试任务（任务管理页可见进度）。 */
-  async retry(ids: number[]): Promise<{ task_id: number; matched: number }> {
+  async retry(ids: number[]): Promise<BatchTaskResponse> {
     const res = await apiClient.POST('/api/failed-novels/retry', {
       body: { ids },
     })
-    return unwrap(res, '入队重试失败') as { task_id: number; matched: number }
+    return unwrap(res, '入队重试失败')
   },
 
   /** 入队后台重试任务：重试全部失败记录（服务端取全量台账，与当前加载页无关）。 */
-  async retryAll(): Promise<{ task_id: number; matched: number }> {
+  async retryAll(): Promise<BatchTaskResponse> {
     const res = await apiClient.POST('/api/failed-novels/retry-all')
-    return unwrap(res, '入队重试失败') as { task_id: number; matched: number }
+    return unwrap(res, '入队重试失败')
   },
 }

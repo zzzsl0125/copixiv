@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useDebounceFn } from '@vueuse/core'
 import { Download, Plus, Search, X } from '@lucide/vue'
 import { getApiErrorMessage, isAbortError, novelApi } from '../../api'
-import { useToast } from '../../composables'
+import { useSources, useToast } from '../../composables'
 import FormField from '../ui/FormField.vue'
 
 export interface EntityOption {
@@ -51,7 +51,12 @@ const emit = defineEmits<{
 }>()
 
 const toast = useToast()
+const { getSource } = useSources()
 const entityLabel = computed(() => (props.kind === 'author' ? '作者' : '系列'))
+const canImportPixiv = computed(() => {
+  const pixiv = getSource('pixiv')
+  return Boolean(pixiv?.enabled && pixiv.manifest.capabilities?.includes('lookup_entity'))
+})
 
 const queryText = ref('')
 const selectedLabel = ref<string | null>(null)
@@ -178,7 +183,7 @@ async function handleCreateLocal(): Promise<void> {
 }
 
 async function handleImportPixiv(): Promise<void> {
-  if (!isPositiveIntQuery.value || actionBusy.value) return
+  if (!canImportPixiv.value || !isPositiveIntQuery.value || actionBusy.value) return
   const extId = Number(trimmedQuery.value)
   actionBusy.value = true
   try {
@@ -285,7 +290,7 @@ onBeforeUnmount(() => abortCtrl?.abort())
                   <Plus class="w-3.5 h-3.5" /> 新建本地{{ entityLabel }}「{{ trimmedQuery }}」
                 </button>
                 <button
-                  v-if="isPositiveIntQuery"
+                  v-if="isPositiveIntQuery && canImportPixiv"
                   type="button"
                   :disabled="actionBusy"
                   class="w-full inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-indigo-700 hover:bg-indigo-100 font-medium cursor-pointer disabled:opacity-50"

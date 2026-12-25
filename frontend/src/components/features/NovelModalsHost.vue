@@ -3,7 +3,7 @@ import BatchDeleteModal from './BatchDeleteModal.vue'
 import BatchTagModal from './BatchTagModal.vue'
 import BatchEditModal from './BatchEditModal.vue'
 import BatchDownloadModal from './BatchDownloadModal.vue'
-import EditNovelModal from './EditNovelModal.vue'
+import EditNovelModal, { type NovelDeletedPayload } from './EditNovelModal.vue'
 import UploadModal from './UploadModal.vue'
 import type {
   BatchMetadataResult,
@@ -35,7 +35,7 @@ const emit = defineEmits<{
   'batch-success': [payload: { operation: string; result: BatchOperationResult | BatchMetadataResult }]
   'export-task-submitted': [payload: { task_id: number; matched: number }]
   'novel-updated': [novel: Novel]
-  'novel-deleted': [novelId: number]
+  'novel-deleted': [payload: NovelDeletedPayload]
   uploaded: [summary: { created: number; duplicate: number; failed: number }]
   error: [message: string]
 }>()

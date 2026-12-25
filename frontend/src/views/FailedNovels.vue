@@ -5,10 +5,10 @@ import { AlertTriangle, ExternalLink, RefreshCw, RotateCcw } from '@lucide/vue'
 import type { FailedNovel, FailedNovelListResponse } from '../types'
 import { FAILED_NOVELS_PAGE_SIZE, failedNovelApi, getApiErrorMessage, queryKeys } from '../api'
 import { useConfirm, useSystem, useToast } from '../composables'
-import { useSources } from '../composables/useSources'
 import PageHeader from '../components/features/PageHeader.vue'
 import EmptyState from '../components/ui/EmptyState.vue'
 import ErrorAlert from '../components/ui/ErrorAlert.vue'
+import SourceBadge from '../components/ui/SourceBadge.vue'
 
 defineOptions({ inheritAttrs: false })
 defineEmits<{ (e: 'toggle-sidebar'): void }>()
@@ -16,7 +16,6 @@ defineEmits<{ (e: 'toggle-sidebar'): void }>()
 const toast = useToast()
 const { confirm } = useConfirm()
 const queryClient = useQueryClient()
-const { getBadge } = useSources()
 const { systemConfig } = useSystem()
 
 const retryingIds = ref<Set<number>>(new Set())
@@ -59,24 +58,7 @@ const failedTimesCutoff = computed(() => systemConfig.value?.failed_max_retries 
 const anyRetrying = computed(() => retryingAll.value || retryingIds.value.size > 0)
 
 const itemKeyLabel = (item: FailedNovel): string =>
-  item.source_key || (item.novel_id != null ? String(item.novel_id) : String(item.id))
-
-function sourceBadgeForRow(source: string) {
-  const badge = getBadge(source)
-  if (badge) return badge
-  if (source === 'pixiv') {
-    return {
-      label: 'Pixiv',
-      class: 'bg-blue-100 text-blue-800',
-      title: 'Pixiv（source=pixiv）',
-    }
-  }
-  return {
-    label: source.toUpperCase(),
-    class: 'bg-gray-100 text-gray-700',
-    title: `source=${source}`,
-  }
-}
+  item.source_key || String(item.id)
 
 const formatDate = (dateStr?: string | null): string =>
   dateStr ? new Date(dateStr).toLocaleString() : '—'
@@ -265,14 +247,12 @@ async function resetAll() {
               >
                 <td class="px-6 py-4">
                   <div class="flex items-start gap-2 flex-wrap">
-                    <span
-                      class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 mt-0.5"
-                      :class="sourceBadgeForRow(item.source).class"
-                      :title="sourceBadgeForRow(item.source).title"
-                      :data-testid="`failed-source-badge-${item.id}`"
-                    >
-                      {{ sourceBadgeForRow(item.source).label }}
-                    </span>
+                    <SourceBadge
+                      :source="item.source"
+                      variant="list"
+                      :test-id="`failed-source-badge-${item.id}`"
+                      class="mt-0.5"
+                    />
                     <a
                       v-if="item.external_url"
                       :href="item.external_url"

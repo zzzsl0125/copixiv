@@ -6,6 +6,7 @@ import AppLogo from '../ui/AppLogo.vue'
 import SearchHistoryPopup from './SearchHistoryPopup.vue'
 import { getApiErrorMessage, queryKeys, searchHistoryApi } from '../../api'
 import { useSources, useToast, type FilterChipField } from '../../composables'
+import { hasNarrowingFilters } from '../../config'
 import type { NovelFilters, SearchHistory } from '../../types'
 
 const props = defineProps<{
@@ -54,14 +55,7 @@ const sourceDisplayName = computed(() =>
 
 const inlineChips = computed<ChipItem[]>(() => {
   const f = props.filters
-  const hasNarrowing = Boolean(
-    f.series_id != null ||
-      f.author_id != null ||
-      f.tags.length > 0 ||
-      f.source_key ||
-      f.has_epub !== undefined ||
-      f.q.trim(),
-  )
+  const hasNarrowing = hasNarrowingFilters(f)
   const out: ChipItem[] = []
   if (hasNarrowing && f.view && f.view !== 'all') {
     out.push({

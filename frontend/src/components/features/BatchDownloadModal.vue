@@ -294,16 +294,16 @@ async function handleConfirm() {
         <p class="mt-1 text-xs text-gray-400">
           用 <code class="bg-gray-100 px-1 rounded">/</code> 分隔建立子文件夹，用
           <code class="bg-gray-100 px-1 rounded">{}</code> 框起关键词变量。例如
-          <code class="bg-gray-100 px-1 rounded">pixiv/{id}-{title}-by-{author_name}</code>
+          <code class="bg-gray-100 px-1 rounded">{author_name}/{series_name}/#{series_index}_{title}_{id}</code>
           。为防止文件名重复，命名规则中必须含有
           <code class="bg-gray-100 px-1 rounded">{id}</code>
         </p>
         <p class="mt-1 text-xs text-gray-400">可用关键词：</p>
         <ul class="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 text-xs text-gray-400">
-          <li><code class="bg-gray-100 px-1 rounded">{id}</code> 作品 ID</li>
+          <li><code class="bg-gray-100 px-1 rounded">{id}</code> 作品 ID（库内 ID）</li>
           <li><code class="bg-gray-100 px-1 rounded">{title}</code> 标题</li>
           <li><code class="bg-gray-100 px-1 rounded">{author_name}</code> 作者名</li>
-          <li><code class="bg-gray-100 px-1 rounded">{author_id}</code> 作者 ID</li>
+          <li><code class="bg-gray-100 px-1 rounded">{author_id}</code> 作者 ID（库内 ID）</li>
           <li><code class="bg-gray-100 px-1 rounded">{like}</code> 赞数</li>
           <li><code class="bg-gray-100 px-1 rounded">{view}</code> 浏览数</li>
           <li><code class="bg-gray-100 px-1 rounded">{text}</code> 字数</li>

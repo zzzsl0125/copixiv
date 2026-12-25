@@ -1,4 +1,5 @@
 import { apiClient, unwrap, unwrapVoid } from './client'
+import type { components } from '../types/api.generated'
 import type { TagAlias, TagAliasSuggestList, TagPreference } from '../types'
 
 export const tagPreferenceApi = {
@@ -9,7 +10,7 @@ export const tagPreferenceApi = {
 
   async setTagPreference(
     tag: string,
-    preference: 'favourite' | 'blocked',
+    preference: components['schemas']['TagPreferenceCreate']['preference'],
     sortIndex = 0,
   ): Promise<TagPreference> {
     const res = await apiClient.POST('/api/tag-preferences', {

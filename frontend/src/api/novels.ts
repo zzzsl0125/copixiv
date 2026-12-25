@@ -1,6 +1,6 @@
 import { apiClient, buildApiUrl, unwrap, unwrapVoid } from './client'
+import type { components } from '../types/api.generated'
 import type {
-  AuthorLookup,
   AuthorSearchItem,
   BatchMetadataRequest,
   BatchMetadataResult,
@@ -18,7 +18,6 @@ import type {
   NovelUpdatePayload,
   OrderDirection,
   SelectionKey,
-  SeriesLookup,
   SeriesSearchItem,
   SeriesUpdatePayload,
   SortableOrderBy,
@@ -88,19 +87,31 @@ export const novelApi = {
     return unwrap(res, '同步小说元数据失败')
   },
 
+  async replaceNovelContent(novelId: number, file: File): Promise<Novel> {
+    const res = await apiClient.PUT('/api/novels/{novel_id}/content', {
+      params: { path: { novel_id: novelId } },
+      body: { file: file as unknown as string },
+      bodySerializer: () => {
+        const form = new FormData()
+        form.append('file', file)
+        return form
+      },
+    })
+    return unwrap(res, '替换正文失败')
+  },
+
+  async unlockNovelBody(novelId: number): Promise<Novel> {
+    const res = await apiClient.DELETE('/api/novels/{novel_id}/content-lock', {
+      params: { path: { novel_id: novelId } },
+    })
+    return unwrap(res, '解除正文锁定失败')
+  },
+
   async deleteNovel(novelId: number): Promise<void> {
     const res = await apiClient.DELETE('/api/novels/{novel_id}', {
       params: { path: { novel_id: novelId } },
     })
     unwrapVoid(res, '删除小说失败')
-  },
-
-  async lookupAuthor(authorId: number, signal?: AbortSignal): Promise<AuthorLookup> {
-    const res = await apiClient.GET('/api/novels/author/{author_id}', {
-      params: { path: { author_id: authorId } },
-      signal,
-    })
-    return unwrap(res, '查询作者信息失败')
   },
 
   async searchAuthors(
@@ -132,14 +143,6 @@ export const novelApi = {
       body: { pixiv_uid: pixivUid },
     })
     return unwrap(res, '导入 Pixiv 作者失败')
-  },
-
-  async lookupSeries(seriesId: number, signal?: AbortSignal): Promise<SeriesLookup> {
-    const res = await apiClient.GET('/api/novels/series/{series_id}', {
-      params: { path: { series_id: seriesId } },
-      signal,
-    })
-    return unwrap(res, '查询系列信息失败')
   },
 
   async searchSeries(
@@ -320,7 +323,7 @@ export const novelApi = {
       merge_series?: boolean
     },
     signal?: AbortSignal,
-  ): Promise<{ path: string | null }> {
+  ): Promise<components['schemas']['BatchExportPreviewResponse']> {
     const res = await apiClient.POST('/api/novels/batch-export/preview', {
       body: {
         novel_ids: params.novel_ids ?? [],
@@ -341,7 +344,7 @@ export const novelApi = {
     zip_name?: string
     naming_template?: string
     merge_series?: boolean
-  }): Promise<{ task_id: number; matched: number }> {
+  }): Promise<components['schemas']['BatchExportResponse']> {
     const res = await apiClient.POST('/api/novels/batch-export', {
       body: {
         novel_ids: params.novel_ids ?? [],

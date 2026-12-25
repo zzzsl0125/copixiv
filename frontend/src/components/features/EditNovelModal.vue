@@ -2,11 +2,19 @@
 import { computed, ref, watch } from 'vue'
 import BaseModal from '../ui/BaseModal.vue'
 import FormField from '../ui/FormField.vue'
+import SourceBadge from '../ui/SourceBadge.vue'
 import EntityCombobox from './EntityCombobox.vue'
 import TagChipInput from './TagChipInput.vue'
 import { getApiErrorMessage, novelApi } from '../../api'
 import { useConfirm } from '../../composables'
+import { formatLocalDate } from '../../lib/utils'
 import type { Novel, NovelUpdatePayload, SeriesUpdatePayload } from '../../types'
+
+export interface NovelDeletedPayload {
+  id: number
+  isSeries: boolean
+  seriesId: number | null
+}
 
 const props = defineProps<{
   isOpen: boolean
@@ -16,7 +24,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   updated: [novel: Novel]
-  deleted: [novelId: number]
+  deleted: [payload: NovelDeletedPayload]
   error: [message: string]
 }>()
 
@@ -28,7 +36,10 @@ const MAX_TAG_LENGTH = 100
 
 const loading = ref(false)
 const syncing = ref(false)
+const replacing = ref(false)
+const unlocking = ref(false)
 const deleting = ref(false)
+const replaceInputRef = ref<HTMLInputElement | null>(null)
 const title = ref('')
 const authorId = ref<number | null>(null)
 const authorName = ref<string | null>(null)
@@ -39,7 +50,6 @@ const tags = ref<string[]>([])
 const createTime = ref('')
 const tagInputRef = ref<InstanceType<typeof TagChipInput> | null>(null)
 
-const isLocal = computed(() => props.novel?.source === 'local')
 const canSync = computed(() => Boolean(props.novel?.can_sync))
 const isSeries = computed(() => Boolean(props.novel?.is_series && props.novel?.series_id != null))
 
@@ -64,7 +74,7 @@ function loadFrom(novel: Novel | null) {
   seriesName.value = novel?.series_name ?? null
   seriesIndex.value = novel?.series_index != null ? String(novel.series_index) : ''
   tags.value = [...(novel?.tags ?? [])]
-  createTime.value = (novel?.create_time ?? '').slice(0, 10)
+  createTime.value = formatLocalDate(novel?.create_time)
   tagInputRef.value?.reset()
 }
 
@@ -146,7 +156,7 @@ function buildPayload(): NovelUpdatePayload {
 
   if (canEdit('create_time')) {
     const nextDate = createTime.value.trim()
-    if (nextDate && nextDate !== (novel.create_time ?? '').slice(0, 10)) {
+    if (nextDate && nextDate !== formatLocalDate(novel.create_time)) {
       payload.create_time = nextDate
     }
   }
@@ -159,13 +169,16 @@ const hasChanges = computed(
     Object.keys(isSeries.value ? buildSeriesPayload() : buildPayload()).length > 0 ||
     (tagInputRef.value?.hasDraft ?? false),
 )
+const busy = computed(
+  () => loading.value || syncing.value || replacing.value || unlocking.value || deleting.value,
+)
 const confirmDisabled = computed(
-  () => !!validationError.value || !hasChanges.value || syncing.value || deleting.value,
+  () => !!validationError.value || !hasChanges.value || busy.value,
 )
 
 async function handleConfirm() {
   const novel = props.novel
-  if (!novel || loading.value || syncing.value || deleting.value) return
+  if (!novel || busy.value) return
   tagInputRef.value?.flush()
   if (confirmDisabled.value) return
 
@@ -186,7 +199,7 @@ async function handleConfirm() {
 
 async function handleSync() {
   const novel = props.novel
-  if (!novel || !canSync.value || syncing.value || loading.value || deleting.value) return
+  if (!novel || !canSync.value || busy.value) return
 
   syncing.value = true
   try {
@@ -203,9 +216,49 @@ async function handleSync() {
   }
 }
 
+function triggerReplaceFile() {
+  if (busy.value) return
+  replaceInputRef.value?.click()
+}
+
+async function handleReplaceFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  const novel = props.novel
+  if (!file || !novel || isSeries.value || busy.value) return
+
+  replacing.value = true
+  try {
+    const updated = await novelApi.replaceNovelContent(novel.id, file)
+    loadFrom(updated)
+    emit('updated', updated)
+  } catch (err: unknown) {
+    emit('error', getApiErrorMessage(err, '替换正文失败'))
+  } finally {
+    replacing.value = false
+  }
+}
+
+async function handleUnlockBody() {
+  const novel = props.novel
+  if (!novel || isSeries.value || !novel.body_locked || busy.value) return
+
+  unlocking.value = true
+  try {
+    const updated = await novelApi.unlockNovelBody(novel.id)
+    loadFrom(updated)
+    emit('updated', updated)
+  } catch (err: unknown) {
+    emit('error', getApiErrorMessage(err, '解除锁定失败'))
+  } finally {
+    unlocking.value = false
+  }
+}
+
 async function handleDelete() {
   const novel = props.novel
-  if (!novel || deleting.value || loading.value || syncing.value) return
+  if (!novel || busy.value) return
 
   const seriesMode = isSeries.value && novel.series_id != null
   const confirmed = await confirm(
@@ -232,7 +285,11 @@ async function handleDelete() {
     } else {
       await novelApi.deleteNovel(novel.id)
     }
-    emit('deleted', novel.id)
+    emit('deleted', {
+      id: novel.id,
+      isSeries: seriesMode,
+      seriesId: seriesMode ? (novel.series_id ?? null) : null,
+    })
     emit('close')
   } catch (err: unknown) {
     emit('error', getApiErrorMessage(err, '删除失败'))
@@ -254,13 +311,7 @@ async function handleDelete() {
   >
     <div v-if="novel" class="space-y-4 text-sm text-gray-700">
       <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500">
-        <span
-          class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold"
-          :class="isLocal ? 'bg-amber-100 text-amber-800' : 'bg-gray-100 text-gray-700'"
-          data-testid="edit-source-badge"
-        >
-          {{ isLocal ? '本地' : novel.source }}
-        </span>
+        <SourceBadge :source="novel.source" variant="list" test-id="edit-source-badge" />
         <template v-if="isSeries">
           <span>系列 #{{ novel.series_id }}</span>
           <span>共 {{ novel.chapter_count ?? 1 }} 章</span>
@@ -318,8 +369,9 @@ async function handleDelete() {
               type="text"
               inputmode="numeric"
               placeholder="—"
+              :disabled="!canEdit('series_index')"
               data-testid="edit-series-index"
-              class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
+              class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed"
             />
           </template>
         </FormField>
@@ -330,6 +382,7 @@ async function handleDelete() {
         v-model="tags"
         label="标签"
         mode="chips"
+        :disabled="!canEdit('tags')"
         placeholder="输入标签后回车添加（可用逗号、空格、/、# 等分隔多个）"
         input-test-id="edit-tag-input"
         tags-test-id="edit-tags"
@@ -342,11 +395,59 @@ async function handleDelete() {
             :id="id"
             v-model="createTime"
             type="date"
+            :disabled="!canEdit('create_time')"
             data-testid="edit-date"
-            class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
+            class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed"
           />
         </template>
       </FormField>
+
+      <div
+        v-if="!isSeries"
+        class="pt-2 border-t border-gray-100 flex flex-wrap items-center justify-between gap-2"
+        data-testid="edit-body-replace-section"
+      >
+        <div class="flex items-center gap-2 text-xs text-gray-500">
+          <span class="font-medium text-gray-700">正文文件</span>
+          <span
+            v-if="novel.body_locked"
+            class="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium"
+            data-testid="edit-body-locked-badge"
+          >
+            已锁定本地全本
+          </span>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <input
+            ref="replaceInputRef"
+            type="file"
+            accept=".txt,.epub"
+            class="hidden"
+            data-testid="edit-replace-file-input"
+            @change="handleReplaceFileChange"
+          />
+          <button
+            v-if="novel.body_locked"
+            type="button"
+            :disabled="busy"
+            data-testid="edit-unlock-body"
+            class="px-2.5 py-1 text-xs rounded-md border border-gray-300 text-gray-600 hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            @click="handleUnlockBody"
+          >
+            {{ unlocking ? '解锁中…' : '解除锁定' }}
+          </button>
+          <button
+            type="button"
+            :disabled="busy"
+            data-testid="edit-replace-body"
+            class="px-2.5 py-1 text-xs rounded-md border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            @click="triggerReplaceFile"
+          >
+            {{ replacing ? '替换中…' : '替换正文 (TXT/EPUB)' }}
+          </button>
+        </div>
+      </div>
 
       <p v-if="validationError" class="text-xs text-red-600" data-testid="edit-validation-error">
         {{ validationError }}
@@ -357,7 +458,7 @@ async function handleDelete() {
       <button
         v-if="canSync"
         type="button"
-        :disabled="syncing || loading || deleting"
+        :disabled="busy"
         data-testid="edit-sync"
         class="mt-3 w-full inline-flex justify-center items-center gap-1 rounded-md border border-gray-300 shadow-sm px-4 py-2 bg-white text-base font-medium text-gray-700 hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 sm:mt-0 sm:ml-3 sm:w-auto sm:text-sm disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
         @click="handleSync"
@@ -372,7 +473,7 @@ async function handleDelete() {
 
       <button
         type="button"
-        :disabled="deleting || loading || syncing"
+        :disabled="busy"
         data-testid="edit-delete"
         class="mt-3 w-full inline-flex justify-center items-center gap-1 rounded-md border border-red-200 shadow-sm px-4 py-2 bg-red-50 text-base font-medium text-red-600 hover:bg-red-100 hover:text-red-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-red-500 sm:mt-0 sm:w-auto sm:text-sm disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
         @click="handleDelete"

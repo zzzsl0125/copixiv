@@ -1,9 +1,7 @@
 /**
- * Search conditions travel to the backend as the raw keyword string
- * (``"keyword:R-18;author_id:12345"``) — the backend's
- * ``parse_search_keyword`` is the single authoritative parser (ordered
- * ``(type, value)`` condition list).  The frontend no longer translates
- * the string into a lossy ``{value: type}`` dict.
+ * General formatting and browser-download helpers.
+ * Note: search queries use structured query params (`q`, `tags`, `author_id`,
+ * `series_id`, `source_key`, `view`, `source`) instead of a semicolon DSL.
  */
 
 /** Format a number: 10000+ displays as x.xw */
@@ -14,37 +12,15 @@ export function formatNumber(num?: number): string {
 }
 
 /**
- * Parse a RFC 6266 `filename*` (UTF-8) or plain `filename` parameter.
- * Falls back to a default name when the header is absent/malformed.
+ * Format an ISO timestamp as `YYYY-MM-DD` in the browser's local timezone.
+ * Bare `YYYY-MM-DD` strings are returned unchanged to avoid UTC shift.
  */
-export function filenameFromContentDisposition(
-  disposition: string | undefined,
-  fallback: string,
-): string {
-  if (!disposition) return fallback
-  const utf8 = disposition.match(/filename\*=UTF-8''([^;]+)/i)
-  if (utf8?.[1]) {
-    try {
-      return decodeURIComponent(utf8[1])
-    } catch {
-      // fall through to plain filename
-    }
-  }
-  const plain = disposition.match(/filename="?([^";]+)"?/i)
-  return plain?.[1] || fallback
-}
-
-/** Trigger a browser download for an in-memory Blob. */
-export function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-  // Delay revocation slightly for Safari; the object URL is cheap.
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+export function formatLocalDate(iso?: string | null): string {
+  if (!iso) return ''
+  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
 /**

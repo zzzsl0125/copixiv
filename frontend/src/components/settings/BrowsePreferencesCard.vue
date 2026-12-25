@@ -181,7 +181,7 @@ async function handleSave() {
         >
           <option value="random">随机排序</option>
           <option value="like">按点赞降序</option>
-          <option value="id">按收录时间降序</option>
+          <option value="create_time">按发布时间降序</option>
         </select>
       </SettingRow>
 

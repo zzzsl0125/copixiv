@@ -2,8 +2,8 @@
 import { computed } from 'vue'
 import { useSources } from '../../composables/useSources'
 import { DEFAULT_LIKE_TIERS, hexToRgba, matchLikeTier } from '../../lib/filterTiers'
-import { formatNumber } from '../../lib/utils'
-import type { LikeFilterTier, Novel, TagPreference } from '../../types'
+import { formatLocalDate, formatNumber } from '../../lib/utils'
+import { cardToSelectionKey, selectionKeyString, type LikeFilterTier, type Novel, type TagPreference } from '../../types'
 
 export interface NovelStateChange {
   id: number
@@ -24,7 +24,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   search: [type: 'author' | 'series' | 'tag', value: string | number]
-  'toggle-active': [id: number | string]
+  'toggle-active': [key: string]
   'toggle-batch-select': [novel: Novel]
   'toggle-favourite': [novel: Novel]
   'toggle-follow': [novel: Novel]
@@ -36,6 +36,7 @@ const { getBadge } = useSources()
 
 const showMobileActions = computed(() => props.isActive)
 const isSeriesCard = computed(() => Boolean(props.novel.is_series && props.novel.series_id != null))
+const isBodyLocked = computed(() => Boolean(props.novel.body_locked))
 const hasEpubReady = computed(() => Boolean(props.novel.has_epub))
 const isMissingSource = computed(() => Boolean(props.novel.file_missing))
 const downloadLabel = computed(() => {
@@ -60,6 +61,14 @@ const badges = computed(() => {
       label: '系列',
       class: 'bg-amber-100 text-amber-800',
       title: '系列作品',
+    })
+  }
+  if (isBodyLocked.value) {
+    list.push({
+      key: 'fulltext',
+      label: '全文',
+      class: 'bg-sky-100 text-sky-800',
+      title: '正文已替换为本地全本（已锁定，同步不覆盖）',
     })
   }
   if (hasEpubReady.value) {
@@ -87,7 +96,7 @@ const handleCardClick = (e: Event) => {
     emit('toggle-batch-select', props.novel)
     return
   }
-  emit('toggle-active', props.novel.id)
+  emit('toggle-active', selectionKeyString(cardToSelectionKey(props.novel)))
 }
 
 const stopPropagation = (e: Event) => {
@@ -241,7 +250,7 @@ const getTagClass = (tag: string) => {
           <span class="flex items-center gap-1" title="喜爱">❤️ {{ formatNumber(novel.like) }}</span>
           <span class="flex items-center gap-1" title="字数">📝 {{ formatNumber(novel.text) }}</span>
           <span class="flex items-center gap-1" title="日期">
-            📅 {{ novel.create_time ? novel.create_time.substring(0, 10) : '—' }}
+            📅 {{ formatLocalDate(novel.create_time) || '—' }}
           </span>
         </div>
         <div v-if="badges.length" class="flex items-center gap-1 shrink-0" data-testid="novel-badges">

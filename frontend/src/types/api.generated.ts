@@ -32,7 +32,7 @@ export interface paths {
         put?: never;
         /**
          * Reset All Failed Novel Counts
-         * @description Reset every failure count to 0 — records stay, all unblocked.
+         * @description Reset every failure count to 0.
          */
         post: operations["reset_all_failed_novel_counts_api_failed_novels_reset_count_post"];
         delete?: never;
@@ -52,7 +52,7 @@ export interface paths {
         put?: never;
         /**
          * Retry Failed Novels
-         * @description Enqueue a background ``failed_retry`` task for the given failure records or novel ids.
+         * @description Enqueue a background ``failed_retry`` task for the given failure record IDs.
          */
         post: operations["retry_failed_novels_api_failed_novels_retry_post"];
         delete?: never;
@@ -72,13 +72,7 @@ export interface paths {
         put?: never;
         /**
          * Retry All Failed Novels
-         * @description Enqueue a background ``failed_retry`` task for EVERY failure record.
-         *
-         *     This is the server-side 「全部重试」: the ledger itself is the payload,
-         *     so the whole ledger gets retried regardless of which page the client
-         *     currently has loaded. Unlike ``POST /retry`` there is no id-payload
-         *     cap — the confirmation dialog on the client is the consent guard, and
-         *     the task fans out with the same one-client-per-id pattern.
+         * @description Enqueue a background ``failed_retry`` task for every record in the ledger.
          */
         post: operations["retry_all_failed_novels_api_failed_novels_retry_all_post"];
         delete?: never;
@@ -98,11 +92,7 @@ export interface paths {
         put?: never;
         /**
          * Reset Failed Novel Count
-         * @description Reset one record's failure count to 0 — the record stays.
-         *
-         *     Preferred over deletion: the history row (title / error / first-seen
-         *     info) remains visible in the 「失败记录」 view while the novel is
-         *     unblocked for automatic retry.
+         * @description Reset one record's failure count to 0 (row stays visible and becomes retryable).
          */
         post: operations["reset_failed_novel_count_api_failed_novels__failed_id__reset_count_post"];
         delete?: never;
@@ -214,26 +204,6 @@ export interface paths {
          * @description Search known authors by exact ID, ``source_key``, or name substring.
          */
         get: operations["search_authors_api_novels_author_search_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/novels/author/{author_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Lookup Author
-         * @description Author ID preview (read-only).
-         */
-        get: operations["lookup_author_api_novels_author__author_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -503,11 +473,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Lookup Series
-         * @description Series ID preview (read-only).
-         */
-        get: operations["lookup_series_api_novels_series__series_id__get"];
+        get?: never;
         put?: never;
         post?: never;
         /** Delete Series */
@@ -611,6 +577,46 @@ export interface paths {
          * @description Update a single novel's editable metadata (pure local DB; zero network side effects).
          */
         patch: operations["update_novel_metadata_api_novels__novel_id__patch"];
+        trace?: never;
+    };
+    "/api/novels/{novel_id}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replace Novel Content
+         * @description Replace a novel's on-disk body with an uploaded TXT/EPUB and lock it.
+         */
+        put: operations["replace_novel_content_api_novels__novel_id__content_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/novels/{novel_id}/content-lock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Unlock Novel Body
+         * @description Unlock a novel's body so subsequent syncs or re-downloads may overwrite it.
+         */
+        delete: operations["unlock_novel_body_api_novels__novel_id__content_lock_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/novels/{novel_id}/download": {
@@ -1204,27 +1210,6 @@ export interface components {
             pixiv_uid: number;
         };
         /**
-         * AuthorLookupResponse
-         * @description Author ID preview (``GET /api/novels/author/{author_id}``).
-         */
-        AuthorLookupResponse: {
-            /** Author Id */
-            author_id: number;
-            /** Author Name */
-            author_name?: string | null;
-            /**
-             * Novel Count
-             * @default 0
-             */
-            novel_count: number;
-            /**
-             * Source
-             * @default unknown
-             * @enum {string}
-             */
-            source: "local" | "pixiv" | "unknown";
-        };
-        /**
          * AuthorSearchItem
          * @description Author search result item (``GET /api/novels/author/search``).
          */
@@ -1364,6 +1349,11 @@ export interface components {
             /** Task Id */
             task_id: number;
         };
+        /** Body_replace_novel_content_api_novels__novel_id__content_put */
+        Body_replace_novel_content_api_novels__novel_id__content_put: {
+            /** File */
+            file: string;
+        };
         /** Body_upload_novels_api_library_uploads_post */
         Body_upload_novels_api_library_uploads_post: {
             /** Author Id */
@@ -1472,11 +1462,7 @@ export interface components {
         };
         /**
          * FailedNovelItem
-         * @description One download-failure record.
-         *
-         *     ``title`` may be null for legacy rows recorded before title capture
-         *     existed; ``last_failed_at`` may be null for pre-migration rows (they
-         *     sort to the end of the list).
+         * @description One download-failure record keyed by ``(source, source_key)``.
          */
         FailedNovelItem: {
             /** Error Message */
@@ -1488,14 +1474,10 @@ export interface components {
              * @default 1
              */
             failed_times: number;
-            /** Failure Type */
-            failure_type?: string | null;
             /** Id */
             id: number;
             /** Last Failed At */
             last_failed_at?: string | null;
-            /** Novel Id */
-            novel_id?: number | null;
             /**
              * Source
              * @default pixiv
@@ -1530,8 +1512,6 @@ export interface components {
         FailedNovelRetryRequest: {
             /** Ids */
             ids?: number[];
-            /** Novel Ids */
-            novel_ids?: number[];
         };
         /**
          * FormatMode
@@ -1623,6 +1603,11 @@ export interface components {
             author_id?: number | null;
             /** Author Name */
             author_name?: string | null;
+            /**
+             * Body Locked
+             * @default false
+             */
+            body_locked: boolean;
             /**
              * Can Sync
              * @default false
@@ -1953,27 +1938,6 @@ export interface components {
             pixiv_series_id: number;
         };
         /**
-         * SeriesLookupResponse
-         * @description Series ID preview (``GET /api/novels/series/{series_id}``).
-         */
-        SeriesLookupResponse: {
-            /**
-             * Novel Count
-             * @default 0
-             */
-            novel_count: number;
-            /** Series Id */
-            series_id: number;
-            /** Series Name */
-            series_name?: string | null;
-            /**
-             * Source
-             * @default unknown
-             * @enum {string}
-             */
-            source: "local" | "pixiv" | "unknown";
-        };
-        /**
          * SeriesSearchItem
          * @description Series search result item (``GET /api/novels/series/search``).
          */
@@ -2243,7 +2207,7 @@ export interface components {
             min_text: number;
             /**
              * Order By
-             * @default id
+             * @default create_time
              */
             order_by: string;
             /**
@@ -2306,7 +2270,7 @@ export interface components {
              * @default random
              * @enum {string}
              */
-            default_order_by: "random" | "like" | "id";
+            default_order_by: "random" | "like" | "create_time";
             /**
              * Default Page Size
              * @default 30
@@ -2386,7 +2350,7 @@ export interface components {
             /** Default Min Text */
             default_min_text?: number | null;
             /** Default Order By */
-            default_order_by?: ("random" | "like" | "id") | null;
+            default_order_by?: ("random" | "like" | "create_time") | null;
             /** Default Page Size */
             default_page_size?: number | null;
             /** Default Task Timeout Sec */
@@ -3044,37 +3008,6 @@ export interface operations {
             };
         };
     };
-    lookup_author_api_novels_author__author_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                author_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AuthorLookupResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     toggle_special_follow_api_novels_author__author_id__follow_post: {
         parameters: {
             query?: never;
@@ -3514,37 +3447,6 @@ export interface operations {
             };
         };
     };
-    lookup_series_api_novels_series__series_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                series_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SeriesLookupResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     delete_series_api_novels_series__series_id__delete: {
         parameters: {
             query?: never;
@@ -3778,6 +3680,72 @@ export interface operations {
                 "application/json": components["schemas"]["NovelUpdateRequest"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NovelBase"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    replace_novel_content_api_novels__novel_id__content_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                novel_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_replace_novel_content_api_novels__novel_id__content_put"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NovelBase"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unlock_novel_body_api_novels__novel_id__content_lock_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                novel_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

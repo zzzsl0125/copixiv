@@ -12,6 +12,7 @@ import SourceSettingsCard from '../components/features/SourceSettingsCard.vue'
 import SourceCredentialsSection from '../components/features/SourceCredentialsSection.vue'
 import AppSwitch from '../components/ui/AppSwitch.vue'
 import ErrorAlert from '../components/ui/ErrorAlert.vue'
+import SourceBadge from '../components/ui/SourceBadge.vue'
 
 defineOptions({ inheritAttrs: false })
 defineEmits<{ (e: 'toggle-sidebar'): void }>()
@@ -29,7 +30,7 @@ const CAPABILITY_LABELS: Record<string, string> = {
 
 const route = useRoute()
 const toast = useToast()
-const { sources, loading, error, reload, updateConfig, testConnection, getBadge } = useSources()
+const { sources, loading, error, reload, updateConfig, testConnection } = useSources()
 const { systemConfig } = useSystem()
 const globalProxySummary = computed(
   () => systemConfig.value?.global_proxy_url || '未设置（直连）',
@@ -65,9 +66,6 @@ watch(
 
 const activeCapabilities = computed(() => activeSource.value?.manifest.capabilities ?? [])
 const supportsTestConnection = computed(() => activeCapabilities.value.includes('test_connection'))
-const activeBadge = computed(() =>
-  activeSource.value ? getBadge(activeSource.value.source) : null,
-)
 const activeTestResult = computed<SourceTestResult | undefined>(() =>
   activeSource.value ? testResults[activeSource.value.source] : undefined,
 )
@@ -171,9 +169,7 @@ function handleSaveSourceConfigPatch(
             <div class="space-y-2">
               <div class="flex flex-wrap items-center gap-2.5">
                 <h2 class="text-lg font-semibold text-gray-900">{{ activeSource.manifest.display_name }}</h2>
-                <span v-if="activeBadge" class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium" :class="activeBadge.class">
-                  {{ activeBadge.label }}
-                </span>
+                <SourceBadge :source="activeSource.source" variant="list" />
                 <span class="text-xs font-mono text-gray-400">{{ activeSource.source }}</span>
               </div>
               <div v-if="activeCapabilities.length > 0" class="flex flex-wrap gap-1.5">
@@ -228,7 +224,7 @@ function handleSaveSourceConfigPatch(
         </section>
 
         <SourceSettingsCard
-          v-if="['pixiv', 'esj', 'local'].includes(activeSource.source)"
+          v-if="['pixiv', 'esj', 'local'].includes(activeSource.source) || activeSource.manifest.allow_proxy_config"
           :source="activeSource"
           :global-proxy-summary="globalProxySummary"
           :save-config="handleSaveSourceConfigPatch"

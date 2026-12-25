@@ -57,6 +57,13 @@ const localDraft = ref<LocalConfig>({
   default_unknown_author: '未知作者',
 })
 
+const proxyDraft = ref<{ proxy_mode: 'inherit' | 'direct' | 'custom'; proxy_url: string }>({
+  proxy_mode: 'inherit',
+  proxy_url: '',
+})
+
+const allowProxyConfig = computed(() => Boolean(props.source.manifest.allow_proxy_config))
+
 function buildRows(record: Record<string, string> | undefined): KeyValueRow[] {
   return Object.entries(record ?? {}).map(([key, value]) => ({
     rowId: nextRowId++,
@@ -98,6 +105,12 @@ function syncFromSource(item: SourceItem): void {
       parse_filename_metadata: Boolean(cfg.parse_filename_metadata ?? true),
       default_unknown_author: String(cfg.default_unknown_author ?? '未知作者'),
     }
+  } else if (item.manifest.allow_proxy_config) {
+    const mode = raw.proxy_mode
+    proxyDraft.value = {
+      proxy_mode: mode === 'direct' || mode === 'custom' || mode === 'inherit' ? mode : 'inherit',
+      proxy_url: String(raw.proxy_url ?? ''),
+    }
   }
 }
 
@@ -108,16 +121,17 @@ watch(
 )
 
 const currentProxyMode = computed(() => {
+  if (!allowProxyConfig.value) return null
   if (props.source.source === 'pixiv') return pixivDraft.value.proxy_mode
   if (props.source.source === 'esj') return esjDraft.value.proxy_mode
-  return null
+  return proxyDraft.value.proxy_mode
 })
 
 function buildPayload(): Record<string, unknown> | null {
   formError.value = ''
   if (props.source.source === 'pixiv') {
     const d = pixivDraft.value
-    if (d.proxy_mode === 'custom' && !d.proxy_url.trim()) {
+    if (allowProxyConfig.value && d.proxy_mode === 'custom' && !d.proxy_url.trim()) {
       formError.value = '自定义代理模式下必须填写代理地址'
       return null
     }
@@ -127,13 +141,14 @@ function buildPayload(): Record<string, unknown> | null {
       min_interval: Number(d.min_interval),
       cooling_duration: Number(d.cooling_duration),
       task_timeout_sec: Number(d.task_timeout_sec),
-      proxy_mode: d.proxy_mode,
-      proxy_url: d.proxy_url.trim(),
+      ...(allowProxyConfig.value
+        ? { proxy_mode: d.proxy_mode, proxy_url: d.proxy_url.trim() }
+        : {}),
     }
   }
   if (props.source.source === 'esj') {
     const d = esjDraft.value
-    if (d.proxy_mode === 'custom' && !d.proxy_url.trim()) {
+    if (allowProxyConfig.value && d.proxy_mode === 'custom' && !d.proxy_url.trim()) {
       formError.value = '自定义代理模式下必须填写代理地址'
       return null
     }
@@ -153,8 +168,9 @@ function buildPayload(): Record<string, unknown> | null {
       download_images: d.download_images,
       request_interval_sec: Number(d.request_interval_sec),
       task_timeout_sec: Number(d.task_timeout_sec),
-      proxy_mode: d.proxy_mode,
-      proxy_url: d.proxy_url.trim(),
+      ...(allowProxyConfig.value
+        ? { proxy_mode: d.proxy_mode, proxy_url: d.proxy_url.trim() }
+        : {}),
       chapter_passwords,
     }
   }
@@ -164,6 +180,17 @@ function buildPayload(): Record<string, unknown> | null {
       fold_series: d.fold_series,
       parse_filename_metadata: d.parse_filename_metadata,
       default_unknown_author: d.default_unknown_author.trim() || '未知作者',
+    }
+  }
+  if (allowProxyConfig.value) {
+    const d = proxyDraft.value
+    if (d.proxy_mode === 'custom' && !d.proxy_url.trim()) {
+      formError.value = '自定义代理模式下必须填写代理地址'
+      return null
+    }
+    return {
+      proxy_mode: d.proxy_mode,
+      proxy_url: d.proxy_url.trim(),
     }
   }
   return null
@@ -255,16 +282,18 @@ function removePasswordRow(rowId: number): void {
       <SettingRow label="任务超时 (秒)" for-id="pixiv-timeout" help="取值范围 0 ~ 86400（0 表示不限时）">
         <input id="pixiv-timeout" v-model.number="pixivDraft.task_timeout_sec" type="number" step="any" min="0" max="86400" :class="`${inputCls} sm:max-w-xs sm:ml-auto`" data-testid="source-input-task_timeout_sec" />
       </SettingRow>
-      <SettingRow label="代理模式" for-id="pixiv-proxy-mode">
-        <select id="pixiv-proxy-mode" v-model="pixivDraft.proxy_mode" :class="`${inputCls} bg-white sm:max-w-xs sm:ml-auto`" data-testid="source-select-proxy_mode">
-          <option value="inherit">继承全局代理</option>
-          <option value="direct">直连（不使用代理）</option>
-          <option value="custom">自定义代理</option>
-        </select>
-      </SettingRow>
-      <SettingRow v-if="pixivDraft.proxy_mode === 'custom'" label="自定义代理地址" for-id="pixiv-proxy-url">
-        <input id="pixiv-proxy-url" v-model="pixivDraft.proxy_url" type="text" placeholder="例如 http://127.0.0.1:7890" :class="`${inputCls} font-mono sm:max-w-lg sm:ml-auto`" data-testid="source-input-proxy_url" />
-      </SettingRow>
+      <template v-if="allowProxyConfig">
+        <SettingRow label="代理模式" for-id="pixiv-proxy-mode">
+          <select id="pixiv-proxy-mode" v-model="pixivDraft.proxy_mode" :class="`${inputCls} bg-white sm:max-w-xs sm:ml-auto`" data-testid="source-select-proxy_mode">
+            <option value="inherit">继承全局代理</option>
+            <option value="direct">直连（不使用代理）</option>
+            <option value="custom">自定义代理</option>
+          </select>
+        </SettingRow>
+        <SettingRow v-if="pixivDraft.proxy_mode === 'custom'" label="自定义代理地址" for-id="pixiv-proxy-url">
+          <input id="pixiv-proxy-url" v-model="pixivDraft.proxy_url" type="text" placeholder="例如 http://127.0.0.1:7890" :class="`${inputCls} font-mono sm:max-w-lg sm:ml-auto`" data-testid="source-input-proxy_url" />
+        </SettingRow>
+      </template>
     </div>
 
     <!-- ESJZone -->
@@ -284,16 +313,18 @@ function removePasswordRow(rowId: number): void {
       <SettingRow label="任务超时 (秒)" for-id="esj-timeout" help="取值范围 0 ~ 86400（0 表示不限时）">
         <input id="esj-timeout" v-model.number="esjDraft.task_timeout_sec" type="number" step="any" min="0" max="86400" :class="`${inputCls} sm:max-w-xs sm:ml-auto`" data-testid="source-input-task_timeout_sec" />
       </SettingRow>
-      <SettingRow label="代理模式" for-id="esj-proxy-mode">
-        <select id="esj-proxy-mode" v-model="esjDraft.proxy_mode" :class="`${inputCls} bg-white sm:max-w-xs sm:ml-auto`" data-testid="source-select-proxy_mode">
-          <option value="inherit">继承全局代理</option>
-          <option value="direct">直连（不使用代理）</option>
-          <option value="custom">自定义代理</option>
-        </select>
-      </SettingRow>
-      <SettingRow v-if="esjDraft.proxy_mode === 'custom'" label="自定义代理地址" for-id="esj-proxy-url">
-        <input id="esj-proxy-url" v-model="esjDraft.proxy_url" type="text" placeholder="例如 http://127.0.0.1:7890" :class="`${inputCls} font-mono sm:max-w-lg sm:ml-auto`" data-testid="source-input-proxy_url" />
-      </SettingRow>
+      <template v-if="allowProxyConfig">
+        <SettingRow label="代理模式" for-id="esj-proxy-mode">
+          <select id="esj-proxy-mode" v-model="esjDraft.proxy_mode" :class="`${inputCls} bg-white sm:max-w-xs sm:ml-auto`" data-testid="source-select-proxy_mode">
+            <option value="inherit">继承全局代理</option>
+            <option value="direct">直连（不使用代理）</option>
+            <option value="custom">自定义代理</option>
+          </select>
+        </SettingRow>
+        <SettingRow v-if="esjDraft.proxy_mode === 'custom'" label="自定义代理地址" for-id="esj-proxy-url">
+          <input id="esj-proxy-url" v-model="esjDraft.proxy_url" type="text" placeholder="例如 http://127.0.0.1:7890" :class="`${inputCls} font-mono sm:max-w-lg sm:ml-auto`" data-testid="source-input-proxy_url" />
+        </SettingRow>
+      </template>
       <SettingRow label="章节密码表" layout="top" help="键格式为 book_id/chapter_id、book_id/* 或 *">
         <div class="w-full sm:max-w-xl sm:ml-auto space-y-1.5" data-testid="source-kv-chapter_passwords">
           <div v-for="(row, idx) in esjPasswordRows" :key="row.rowId" class="flex items-center gap-2">
@@ -320,6 +351,20 @@ function removePasswordRow(rowId: number): void {
       </SettingRow>
       <SettingRow label="未知作者默认名" for-id="local-default-author">
         <input id="local-default-author" v-model="localDraft.default_unknown_author" type="text" placeholder="未知作者" :class="`${inputCls} sm:max-w-xs sm:ml-auto`" data-testid="source-input-default_unknown_author" />
+      </SettingRow>
+    </div>
+
+    <!-- Future / generic source with proxy config -->
+    <div v-else-if="allowProxyConfig" class="divide-y divide-gray-100">
+      <SettingRow label="代理模式" :for-id="`${source.source}-proxy-mode`">
+        <select :id="`${source.source}-proxy-mode`" v-model="proxyDraft.proxy_mode" :class="`${inputCls} bg-white sm:max-w-xs sm:ml-auto`" data-testid="source-select-proxy_mode">
+          <option value="inherit">继承全局代理</option>
+          <option value="direct">直连（不使用代理）</option>
+          <option value="custom">自定义代理</option>
+        </select>
+      </SettingRow>
+      <SettingRow v-if="proxyDraft.proxy_mode === 'custom'" label="自定义代理地址" :for-id="`${source.source}-proxy-url`">
+        <input :id="`${source.source}-proxy-url`" v-model="proxyDraft.proxy_url" type="text" placeholder="例如 http://127.0.0.1:7890" :class="`${inputCls} font-mono sm:max-w-lg sm:ml-auto`" data-testid="source-input-proxy_url" />
       </SettingRow>
     </div>
   </SettingCard>

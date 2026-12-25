@@ -12,10 +12,12 @@ const props = withDefaults(
     inputTestId?: string
     tagsTestId?: string
     tagRemoveTestIdPrefix?: string
+    disabled?: boolean
   }>(),
   {
     label: '标签',
     mode: 'chips',
+    disabled: false,
   },
 )
 
@@ -42,6 +44,7 @@ function parseLiveInput(value: string) {
 }
 
 function onInput(event: Event) {
+  if (props.disabled) return
   const next = (event.target as HTMLInputElement).value
   rawInput.value = next
   if (props.mode === 'live') {
@@ -50,7 +53,7 @@ function onInput(event: Event) {
 }
 
 function commitChipInput() {
-  if (props.mode !== 'chips') return
+  if (props.disabled || props.mode !== 'chips') return
   const parts = rawInput.value
     .split(TAG_SPLIT_PATTERN)
     .map((t) => t.trim())
@@ -69,6 +72,7 @@ function commitChipInput() {
 }
 
 function removeTag(tag: string) {
+  if (props.disabled) return
   emit(
     'update:modelValue',
     props.modelValue.filter((t) => t !== tag),
@@ -107,7 +111,8 @@ defineExpose({ reset, flush, hasDraft })
           {{ tag }}
           <button
             type="button"
-            class="text-blue-400 hover:text-blue-700 cursor-pointer"
+            :disabled="disabled"
+            class="text-blue-400 hover:text-blue-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             :aria-label="`删除标签 ${tag}`"
             :data-testid="tagRemoveTestIdPrefix ? `${tagRemoveTestIdPrefix}${tag}` : undefined"
             @click="removeTag(tag)"
@@ -122,9 +127,10 @@ defineExpose({ reset, flush, hasDraft })
         :value="rawInput"
         type="text"
         autocomplete="off"
+        :disabled="disabled"
         :placeholder="placeholder"
         :data-testid="inputTestId"
-        class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm"
+        class="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed"
         @input="onInput"
         @blur="commitChipInput"
         @keydown.enter="

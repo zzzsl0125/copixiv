@@ -14,25 +14,12 @@ const emit = defineEmits<{
 }>()
 
 const SEARCH_TYPE_LABELS: Record<string, string> = {
-  author: '作者',
-  author_name: '作者',
-  author_id: '作者 ID',
-  series: '系列',
-  series_name: '系列',
-  series_id: '系列 ID',
-  tag: '标签',
+  keyword: '关键词',
   tags: '标签',
-  title: '标题',
-  id: 'ID',
+  author_id: '作者 ID',
+  series_id: '系列 ID',
   source: '书源',
-  is_favourite: '收藏',
-  is_special_follow: '特别关注',
-  has_epub: 'EPUB',
-  like: '点赞',
-  view: '浏览',
-  text: '字数',
-  create_time: '日期',
-  series_index: '章节号',
+  source_key: '外部键',
 }
 
 function formatSearchTypeLabel(type: string): string {

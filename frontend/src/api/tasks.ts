@@ -1,9 +1,9 @@
 import { apiClient, unwrap, unwrapVoid } from './client'
+import type { components } from '../types/api.generated'
 import type {
   ScheduledTask,
   ScheduledTaskCreate,
   ScheduledTaskUpdate,
-  TaskHistory,
   TaskMethod,
 } from '../types'
 
@@ -54,7 +54,7 @@ export const taskApi = {
     limit = 50,
     offset = 0,
     signal?: AbortSignal,
-  ): Promise<{ items: TaskHistory[]; total: number }> {
+  ): Promise<components['schemas']['TaskHistoryListResponse']> {
     const res = await apiClient.GET('/api/tasks/history', {
       params: { query: { limit, offset } },
       signal,
@@ -62,7 +62,10 @@ export const taskApi = {
     return unwrap(res, '获取任务历史失败')
   },
 
-  async getTaskLog(taskId: number, signal?: AbortSignal): Promise<{ id: number; log: string }> {
+  async getTaskLog(
+    taskId: number,
+    signal?: AbortSignal,
+  ): Promise<components['schemas']['TaskHistoryLogResponse']> {
     const res = await apiClient.GET('/api/tasks/history/{task_id}/log', {
       params: { path: { task_id: taskId } },
       signal,
@@ -70,7 +73,7 @@ export const taskApi = {
     return unwrap(res, '获取任务日志失败')
   },
 
-  async cancelTask(taskId: number): Promise<{ task_id: number; status: string }> {
+  async cancelTask(taskId: number): Promise<components['schemas']['TaskCancelResponse']> {
     const res = await apiClient.POST('/api/tasks/history/{task_id}/cancel', {
       params: { path: { task_id: taskId } },
     })

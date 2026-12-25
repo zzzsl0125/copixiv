@@ -18,7 +18,7 @@ import {
   Star,
   Tags,
 } from '@lucide/vue'
-import type { SectionId } from '../config'
+import { hasNarrowingFilters, type SectionId } from '../config'
 import type { NovelFilters, OrderBy } from '../types'
 import type { SourceShelfDef } from '../types/sources'
 import { useNovelQueryState, useNovelShellState, useSystem } from '../composables'
@@ -52,14 +52,7 @@ const otherExpanded = ref(false)
 
 const isNovelsRoute = computed(() => route.path === '/')
 const isPureShelf = computed(
-  () =>
-    !filters.value.view &&
-    !filters.value.q.trim() &&
-    filters.value.tags.length === 0 &&
-    filters.value.series_id == null &&
-    filters.value.author_id == null &&
-    !filters.value.source_key &&
-    filters.value.has_epub === undefined,
+  () => !filters.value.view && !hasNarrowingFilters(filters.value),
 )
 
 const isBrowseRouteActive = computed(
@@ -85,7 +78,7 @@ const minLikeOptions = computed(() => buildLikeFilterOptions(likeTiers.value))
 const minTextOptions = computed(() => buildTextFilterOptions(textTiers.value))
 const sortOptions = computed<readonly SegmentedOption<OrderBy>[]>(() => [
   { value: 'like', label: '点赞', icon: Heart, testId: 'sort-by-like' },
-  { value: 'id', label: '时间', icon: Clock, testId: 'sort-by-id' },
+  { value: 'create_time', label: '时间', icon: Clock, testId: 'sort-by-time' },
   {
     value: 'random',
     label: '随机',
@@ -109,7 +102,7 @@ const updateFilter = <K extends keyof NovelFilters>(key: K, value: NovelFilters[
   void updateFilters({ [key]: value })
 }
 
-const handleSortFieldClick = (field: 'like' | 'id' | 'random') => {
+const handleSortFieldClick = (field: 'like' | 'create_time' | 'random') => {
   if (field === 'random') {
     if (!isInCollectionView.value) {
       updateFilter('order_by', 'random')
@@ -338,7 +331,7 @@ const navIconClass = 'mr-3 h-4.5 w-4.5 text-gray-400 group-hover:text-gray-500 s
             :model-value="filters.order_by"
             :options="sortOptions"
             aria-label="排序方式"
-            @select="handleSortFieldClick($event as 'like' | 'id' | 'random')"
+            @select="handleSortFieldClick($event as 'like' | 'create_time' | 'random')"
           />
         </div>
 

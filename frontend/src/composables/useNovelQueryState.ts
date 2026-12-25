@@ -4,6 +4,7 @@ import {
   activeSectionFor,
   DEFAULT_BROWSE_DEFAULTS,
   hasActiveStructuredQuery,
+  hasNarrowingFilters,
   SECTIONS,
   shelfToSectionDef,
   type BrowseDefaults,
@@ -126,14 +127,7 @@ export function computeStructuredFilters(
   }
 
   const trimmedQ = base.q.trim()
-  const hasNarrowing = Boolean(
-    base.series_id != null ||
-      base.author_id != null ||
-      base.tags.length > 0 ||
-      base.source_key ||
-      trimmedQ ||
-      base.has_epub !== undefined,
-  )
+  const hasNarrowing = hasNarrowingFilters(base)
 
   // Pure personal view
   if (!hasNarrowing && base.view && !base.source) {
@@ -160,18 +154,9 @@ export function computeStructuredFilters(
         min_text: def.min_text,
       }
     }
-    if (base.source === 'local') {
-      return {
-        ...base,
-        order_by: SECTIONS.uploads.order_by,
-        order_direction: SECTIONS.uploads.order_direction,
-        min_like: SECTIONS.uploads.min_like,
-        min_text: SECTIONS.uploads.min_text,
-      }
-    }
     return {
       ...base,
-      order_by: 'id',
+      order_by: 'create_time',
       order_direction: 'DESC',
       min_like: 0,
       min_text: 0,
@@ -193,7 +178,7 @@ export function computeStructuredFilters(
   if (base.author_id != null && !trimmedQ && base.tags.length === 0 && !base.source_key) {
     return {
       ...base,
-      order_by: 'id',
+      order_by: 'create_time',
       order_direction: 'DESC',
       min_like: 0,
       min_text: 0,
@@ -205,11 +190,11 @@ export function computeStructuredFilters(
     base.source_key ||
     /^\d{7,}$/.test(trimmedQ) ||
     /^https?:\/\//i.test(trimmedQ) ||
-    /^(?:pixiv|esj|local):/i.test(trimmedQ)
+    /^[a-z][a-z0-9_-]*:/i.test(trimmedQ)
   ) {
     return {
       ...base,
-      order_by: 'id',
+      order_by: 'create_time',
       order_direction: 'DESC',
       min_like: 0,
       min_text: 0,
@@ -468,8 +453,10 @@ export function useNovelQueryState() {
           {
             view: cur.view,
             source: cur.source,
+            series_id: cur.series_id,
             author_id: cur.author_id,
             tags: nextTags,
+            source_key: cur.source_key,
             q: cur.q,
             has_epub: cur.has_epub,
           },

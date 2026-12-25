@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { getApiErrorMessage, taskApi } from '../../api'
+import { useQuery } from '@tanstack/vue-query'
+import { getApiErrorMessage, queryKeys, taskApi } from '../../api'
 import type { ScheduledTask, TaskArgumentField, TaskMethod } from '../../types'
-import { useToast } from '../../composables'
+import { useSources, useToast } from '../../composables'
 import BaseModal from '../ui/BaseModal.vue'
 import AppInput from '../ui/AppInput.vue'
 import AppCheckbox from '../ui/AppCheckbox.vue'
@@ -21,7 +22,7 @@ const emit = defineEmits<{
 }>()
 
 const toast = useToast()
-const availableMethods = ref<TaskMethod[]>([])
+const { getSourceMeta } = useSources()
 const dynamicParams = ref<Record<string, unknown>>({})
 
 const formState = ref({
@@ -33,33 +34,25 @@ const formState = ref({
 })
 let notifyTouched = false
 
-const methodsLoaded = ref(false)
-let methodsLoadingPromise: Promise<void> | null = null
+const methodsQuery = useQuery({
+  queryKey: queryKeys.tasksMethods(),
+  queryFn: ({ signal }) => taskApi.getTaskMethods(signal),
+  staleTime: Number.POSITIVE_INFINITY,
+})
 
-const ensureMethodsLoaded = async () => {
-  if (methodsLoaded.value || methodsLoadingPromise) return methodsLoadingPromise
-  methodsLoadingPromise = (async () => {
-    try {
-      availableMethods.value = await taskApi.getTaskMethods()
-      methodsLoaded.value = true
-    } catch (err: unknown) {
-      toast.error(getApiErrorMessage(err, '任务方法加载失败'))
-    } finally {
-      methodsLoadingPromise = null
-    }
-  })()
-  return methodsLoadingPromise
-}
+watch(
+  () => methodsQuery.error.value,
+  (err) => {
+    if (err) toast.error(getApiErrorMessage(err, '任务方法加载失败'))
+  },
+)
 
-const SOURCE_LABELS: Record<string, string> = {
-  pixiv: 'Pixiv',
-  esj: 'ESJZone',
-  local: '本地',
-}
+const availableMethods = computed<TaskMethod[]>(() => methodsQuery.data.value ?? [])
+const methodsLoaded = computed(() => methodsQuery.isSuccess.value)
 
 const formatSourceScope = (source?: string | null): string => {
   if (!source) return '通用'
-  return SOURCE_LABELS[source] ?? source.toUpperCase()
+  return getSourceMeta(source).displayName
 }
 
 interface MethodGroup {
@@ -180,7 +173,6 @@ watch(
   (newVal) => {
     if (!newVal) return
     notifyTouched = false
-    void ensureMethodsLoaded()
     if (props.task) {
       formState.value = {
         name: props.task.name,

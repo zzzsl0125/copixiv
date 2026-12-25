@@ -34,46 +34,6 @@
         "title": "AuthorImportPixivRequest",
         "type": "object"
       },
-      "AuthorLookupResponse": {
-        "description": "Author ID preview (``GET /api/novels/author/{author_id}``).",
-        "properties": {
-          "author_id": {
-            "title": "Author Id",
-            "type": "integer"
-          },
-          "author_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Author Name"
-          },
-          "novel_count": {
-            "default": 0,
-            "title": "Novel Count",
-            "type": "integer"
-          },
-          "source": {
-            "default": "unknown",
-            "enum": [
-              "local",
-              "pixiv",
-              "unknown"
-            ],
-            "title": "Source",
-            "type": "string"
-          }
-        },
-        "required": [
-          "author_id"
-        ],
-        "title": "AuthorLookupResponse",
-        "type": "object"
-      },
       "AuthorSearchItem": {
         "description": "Author search result item (``GET /api/novels/author/search``).",
         "properties": {
@@ -414,6 +374,20 @@
         "title": "BatchTaskResponse",
         "type": "object"
       },
+      "Body_replace_novel_content_api_novels__novel_id__content_put": {
+        "properties": {
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "title": "File",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "title": "Body_replace_novel_content_api_novels__novel_id__content_put",
+        "type": "object"
+      },
       "Body_upload_novels_api_library_uploads_post": {
         "properties": {
           "author_id": {
@@ -597,7 +571,7 @@
         "type": "object"
       },
       "FailedNovelItem": {
-        "description": "One download-failure record.\n\n``title`` may be null for legacy rows recorded before title capture\nexisted; ``last_failed_at`` may be null for pre-migration rows (they\nsort to the end of the list).",
+        "description": "One download-failure record keyed by ``(source, source_key)``.",
         "properties": {
           "error_message": {
             "anyOf": [
@@ -626,17 +600,6 @@
             "title": "Failed Times",
             "type": "integer"
           },
-          "failure_type": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Failure Type"
-          },
           "id": {
             "title": "Id",
             "type": "integer"
@@ -652,17 +615,6 @@
               }
             ],
             "title": "Last Failed At"
-          },
-          "novel_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Novel Id"
           },
           "source": {
             "default": "pixiv",
@@ -730,13 +682,6 @@
               "type": "integer"
             },
             "title": "Ids",
-            "type": "array"
-          },
-          "novel_ids": {
-            "items": {
-              "type": "integer"
-            },
-            "title": "Novel Ids",
             "type": "array"
           }
         },
@@ -993,6 +938,11 @@
               }
             ],
             "title": "Author Name"
+          },
+          "body_locked": {
+            "default": false,
+            "title": "Body Locked",
+            "type": "boolean"
           },
           "can_sync": {
             "default": false,
@@ -1719,46 +1669,6 @@
         "title": "SeriesImportPixivRequest",
         "type": "object"
       },
-      "SeriesLookupResponse": {
-        "description": "Series ID preview (``GET /api/novels/series/{series_id}``).",
-        "properties": {
-          "novel_count": {
-            "default": 0,
-            "title": "Novel Count",
-            "type": "integer"
-          },
-          "series_id": {
-            "title": "Series Id",
-            "type": "integer"
-          },
-          "series_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Series Name"
-          },
-          "source": {
-            "default": "unknown",
-            "enum": [
-              "local",
-              "pixiv",
-              "unknown"
-            ],
-            "title": "Source",
-            "type": "string"
-          }
-        },
-        "required": [
-          "series_id"
-        ],
-        "title": "SeriesLookupResponse",
-        "type": "object"
-      },
       "SeriesSearchItem": {
         "description": "Series search result item (``GET /api/novels/series/search``).",
         "properties": {
@@ -2322,7 +2232,7 @@
             "type": "integer"
           },
           "order_by": {
-            "default": "id",
+            "default": "create_time",
             "title": "Order By",
             "type": "string"
           },
@@ -2425,7 +2335,7 @@
             "enum": [
               "random",
               "like",
-              "id"
+              "create_time"
             ],
             "title": "Default Order By",
             "type": "string"
@@ -2589,7 +2499,7 @@
                 "enum": [
                   "random",
                   "like",
-                  "id"
+                  "create_time"
                 ],
                 "type": "string"
               },
@@ -3614,7 +3524,7 @@
     },
     "/api/failed-novels/reset-count": {
       "post": {
-        "description": "Reset every failure count to 0 — records stay, all unblocked.",
+        "description": "Reset every failure count to 0.",
         "operationId": "reset_all_failed_novel_counts_api_failed_novels_reset_count_post",
         "responses": {
           "204": {
@@ -3629,7 +3539,7 @@
     },
     "/api/failed-novels/retry": {
       "post": {
-        "description": "Enqueue a background ``failed_retry`` task for the given failure records or novel ids.",
+        "description": "Enqueue a background ``failed_retry`` task for the given failure record IDs.",
         "operationId": "retry_failed_novels_api_failed_novels_retry_post",
         "requestBody": {
           "content": {
@@ -3671,7 +3581,7 @@
     },
     "/api/failed-novels/retry-all": {
       "post": {
-        "description": "Enqueue a background ``failed_retry`` task for EVERY failure record.\n\nThis is the server-side 「全部重试」: the ledger itself is the payload,\nso the whole ledger gets retried regardless of which page the client\ncurrently has loaded. Unlike ``POST /retry`` there is no id-payload\ncap — the confirmation dialog on the client is the consent guard, and\nthe task fans out with the same one-client-per-id pattern.",
+        "description": "Enqueue a background ``failed_retry`` task for every record in the ledger.",
         "operationId": "retry_all_failed_novels_api_failed_novels_retry_all_post",
         "responses": {
           "200": {
@@ -3693,7 +3603,7 @@
     },
     "/api/failed-novels/{failed_id}/reset-count": {
       "post": {
-        "description": "Reset one record's failure count to 0 — the record stays.\n\nPreferred over deletion: the history row (title / error / first-seen\ninfo) remains visible in the 「失败记录」 view while the novel is\nunblocked for automatic retry.",
+        "description": "Reset one record's failure count to 0 (row stays visible and becomes retryable).",
         "operationId": "reset_failed_novel_count_api_failed_novels__failed_id__reset_count_post",
         "parameters": [
           {
@@ -4189,49 +4099,6 @@
           }
         },
         "summary": "Search Authors",
-        "tags": [
-          "novels"
-        ]
-      }
-    },
-    "/api/novels/author/{author_id}": {
-      "get": {
-        "description": "Author ID preview (read-only).",
-        "operationId": "lookup_author_api_novels_author__author_id__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "author_id",
-            "required": true,
-            "schema": {
-              "title": "Author Id",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AuthorLookupResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Lookup Author",
         "tags": [
           "novels"
         ]
@@ -5180,47 +5047,6 @@
           "novels"
         ]
       },
-      "get": {
-        "description": "Series ID preview (read-only).",
-        "operationId": "lookup_series_api_novels_series__series_id__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "series_id",
-            "required": true,
-            "schema": {
-              "title": "Series Id",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SeriesLookupResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Lookup Series",
-        "tags": [
-          "novels"
-        ]
-      },
       "patch": {
         "operationId": "update_series_metadata_api_novels_series__series_id__patch",
         "parameters": [
@@ -5534,6 +5360,102 @@
           }
         },
         "summary": "Update Novel Metadata",
+        "tags": [
+          "novels"
+        ]
+      }
+    },
+    "/api/novels/{novel_id}/content": {
+      "put": {
+        "description": "Replace a novel's on-disk body with an uploaded TXT/EPUB and lock it.",
+        "operationId": "replace_novel_content_api_novels__novel_id__content_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "novel_id",
+            "required": true,
+            "schema": {
+              "title": "Novel Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_replace_novel_content_api_novels__novel_id__content_put"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NovelBase"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Replace Novel Content",
+        "tags": [
+          "novels"
+        ]
+      }
+    },
+    "/api/novels/{novel_id}/content-lock": {
+      "delete": {
+        "description": "Unlock a novel's body so subsequent syncs or re-downloads may overwrite it.",
+        "operationId": "unlock_novel_body_api_novels__novel_id__content_lock_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "novel_id",
+            "required": true,
+            "schema": {
+              "title": "Novel Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NovelBase"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Unlock Novel Body",
         "tags": [
           "novels"
         ]

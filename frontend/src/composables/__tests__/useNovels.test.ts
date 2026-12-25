@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { focusManager, onlineManager, QueryClient } from '@tanstack/vue-query'
 import type { Novel, NovelListResult } from '../../types'
 import type { SourceShelfDef } from '../../types/sources'
-import { SECTIONS, shouldBypassBlockedTags } from '../../config'
+import { hasNarrowingFilters, SECTIONS, shouldBypassBlockedTags } from '../../config'
 import { flushPromises, mountWithQuery } from '../../test-utils/queryWrapper'
 
 const mocks = vi.hoisted(() => ({
@@ -53,6 +53,7 @@ function makeNovel(id: number, overrides: Partial<Novel> = {}): Novel {
     text: 4000,
     has_epub: false,
     file_missing: false,
+    body_locked: false,
     create_time: null,
     source: 'pixiv',
     can_sync: true,
@@ -152,7 +153,7 @@ describe('useNovelQueryState & useNovels (v3 structured params)', () => {
   it('computes ordering and blocked-tag bypass across shelves, drilldowns, and free search', () => {
     expect(computeStructuredFilters({ source: 'local' })).toMatchObject({
       source: 'local',
-      order_by: 'id',
+      order_by: 'create_time',
       order_direction: 'DESC',
       min_like: 0,
       min_text: 0,
@@ -174,14 +175,14 @@ describe('useNovelQueryState & useNovels (v3 structured params)', () => {
     })
     expect(computeStructuredFilters({ author_id: 99 })).toMatchObject({
       author_id: 99,
-      order_by: 'id',
+      order_by: 'create_time',
       order_direction: 'DESC',
       min_like: 0,
       min_text: 0,
     })
     expect(computeSearchFilters('1234567')).toMatchObject({
       q: '1234567',
-      order_by: 'id',
+      order_by: 'create_time',
       order_direction: 'DESC',
     })
     expect(computeSearchFilters('sci-fi')).toMatchObject({
@@ -327,7 +328,7 @@ describe('useNovelQueryState & useNovels (v3 structured params)', () => {
     expect(mocks.getNovels).toHaveBeenCalledWith(
       expect.objectContaining({
         source: 'esj',
-        order_by: 'id',
+        order_by: 'create_time',
         order_direction: 'DESC',
         min_like: 0,
         min_text: 0,
@@ -399,5 +400,17 @@ describe('useNovelQueryState & useNovels (v3 structured params)', () => {
     )
 
     wrapper.unmount()
+  })
+
+  it('hasNarrowingFilters detects only narrowing filter fields', () => {
+    const empty = { tags: [], q: '' }
+    expect(hasNarrowingFilters(empty)).toBe(false)
+    expect(hasNarrowingFilters({ ...empty, q: '   ' })).toBe(false)
+    expect(hasNarrowingFilters({ ...empty, q: 'alice' })).toBe(true)
+    expect(hasNarrowingFilters({ ...empty, tags: ['百合'] })).toBe(true)
+    expect(hasNarrowingFilters({ ...empty, series_id: 7 })).toBe(true)
+    expect(hasNarrowingFilters({ ...empty, author_id: 42 })).toBe(true)
+    expect(hasNarrowingFilters({ ...empty, source_key: '12345' })).toBe(true)
+    expect(hasNarrowingFilters({ ...empty, has_epub: false })).toBe(true)
   })
 })

@@ -8,14 +8,8 @@ export type NovelListResult = S['NovelListResponse']
 export type NovelUpdatePayload = S['NovelUpdateRequest']
 export type SeriesUpdatePayload = S['SeriesUpdateRequest']
 
-export type AuthorLookup = S['AuthorLookupResponse']
-export type SeriesLookup = S['SeriesLookupResponse']
 export type AuthorSearchItem = S['AuthorSearchItem']
 export type SeriesSearchItem = S['SeriesSearchItem']
-export type AuthorCreateRequest = S['AuthorCreateRequest']
-export type AuthorImportPixivRequest = S['AuthorImportPixivRequest']
-export type SeriesCreateRequest = S['SeriesCreateRequest']
-export type SeriesImportPixivRequest = S['SeriesImportPixivRequest']
 
 export type NovelCountResult = S['NovelCountResponse']
 
@@ -32,7 +26,7 @@ export type SortIdsResponse = S['SortIdsResponse']
 export type NovelsByIdsResponse = S['NovelsByIdsResponse']
 export type MatchIdsResult = S['MatchIdsResponse']
 
-export type ViewFilter = 'all' | 'favourites' | 'special_follow'
+export type ViewFilter = NonNullable<S['MatchIdsRequest']['view']>
 export type OrderBy = S['OrderBy']
 export type OrderDirection = S['OrderDirection']
 export type SortableOrderBy = S['SortableOrderBy']
