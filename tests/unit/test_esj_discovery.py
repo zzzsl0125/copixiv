@@ -792,7 +792,9 @@ async def test_esj_book_update_round_robin_cursor_and_wrap_around():
         await esj_uc.update_esj_library_books(
             only_favourites=True,
             limit=2,
-            session_factory=lambda: _RoundRobinSession([(5, "f1"), (15, "f2"), (25, "f3")], settings=fav_settings),
+            session_factory=lambda: _RoundRobinSession(
+                [(5, "f1"), (15, "f2"), (25, "f3")], settings=fav_settings
+            ),
             **kw,
         )
         assert [c[1] for c in _RecordingIngestor.calls] == ["f1", "f2"]
