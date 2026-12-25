@@ -83,7 +83,7 @@ _VOID_TAGS = frozenset(
         "wbr",
     }
 )
-_PARA_TAGS = frozenset({"p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "hr"})
+_PARA_TAGS = frozenset({"p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre"})
 _LINE_BLOCK_TAGS = frozenset({"div", "li", "tr", "section", "article", "header", "footer"})
 _CHROME_TAGS = frozenset({"nav", "header", "footer"})
 _IGNORED_CONTENT_TAGS = frozenset({"script", "style"})
@@ -365,7 +365,7 @@ def _is_internal_chapter_url(abs_url: str, book_id: str, base_host: str | None) 
     if parsed.scheme.lower() not in ("http", "https"):
         return None
     hostname = parsed.hostname.lower() if parsed.hostname else None
-    if not is_esj_host(hostname) and (base_host is None or hostname != base_host):
+    if not is_esj_host(hostname, extra_hosts=(base_host,) if base_host else ()):
         return None
     match = _CHAPTER_PATH_RE.match(parsed.path.rstrip("/"))
     if not match or match.group(1) != book_id:
@@ -374,17 +374,52 @@ def _is_internal_chapter_url(abs_url: str, book_id: str, base_host: str | None) 
     return chapter_id if int(chapter_id) > 0 else None
 
 
-class _BookOutlineHTMLParser(HTMLParser):
+class _StackHTMLParser(HTMLParser):
+    """Base HTMLParser maintaining a stack of open non-void elements."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._stack: list[_TagFrame] = []
+
+    @staticmethod
+    def _parse_start_frame(
+        tag: str,
+        attrs: list[tuple[str, str | None]],
+    ) -> tuple[dict[str, str], _TagFrame]:
+        attr_map = _attrs_dict(attrs)
+        frame = _TagFrame(
+            tag=tag,
+            classes=frozenset(attr_map.get("class", "").split()),
+            id_=attr_map.get("id", "").strip(),
+        )
+        return attr_map, frame
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag not in _VOID_TAGS:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx].tag == tag:
+                while len(self._stack) > idx:
+                    self._exit_frame(self._stack.pop())
+                break
+
+    def _exit_frame(self, frame: _TagFrame) -> None:
+        raise NotImplementedError
+
+
+class _BookOutlineHTMLParser(_StackHTMLParser):
     """Stdlib HTMLParser extracting ESJZone book metadata, tags, cover, and TOC."""
 
     def __init__(self, book_id: str, base_url: str) -> None:
-        super().__init__(convert_charrefs=True)
+        super().__init__()
         self._book_id = book_id
         self._base_url = base_url
         parsed_base = urlparse(base_url)
         self._base_host = parsed_base.hostname.lower() if parsed_base.hostname else None
 
-        self._stack: list[_TagFrame] = []
         self._book_detail_depth = 0
         self._gallery_depth = 0
         self._tag_section_depth = 0
@@ -423,9 +458,9 @@ class _BookOutlineHTMLParser(HTMLParser):
         self.chapter_entries: list[ExternalChapterEntry] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = _attrs_dict(attrs)
-        classes = frozenset(attr_map.get("class", "").split())
-        id_ = attr_map.get("id", "").strip()
+        attr_map, frame = self._parse_start_frame(tag, attrs)
+        classes = frame.classes
+        id_ = frame.id_
 
         if tag == "img":
             if self._gallery_depth > 0 and self.cover_url is None:
@@ -437,7 +472,7 @@ class _BookOutlineHTMLParser(HTMLParser):
         if tag in _VOID_TAGS:
             return
 
-        self._stack.append(_TagFrame(tag=tag, classes=classes, id_=id_))
+        self._stack.append(frame)
 
         if "book-detail" in classes:
             self._book_detail_depth += 1
@@ -475,11 +510,6 @@ class _BookOutlineHTMLParser(HTMLParser):
             self._chapter_title_attr = (attr_map.get("title") or attr_map.get("data-title") or "").strip()
             self._chapter_parts.clear()
 
-    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.handle_starttag(tag, attrs)
-        if tag not in _VOID_TAGS:
-            self.handle_endtag(tag)
-
     def handle_data(self, data: str) -> None:
         if self._in_title_h2:
             self._title_parts.append(data)
@@ -493,14 +523,6 @@ class _BookOutlineHTMLParser(HTMLParser):
             self._tag_parts.append(data)
         if self._in_chapter_link:
             self._chapter_parts.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        for idx in range(len(self._stack) - 1, -1, -1):
-            if self._stack[idx].tag == tag:
-                while len(self._stack) > idx:
-                    frame = self._stack.pop()
-                    self._exit_frame(frame)
-                break
 
     def _exit_frame(self, frame: _TagFrame) -> None:
         if self._in_title_h2 and frame.tag == "h2":
@@ -646,13 +668,12 @@ def parse_book_outline(html: str, book_id: str, base_url: str) -> ExternalBookOu
     )
 
 
-class _ChapterHTMLParser(HTMLParser):
+class _ChapterHTMLParser(_StackHTMLParser):
     """Stdlib HTMLParser extracting ESJZone chapter metadata, text, and images."""
 
     def __init__(self, image_base_url: str) -> None:
-        super().__init__(convert_charrefs=True)
+        super().__init__()
         self._image_base_url = image_base_url
-        self._stack: list[_TagFrame] = []
 
         self._chrome_depth = 0
         self._meta_depth = 0
@@ -683,9 +704,8 @@ class _ChapterHTMLParser(HTMLParser):
         self._image_counter = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = _attrs_dict(attrs)
-        classes = frozenset(attr_map.get("class", "").split())
-        id_ = attr_map.get("id", "").strip()
+        attr_map, frame = self._parse_start_frame(tag, attrs)
+        classes = frame.classes
 
         if tag in _VOID_TAGS:
             if self._content_depth > 0 and self._ignored_depth == 0:
@@ -702,7 +722,7 @@ class _ChapterHTMLParser(HTMLParser):
                         self._body_parts.append(f"[uploadedimage:{key}]")
             return
 
-        self._stack.append(_TagFrame(tag=tag, classes=classes, id_=id_))
+        self._stack.append(frame)
 
         if tag in _CHROME_TAGS:
             self._chrome_depth += 1
@@ -746,11 +766,6 @@ class _ChapterHTMLParser(HTMLParser):
             self._in_heading = tag
             self._heading_parts.clear()
 
-    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.handle_starttag(tag, attrs)
-        if tag not in _VOID_TAGS:
-            self.handle_endtag(tag)
-
     def handle_data(self, data: str) -> None:
         if self._in_title_tag:
             self._head_title_parts.append(data)
@@ -765,14 +780,6 @@ class _ChapterHTMLParser(HTMLParser):
             if self._pre_depth == 0:
                 text = _ASCII_WS_RE.sub(" ", text)
             self._body_parts.append(text)
-
-    def handle_endtag(self, tag: str) -> None:
-        for idx in range(len(self._stack) - 1, -1, -1):
-            if self._stack[idx].tag == tag:
-                while len(self._stack) > idx:
-                    frame = self._stack.pop()
-                    self._exit_frame(frame)
-                break
 
     def _exit_frame(self, frame: _TagFrame) -> None:
         if self._in_title_tag and frame.tag == "title":
@@ -870,7 +877,7 @@ def parse_chapter(
     )
 
 
-class _BookListHTMLParser(HTMLParser):
+class _BookListHTMLParser(_StackHTMLParser):
     """Stdlib HTMLParser extracting book cards from ESJZone list/tag pages."""
 
     _ICON_METRIC_MAP: dict[str, str] = {
@@ -882,8 +889,7 @@ class _BookListHTMLParser(HTMLParser):
     }
 
     def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._stack: list[_TagFrame] = []
+        super().__init__()
         self._card_depth = 0
         self._badge_depth = 0
         self._title_depth = 0
@@ -923,14 +929,13 @@ class _BookListHTMLParser(HTMLParser):
         return book_id if int(book_id) > 0 else None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = _attrs_dict(attrs)
-        classes = frozenset(attr_map.get("class", "").split())
-        id_ = attr_map.get("id", "").strip()
+        attr_map, frame = self._parse_start_frame(tag, attrs)
+        classes = frame.classes
 
         if tag in _VOID_TAGS:
             return
 
-        self._stack.append(_TagFrame(tag=tag, classes=classes, id_=id_))
+        self._stack.append(frame)
 
         if self._card_depth == 0:
             if tag == "div" and "card" in classes:
@@ -991,11 +996,6 @@ class _BookListHTMLParser(HTMLParser):
             self._col_metric = None
             self._col_parts.clear()
 
-    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.handle_starttag(tag, attrs)
-        if tag not in _VOID_TAGS:
-            self.handle_endtag(tag)
-
     def handle_data(self, data: str) -> None:
         if self._card_depth == 0:
             return
@@ -1008,15 +1008,8 @@ class _BookListHTMLParser(HTMLParser):
         if self._col_depth > 0:
             self._col_parts.append(data)
 
-    def handle_endtag(self, tag: str) -> None:
-        for idx in range(len(self._stack) - 1, -1, -1):
-            if self._stack[idx].tag == tag:
-                while len(self._stack) > idx:
-                    self._stack.pop()
-                    self._exit_frame()
-                break
-
-    def _exit_frame(self) -> None:
+    def _exit_frame(self, frame: _TagFrame) -> None:
+        del frame
         if self._card_depth == 0:
             return
 

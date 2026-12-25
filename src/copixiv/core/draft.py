@@ -80,10 +80,6 @@ class NovelDraft:
     source: str = SOURCE_PIXIV
     source_key: str | None = None
 
-    def __post_init__(self) -> None:
-        if self.source_key is None and self.source == SOURCE_PIXIV and self.id is not None and self.id > 0:
-            object.__setattr__(self, "source_key", str(self.id))
-
 
 class UserInfoLike(Protocol):
     """Input contract for the user object attached to a Pixiv novel item."""
@@ -143,7 +139,7 @@ def build_novel(
     download_dir: str = "./runtime/download",
 ) -> NovelDraft:
     """Build a canonical :class:`NovelDraft` from raw source fields."""
-    resolved_key = source_key if source_key is not None else (str(id) if id is not None else None)
+    resolved_key = source_key
     resolved_path = path
     if resolved_path is None:
         resolved_path = (
@@ -195,15 +191,15 @@ def build_from_webview(data: Any, download_dir: str = "./runtime/download") -> N
     raw_user_id = int(data.user_id) if getattr(data, "user_id", None) else None
     raw_series_id = int(data.series_id) if data.series_id else None
     return build_novel(
-        id=int(data.id),
+        id=None,
         title=data.title,
-        author_id=raw_user_id,
+        author_id=None,
         author_name=None,
         author_source_key=str(raw_user_id) if raw_user_id is not None else None,
         likes=safe_get(data, "rating.bookmark", 0),
         views=safe_get(data, "rating.view", 0),
         char_count=len(body),
-        series_id=raw_series_id,
+        series_id=None,
         series_name=data.series_title,
         series_source_key=str(raw_series_id) if raw_series_id is not None else None,
         series_index=guess_series_order(data.series_navigation),
@@ -228,16 +224,16 @@ def build_from_novel_info(data: NovelInfoLike, download_dir: str = "./runtime/do
     raw_user_id = safe_get(user, "id")
     raw_series_id = safe_get(series, "id")
     return build_novel(
-        id=int(data.id),
+        id=None,
         title=data.title,
-        author_id=raw_user_id,
+        author_id=None,
         author_name=safe_get(user, "name"),
         author_source_key=str(raw_user_id) if raw_user_id is not None else None,
         path="",
         likes=data.total_bookmarks,
         views=data.total_view,
         char_count=data.text_length,
-        series_id=raw_series_id,
+        series_id=None,
         series_name=safe_get(series, "title"),
         series_source_key=str(raw_series_id) if raw_series_id is not None else None,
         series_index=safe_get(series, "index"),

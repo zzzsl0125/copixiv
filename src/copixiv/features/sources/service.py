@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from sqlalchemy.orm import Session, sessionmaker
 
 from copixiv.core.exceptions import NotFoundError, ValidationError
-from copixiv.core.models import SOURCE_PIXIV
+from copixiv.core.settings import is_masked_secret, mask_secret_value
 from copixiv.core.sources import (
     FOLD_SERIES_SETTING_KEY,
     CredentialKindSpec,
@@ -33,17 +33,13 @@ from copixiv.sources.registry import SourceRegistry
 if TYPE_CHECKING:
     from copixiv.config import AppConfig
 
-_RELOAD_LOCK = threading.Lock()
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 
 
 def _mask_secret_value(value: Any) -> str:
     """Mask a secret string so at most its last 4 characters are visible."""
-    text = str(value) if value is not None else ""
-    if len(text) <= 4:
-        return "****"
-    return f"****{text[-4:]}"
+    return mask_secret_value(str(value) if value is not None else "")
 
 
 def _coerce_cred_bool(label: str, value: Any) -> bool:
@@ -113,6 +109,73 @@ def _normalize_meta(
     return base
 
 
+def _validate_secret_fields(
+    kind_spec: CredentialKindSpec,
+    raw_secret: dict[str, Any],
+    *,
+    partial: bool = False,
+    existing_secret: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize credential secret fields for create or partial update."""
+    cleaned: dict[str, Any] = dict(existing_secret or {}) if partial else {}
+    for field in kind_spec.secret_fields:
+        if partial and field.key not in raw_secret:
+            continue
+        val = raw_secret.get(field.key)
+        if partial and (val is None or val == "" or is_masked_secret(val)):
+            continue
+        if field.field_type == "boolean":
+            if val is None:
+                if field.required:
+                    raise ValidationError(f"{field.label}不能为空")
+                if field.default is not None:
+                    cleaned[field.key] = bool(field.default)
+            else:
+                cleaned[field.key] = _coerce_cred_bool(field.label, val)
+            continue
+
+        if val is None:
+            if field.required:
+                raise ValidationError(f"{field.label}不能为空")
+            if field.default is not None:
+                cleaned[field.key] = str(field.default)
+            continue
+        if not isinstance(val, str):
+            raise ValidationError(f"{field.label}必须是字符串")
+        stripped = val.strip()
+        if not stripped:
+            if partial:
+                raise ValidationError("凭据密钥不能为空")
+            if field.required:
+                raise ValidationError(f"{field.label}不能为空")
+            continue
+        cleaned[field.key] = stripped
+    return cleaned
+
+
+def _stage_unique_meta_flags(
+    kind_spec: CredentialKindSpec,
+    normalized_meta: dict[str, Any],
+    *,
+    raw_meta: dict[str, Any] | None = None,
+    existing_meta: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[tuple[str, bool]]]:
+    """Stage unique meta flags so siblings are cleared before enabling a new winner."""
+    staged = dict(normalized_meta)
+    pending: list[tuple[str, bool]] = []
+    for flag in kind_spec.unique_meta_flags:
+        if existing_meta is None:
+            if bool(normalized_meta.get(flag)):
+                pending.append((flag, True))
+                staged[flag] = False
+        elif raw_meta is not None and flag in raw_meta and raw_meta[flag] is not None:
+            desired = bool(normalized_meta.get(flag))
+            pending.append((flag, desired))
+            if desired:
+                staged[flag] = bool(existing_meta.get(flag, False))
+    return staged, pending
+
+
 class SourceService:
     """Manages source configurations, credentials, runtime caching, and plugin reloads."""
 
@@ -129,6 +192,7 @@ class SourceService:
         self._app_config = app_config
         self._runtime_cache: dict[str, SourceRuntimeConfig] = {}
         self._lock = threading.Lock()
+        self._reload_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -241,7 +305,7 @@ class SourceService:
     def bootstrap(self) -> None:
         """Seed default source configs, load DB state into cache, and trigger ``on_reload``."""
         uow = SqlUnitOfWork(self._session_factory)
-        with _RELOAD_LOCK:
+        with self._reload_lock:
             with uow.begin():
                 self._seed_defaults(uow.session)
 
@@ -343,25 +407,34 @@ class SourceService:
                 for c in SQLAlchemySourceRepository(uow.session).list_credentials(source)
             ]
 
-    def mark_pixiv_token_invalid(self, refresh_token: str) -> int:
-        """Persist ``valid=False`` on Pixiv credentials whose refresh token failed OAuth 400/401."""
-        if not refresh_token:
+    def mark_credential_invalid(
+        self,
+        source: str,
+        secret_field: str,
+        secret_value: str,
+    ) -> int:
+        """Persist ``valid=False`` on credentials matching *(source, secret_field, secret_value)*."""
+        if not secret_value:
             return 0
         uow = SqlUnitOfWork(self._session_factory)
         with uow.begin():
             count = SQLAlchemySourceRepository(uow.session).mark_credentials_invalid_by_secret(
-                SOURCE_PIXIV,
-                "refresh_token",
-                refresh_token,
+                source,
+                secret_field,
+                secret_value,
             )
         if count:
-            logger.warning("Pixiv OAuth 刷新失败（400/401），已将 {} 条凭据标记为 valid=False", count)
+            logger.warning(
+                "书源 {} 凭据校验失败，已将 {} 条凭据标记为 valid=False",
+                source,
+                count,
+            )
         return count
 
     def reload_source(self, uow: SqlUnitOfWork, source: str) -> SourceRuntimeConfig:
         """Reload committed DB state for *source*, update cache, and call ``plugin.on_reload``."""
         plugin = self._require_plugin(source)
-        with _RELOAD_LOCK:
+        with self._reload_lock:
             with uow.begin(read_only=True):
                 repo = SQLAlchemySourceRepository(uow.session)
                 runtime = self._build_runtime(plugin, repo.get_config(source))
@@ -512,42 +585,10 @@ class SourceService:
         if not cleaned_name:
             raise ValidationError("凭据名称不能为空")
 
-        raw_secret = dict(secret or {})
-        cleaned_secret: dict[str, Any] = {}
-        for field in kind_spec.secret_fields:
-            val = raw_secret.get(field.key)
-            if field.field_type == "boolean":
-                if val is None:
-                    if field.required:
-                        raise ValidationError(f"{field.label}不能为空")
-                    if field.default is not None:
-                        cleaned_secret[field.key] = bool(field.default)
-                else:
-                    cleaned_secret[field.key] = _coerce_cred_bool(field.label, val)
-                continue
-
-            if val is None:
-                if field.required:
-                    raise ValidationError(f"{field.label}不能为空")
-                if field.default is not None:
-                    cleaned_secret[field.key] = str(field.default)
-                continue
-            if not isinstance(val, str):
-                raise ValidationError(f"{field.label}必须是字符串")
-            stripped = val.strip()
-            if not stripped:
-                if field.required:
-                    raise ValidationError(f"{field.label}不能为空")
-                continue
-            cleaned_secret[field.key] = stripped
+        cleaned_secret = _validate_secret_fields(kind_spec, dict(secret or {}), partial=False)
 
         normalized_meta = _normalize_meta(kind_spec, meta)
-        wanted_unique_flags = [
-            flag for flag in kind_spec.unique_meta_flags if bool(normalized_meta.get(flag))
-        ]
-        insert_meta = dict(normalized_meta)
-        for flag in wanted_unique_flags:
-            insert_meta[flag] = False
+        insert_meta, wanted_unique_flags = _stage_unique_meta_flags(kind_spec, normalized_meta)
 
         def _write(tx: SqlUnitOfWork) -> dict[str, Any]:
             repo = SQLAlchemySourceRepository(tx.session)
@@ -559,8 +600,8 @@ class SourceService:
                 valid=valid,
                 meta=insert_meta,
             )
-            for flag in wanted_unique_flags:
-                repo.set_unique_meta_flag(source, int(created.id), flag, True)
+            for flag, desired in wanted_unique_flags:
+                repo.set_unique_meta_flag(source, int(created.id), flag, desired)
             return self._credential_to_masked_dict(created, kind_spec)
 
         result = run_write_transaction_sync(uow, _write)
@@ -598,37 +639,24 @@ class SourceService:
 
             next_secret: dict[str, Any] | None = None
             if secret is not None:
-                next_secret = dict(cred.secret or {})
-                for field in kind_spec.secret_fields:
-                    if field.key not in secret:
-                        continue
-                    val = secret[field.key]
-                    if val is None or val == "":
-                        continue
-                    if isinstance(val, str) and val.startswith("****"):
-                        continue
-                    if field.field_type == "boolean":
-                        next_secret[field.key] = _coerce_cred_bool(field.label, val)
-                    else:
-                        if not isinstance(val, str):
-                            raise ValidationError(f"{field.label}必须是字符串")
-                        if not val.strip():
-                            raise ValidationError("凭据密钥不能为空")
-                        next_secret[field.key] = val.strip()
+                next_secret = _validate_secret_fields(
+                    kind_spec,
+                    secret,
+                    partial=True,
+                    existing_secret=dict(cred.secret or {}),
+                )
 
             next_meta: dict[str, Any] | None = None
             flags_to_apply: list[tuple[str, bool]] = []
             if meta is not None:
                 existing_meta = dict(cred.meta or {})
                 normalized_meta = _normalize_meta(kind_spec, meta, existing=existing_meta)
-                next_meta = dict(normalized_meta)
-                for flag in kind_spec.unique_meta_flags:
-                    if flag in meta and meta[flag] is not None:
-                        desired = bool(normalized_meta.get(flag))
-                        flags_to_apply.append((flag, desired))
-                        if desired:
-                            # Keep existing value until set_unique_meta_flag clears siblings first.
-                            next_meta[flag] = bool(existing_meta.get(flag, False))
+                next_meta, flags_to_apply = _stage_unique_meta_flags(
+                    kind_spec,
+                    normalized_meta,
+                    raw_meta=meta,
+                    existing_meta=existing_meta,
+                )
 
             updated = repo.update_credential(
                 cred_id,

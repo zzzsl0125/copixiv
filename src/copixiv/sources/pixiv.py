@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 
 from copixiv.core.draft import safe_get
+from copixiv.core.exceptions import ValidationError
 from copixiv.core.models import SOURCE_PIXIV
 from copixiv.core.sources import (
     CredentialFieldSpec,
@@ -111,13 +112,14 @@ class PixivSourcePlugin(BaseSourcePlugin):
             ),
             editable_fields=("series_index", "tags", "create_time"),
             allow_proxy_config=True,
+            strict_image_epub=True,
             shelf=SourceShelfDef(
                 section_id="source_pixiv",
                 label="Pixiv",
                 source=SOURCE_PIXIV,
                 min_like=0,
                 min_text=0,
-                order_by="id",
+                order_by="create_time",
                 order_direction="DESC",
                 icon="pixiv",
                 intake_action="ref_fetch",
@@ -156,10 +158,92 @@ class PixivSourcePlugin(BaseSourcePlugin):
             ),
         )
 
+    @classmethod
+    def create_default(
+        cls,
+        *,
+        http_manager: SourceHttpManager,
+        default_min_interval: float = 2.0,
+        default_cooling_duration: float = 120.0,
+        default_max_concurrency: int = 5,
+        default_task_timeout: int = 1800,
+    ) -> PixivSourcePlugin:
+        """Construct a :class:`PixivSourcePlugin` owning its own pool and client."""
+        account_pool = AccountPool(
+            http_client=http_manager.get_client(SOURCE_PIXIV),
+            http_client_borrower=lambda: http_manager.borrow(SOURCE_PIXIV),
+        )
+        client = PixivClient(account_pool=account_pool)
+        return cls(
+            http_manager=http_manager,
+            account_pool=account_pool,
+            client=client,
+            default_min_interval=default_min_interval,
+            default_cooling_duration=default_cooling_duration,
+            default_max_concurrency=default_max_concurrency,
+            default_task_timeout=default_task_timeout,
+        )
+
+    @property
+    def client(self) -> PixivClient | None:
+        """Return the bound :class:`PixivClient`, if configured."""
+        return self._client
+
+    @property
+    def account_pool(self) -> AccountPool | None:
+        """Return the bound :class:`AccountPool`, if configured."""
+        return self._account_pool
+
     @property
     def has_client(self) -> bool:
         """Return whether this plugin instance is bound to a live ``PixivClient``."""
         return self._client is not None
+
+    def set_client(self, client: PixivClient | None) -> None:
+        """Bind or replace the active :class:`PixivClient` (used by tests and wiring)."""
+        self._client = client
+
+    def require_client(self) -> PixivClient:
+        """Return the bound :class:`PixivClient`, raising :class:`ValidationError` if absent."""
+        if self._client is None:
+            raise ValidationError("Pixiv 客户端未配置")
+        return self._client
+
+    async def lookup_author(self, source_key: str) -> str | None:
+        """Fetch an author's display name from Pixiv by external UID."""
+        try:
+            uid = int(source_key)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"无效的 Pixiv 作者 UID: {source_key!r}") from exc
+        if uid <= 0:
+            raise ValidationError(f"无效的 Pixiv 作者 UID: {source_key!r}")
+        client = self.require_client()
+        detail = await client.user_detail(uid)
+        user = safe_get(detail, "user") if detail else None
+        raw_name = safe_get(user, "name") if user else None
+        return raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+
+    async def lookup_series(self, source_key: str) -> tuple[str, str | None, str | None] | None:
+        """Fetch ``(title, author_source_key, author_name)`` from Pixiv by series ID."""
+        try:
+            sid = int(source_key)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"无效的 Pixiv 系列 ID: {source_key!r}") from exc
+        if sid <= 0:
+            raise ValidationError(f"无效的 Pixiv 系列 ID: {source_key!r}")
+        client = self.require_client()
+        resp = await client.novel_series(sid, fetch_all=False)
+        detail = safe_get(resp, "novel_series_detail") if resp else None
+        raw_title = safe_get(detail, "title") if detail else None
+        title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+        if not title:
+            return None
+        user = safe_get(detail, "user") if detail else None
+        raw_uid = safe_get(user, "id") if user else None
+        raw_uname = safe_get(user, "name") if user else None
+        author_key = str(raw_uid) if raw_uid is not None else None
+        author_name = raw_uname.strip() if isinstance(raw_uname, str) and raw_uname.strip() else None
+        return title, author_key, author_name
 
     def default_config(self) -> dict[str, Any]:
         return PixivConfig(
@@ -416,4 +500,22 @@ class PixivSourcePlugin(BaseSourcePlugin):
                 await owned_client.aclose()
 
 
-__all__ = ["PixivSourcePlugin"]
+def resolve_pixiv_client(
+    source_registry: Any | None,
+    source_service: Any | None = None,
+) -> PixivClient | None:
+    """Extract the live :class:`PixivClient` owned by the registered Pixiv plugin."""
+    registry = (
+        source_service.registry
+        if source_service is not None and getattr(source_service, "registry", None) is not None
+        else source_registry
+    )
+    if registry is None:
+        return None
+    plugin = registry.get(SOURCE_PIXIV)
+    if isinstance(plugin, PixivSourcePlugin):
+        return plugin.client
+    return None
+
+
+__all__ = ["PixivSourcePlugin", "resolve_pixiv_client"]

@@ -285,7 +285,7 @@ class SourceShelfDef(BaseModel):
     source: str
     min_like: int = 0
     min_text: int = 0
-    order_by: str = "id"
+    order_by: str = "create_time"
     order_direction: str = "DESC"
     icon: str = "book"
     intake_action: IntakeAction = "none"
@@ -307,6 +307,7 @@ class SourceManifest(BaseModel):
     credential_kinds: tuple[CredentialKindSpec, ...] = ()
     shelf: SourceShelfDef | None = None
     allow_proxy_config: bool = True
+    strict_image_epub: bool = False
     enabled_by_default: bool = True
 
     def has_capability(self, cap: SourceCapability) -> bool:
@@ -373,6 +374,11 @@ class SourceTestResult(BaseModel):
     account_summary: str | None = None
 
 
+def local_name_key(name: str) -> str:
+    """Canonical case-insensitive ``source_key`` for local authors and series."""
+    return f"name:{name.strip().lower()}"
+
+
 class ParsedSourceRef(BaseModel):
     """Normalized book/chapter reference extracted by ``SourcePlugin.parse_ref``."""
 
@@ -383,6 +389,13 @@ class ParsedSourceRef(BaseModel):
     series_key: str
     chapter_key: str | None = None
     normalized_ref: str = ""
+
+    @property
+    def source_key(self) -> str:
+        """Canonical DB/index ``source_key`` matching ingested novels and series."""
+        if self.kind == "chapter" and self.chapter_key:
+            return f"{self.series_key}/{self.chapter_key}" if self.series_key else self.chapter_key
+        return self.series_key
 
 
 class ExternalAuthor(BaseModel):
@@ -583,6 +596,7 @@ __all__ = [
     "SourceShelfDef",
     "SourceTestResult",
     "default_fold_series_for",
+    "local_name_key",
     "make_fallback_manifest",
     "normalize_proxy_url",
     "resolve_fold_series",

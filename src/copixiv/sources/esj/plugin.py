@@ -37,7 +37,6 @@ from copixiv.sources.esj.parser import (
     ESJ_PLACEHOLDER_AUTHORS,
     EsjBookCard,
     EsjBookListPage,
-    build_esj_author_key,
     parse_book_list,
     parse_book_outline,
     parse_chapter,
@@ -92,7 +91,7 @@ class EsjSourcePlugin(BaseSourcePlugin):
                 source=SOURCE_ESJ,
                 min_like=0,
                 min_text=0,
-                order_by="id",
+                order_by="create_time",
                 order_direction="DESC",
                 icon="book-marked",
                 intake_action="ref_fetch",
@@ -360,25 +359,8 @@ class EsjSourcePlugin(BaseSourcePlugin):
                 series_index = entry.series_index
                 break
 
-        poster_uid: str | None = None
-        if chapter.author and chapter.author.source_key.startswith("uid:"):
-            poster_uid = chapter.author.source_key.removeprefix("uid:") or None
-
-        is_original = bool(outline.extra.get("is_original", False))
-        extra_author = outline.extra.get("author_name")
-        detail_author = (
-            extra_author.strip()
-            if isinstance(extra_author, str) and extra_author.strip()
-            else (outline.author.name if outline.author and outline.author.name else None)
-            or (chapter.author.name if chapter.author and chapter.author.name else None)
-            or "佚名"
-        )
-        author_key = build_esj_author_key(
-            detail_author,
-            uid=poster_uid,
-            is_original=is_original,
-        )
-        author = ExternalAuthor(source_key=author_key, name=detail_author)
+        author_key, author_name = self.resolve_author_attribution(outline, chapter)
+        author = ExternalAuthor(source_key=author_key, name=author_name)
 
         return chapter.model_copy(
             update={

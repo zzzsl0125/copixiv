@@ -29,6 +29,7 @@ class SeriesExportEntry:
     spec: SeriesBookSpec
     id: int
     title: str
+    source: str
     author_id: int | None = None
     author_name: str | None = None
     like: int = 0
@@ -36,7 +37,6 @@ class SeriesExportEntry:
     text: int = 0
     create_time: datetime | None = None
     has_epub: bool = False
-    source: str = "pixiv"
     # Intentionally cleared for NovelNamingTemplate so default templates yield
     # ``{author_name}/{title}_{id}.ext`` rather than nested ``{series}/{title}``.
     series_name: str | None = field(default=None, init=False)

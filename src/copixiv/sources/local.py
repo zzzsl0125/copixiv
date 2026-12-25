@@ -210,7 +210,7 @@ class LocalSourcePlugin(BaseSourcePlugin):
             source=SOURCE_LOCAL,
             min_like=0,
             min_text=0,
-            order_by="id",
+            order_by="create_time",
             order_direction="DESC",
             icon="hard-drive",
             intake_action="file_upload",

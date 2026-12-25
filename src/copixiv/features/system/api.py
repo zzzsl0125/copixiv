@@ -87,7 +87,7 @@ class SystemConfigResponse(BaseModel):
     default_min_text: int = DEFAULT_BROWSE_MIN_TEXT
     like_filter_tiers: list[LikeFilterTierSchema] = Field(default_factory=_default_like_filter_tiers)
     text_filter_tiers: list[int] = Field(default_factory=_default_text_filter_tiers)
-    default_order_by: Literal["random", "like", "id"] = DEFAULT_BROWSE_ORDER_BY
+    default_order_by: Literal["random", "like", "create_time"] = DEFAULT_BROWSE_ORDER_BY
     default_page_size: int = DEFAULT_BROWSE_PAGE_SIZE
     search_history_limit: int = DEFAULT_SEARCH_HISTORY_LIMIT
     failed_max_retries: int = DEFAULT_FAILED_MAX_RETRIES
@@ -112,7 +112,7 @@ class SystemConfigUpdate(BaseModel):
     default_min_text: int | None = None
     like_filter_tiers: list[LikeFilterTierSchema] | None = None
     text_filter_tiers: list[int] | None = None
-    default_order_by: Literal["random", "like", "id"] | None = None
+    default_order_by: Literal["random", "like", "create_time"] | None = None
     default_page_size: int | None = None
     search_history_limit: int | None = None
     failed_max_retries: int | None = None

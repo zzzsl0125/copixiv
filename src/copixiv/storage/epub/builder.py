@@ -7,7 +7,7 @@ import io
 import re
 import threading
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -90,7 +90,6 @@ class SeriesChapterSource:
     series_index: int | None
     text_path: Path
     epub_path: Path | None = None
-    has_epub: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,10 +108,11 @@ def _xml_text(text: str) -> str:
     return html.escape(_INVALID_XML_CHARS_RE.sub("", text), quote=True)
 
 
-def _compress_image_bytes(raw_bytes: bytes, quality: int = 75) -> bytes:
+def _compress_image_to_jpeg(source: Path | bytes, quality: int = 75) -> bytes:
     from PIL import Image
 
-    with Image.open(io.BytesIO(raw_bytes)) as opened:
+    opened_source: Path | io.BytesIO = io.BytesIO(source) if isinstance(source, bytes) else source
+    with Image.open(opened_source) as opened:
         img: Image.Image = opened
         if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
             rgba = img.convert("RGBA")
@@ -124,24 +124,6 @@ def _compress_image_bytes(raw_bytes: bytes, quality: int = 75) -> bytes:
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=quality, optimize=True)
         return buf.getvalue()
-
-
-def _compress_image_file(image_path: Path, quality: int = 75) -> tuple[bytes, str, str]:
-    from PIL import Image
-
-    with Image.open(image_path) as opened:
-        img: Image.Image = opened
-        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-            rgba = img.convert("RGBA")
-            background = Image.new("RGB", rgba.size, (255, 255, 255))
-            background.paste(rgba, mask=rgba.getchannel("A"))
-            img = background
-        elif img.mode != "RGB":
-            img = img.convert("RGB")
-
-        buffer = io.BytesIO()
-        img.save(buffer, format="JPEG", quality=quality, optimize=True)
-        return buffer.getvalue(), "image/jpeg", ".jpg"
 
 
 def _build_cover_xhtml() -> bytes:
@@ -184,6 +166,15 @@ def _build_chapter_xhtml(heading: str, processed_body: str, *, author_name: str 
         "</html>\n"
     )
     return xhtml.encode("utf-8")
+
+
+def _render_illust_img_html(href: str, alt: str) -> str:
+    """Render an embedded illustration ``<img>`` container with XML-escaped attributes."""
+    return (
+        '<div class="illust-container">'
+        f'<img src="{_xml_text(href)}" alt="{_xml_text(alt)}" class="illust" />'
+        "</div>"
+    )
 
 
 def _missing_image_note(img_id: str) -> str:
@@ -475,16 +466,11 @@ class EpubBuilder:
             return EpubBuildResult(ok=False)
 
     @staticmethod
-    def _compress_image(image_path: Path, quality: int = 75) -> tuple[bytes, str, str]:
-        return _compress_image_file(image_path, quality)
-
-    @staticmethod
     def _prepare_cover(cover_path: Path | None, quality: int = 75) -> bytes | None:
         if not cover_path or not cover_path.exists():
             return None
         try:
-            data, _media_type, _ext = _compress_image_file(cover_path, quality)
-            return data
+            return _compress_image_to_jpeg(cover_path, quality)
         except Exception:
             logger.exception(f"Failed to set cover: {cover_path}")
             return None
@@ -503,23 +489,13 @@ class EpubBuilder:
         def _replace(match: re.Match[str]) -> str:
             nonlocal missing_count
             img_id = match.group(2)
+            href = f"images/{img_id}.jpg"
             if img_id in embedded:
-                return (
-                    '<div class="illust-container">'
-                    f'<img src="images/{img_id}.jpg" alt="Image {img_id}"'
-                    ' class="illust" />'
-                    "</div>"
-                )
+                return _render_illust_img_html(href, f"Image {img_id}")
             if (img_path := image_map.get(img_id)) and img_path.exists():
                 try:
-                    data, _media, _ext = _compress_image_file(img_path, quality)
-                    embedded[img_id] = data
-                    return (
-                        '<div class="illust-container">'
-                        f'<img src="images/{img_id}.jpg" alt="Image {img_id}"'
-                        ' class="illust" />'
-                        "</div>"
-                    )
+                    embedded[img_id] = _compress_image_to_jpeg(img_path, quality)
+                    return _render_illust_img_html(href, f"Image {img_id}")
                 except Exception:
                     logger.exception(f"Failed to process image {img_path.name}")
             missing_count += 1
@@ -550,6 +526,37 @@ def _resolve_chapter_text_path(path: Path, download_root: Path | None) -> Path |
     return path if path.is_file() else None
 
 
+def _iter_readable_chapters(
+    spec: SeriesBookSpec,
+    download_root: Path | None,
+    cancel_event: threading.Event | None,
+    *,
+    label: str,
+) -> Iterator[tuple[SeriesChapterSource, Path, str]]:
+    """Yield ``(chapter, txt_file, body)`` for non-empty readable chapters in *spec*."""
+    resolved_root = download_root.resolve() if download_root is not None else None
+    for chapter in spec.chapters:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError(f"Series {label} build cancelled")
+        txt_file = _resolve_chapter_text_path(chapter.text_path, resolved_root)
+        if txt_file is None:
+            logger.warning(
+                "合并 {} 跳过缺失章节: series={} novel={}",
+                label,
+                spec.series_id,
+                chapter.novel_id,
+            )
+            continue
+        try:
+            body = txt_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            logger.warning("合并 {} 读取章节失败: series={} path={}", label, spec.series_id, txt_file)
+            continue
+        if not body.strip():
+            continue
+        yield chapter, txt_file, body
+
+
 def write_series_txt(
     spec: SeriesBookSpec,
     output_path: Path,
@@ -558,25 +565,15 @@ def write_series_txt(
     cancel_event: threading.Event | None = None,
 ) -> int:
     """Synthesize a merged UTF-8 ``.txt`` file for all available chapters in *spec*."""
-    resolved_root = download_root.resolve() if download_root is not None else None
     sections: list[str] = []
     included = 0
 
-    for chapter in spec.chapters:
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("Series TXT build cancelled")
-        txt_file = _resolve_chapter_text_path(chapter.text_path, resolved_root)
-        if txt_file is None:
-            logger.warning("合并 TXT 跳过缺失章节: series={} novel={}", spec.series_id, chapter.novel_id)
-            continue
-        try:
-            body = txt_file.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            logger.warning("合并 TXT 读取章节失败: series={} path={}", spec.series_id, txt_file)
-            continue
-        if not body.strip():
-            continue
-
+    for chapter, _txt_file, body in _iter_readable_chapters(
+        spec,
+        download_root,
+        cancel_event,
+        label="TXT",
+    ):
         included += 1
         heading = format_chapter_heading(chapter.title, chapter.series_index, included)
         sections.append(f"{heading}\n\n{body.strip()}")
@@ -617,14 +614,14 @@ def _extract_epub_assets(
                 stem = Path(normalized).stem
                 if want_cover and cover_bytes is None and stem.lower() == "cover":
                     raw = zf.read(info.filename)
-                    cover_bytes = raw if ext in (".jpg", ".jpeg") else _compress_image_bytes(raw, quality)
+                    cover_bytes = raw if ext in (".jpg", ".jpeg") else _compress_image_to_jpeg(raw, quality)
                     continue
 
                 if "/images/" in f"/{lower}":
                     raw = zf.read(info.filename)
                     images_by_id.setdefault(
                         stem,
-                        raw if ext in (".jpg", ".jpeg") else _compress_image_bytes(raw, quality),
+                        raw if ext in (".jpg", ".jpeg") else _compress_image_to_jpeg(raw, quality),
                     )
     except Exception:
         logger.debug("读取单章 EPUB 内嵌图片失败: {}", epub_path)
@@ -648,19 +645,11 @@ def _render_series_chapter_content(
         href = f"images/{key}.jpg"
 
         if key in embedded:
-            return (
-                '<div class="illust-container">'
-                f'<img src="{href}" alt="Image {_xml_text(img_id)}" class="illust" />'
-                "</div>"
-            )
+            return _render_illust_img_html(href, f"Image {img_id}")
 
         if img_id in epub_images:
             embedded[key] = epub_images[img_id]
-            return (
-                '<div class="illust-container">'
-                f'<img src="{href}" alt="Image {_xml_text(img_id)}" class="illust" />'
-                "</div>"
-            )
+            return _render_illust_img_html(href, f"Image {img_id}")
 
         return _missing_image_note(img_id)
 
@@ -691,21 +680,12 @@ def write_series_epub(
             author_name=author_name,
         ) as writer,
     ):
-        for chapter in spec.chapters:
-            if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("Series EPUB build cancelled")
-            txt_file = _resolve_chapter_text_path(chapter.text_path, resolved_root)
-            if txt_file is None:
-                logger.warning("合并 EPUB 跳过缺失章节: series={} novel={}", spec.series_id, chapter.novel_id)
-                continue
-            try:
-                body = txt_file.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                logger.warning("合并 EPUB 读取章节失败: series={} path={}", spec.series_id, txt_file)
-                continue
-            if not body.strip():
-                continue
-
+        for chapter, txt_file, body in _iter_readable_chapters(
+            spec,
+            download_root,
+            cancel_event,
+            label="EPUB",
+        ):
             sibling_epub = chapter.epub_path
             if sibling_epub is None:
                 candidate_epub = formats.sibling_path(txt_file, formats.EPUB)

@@ -1,31 +1,19 @@
-"""EPUB file/body state predicates — the single owner of "what is true".
+"""EPUB file/body state predicates — the single owner of file-level facts.
 
-This module answers **facts about a file or a body**, never transitions:
+This module exposes two pure checks:
 
-* :func:`is_readable_container` — the path opens as a zip at all (weakest);
-* :func:`has_raw_markers` — a built EPUB still carries unresolved
-  ``[uploadedimage:…]`` / ``[pixivimage:…]`` text in its XHTML;
-* :func:`has_embedded_images` — a built EPUB embedded at least one
-  illustration under ``images/``;
-* :func:`is_complete` — the produced EPUB is actually finished
-  (:func:`has_embedded_images` and not :func:`has_raw_markers`).
+* :func:`inspect_epub` — open a candidate EPUB once and return
+  ``(is_readable, is_complete)``, where ``is_complete`` requires at least one
+  real file entry under ``images/`` and no unresolved image markers in XHTML;
+* :func:`needs_epub` — decide whether a novel body warrants an EPUB
+  (``True`` / ``False``), or ``None`` when the body is unavailable.
 
-Why one module: before this, four call sites each re-decided these facts with
-their own regex or zip walk — ``builder.is_valid_epub``,
-``image_downloader._epub_has_raw_marker``, ``maintenance._epub_is_complete``
-and ``core.services.has_image_placeholders`` (three copies of the marker
-regex).  Any fix to one silently left the other three disagreeing, which is
-how a marker-bearing EPUB could be *done* for the downloader and *pending*
-for the reconciler.
+Marker syntax is delegated to :mod:`copixiv.core.text`:
+:func:`copixiv.core.text.has_image_placeholders` for text and
+:func:`copixiv.core.text.has_image_placeholders_bytes` for raw XHTML bytes.
 
-The marker pattern itself is **not** duplicated here: text is delegated to
-:func:`copixiv.core.services.has_image_placeholders` (the only owner of the
-syntax), and bytes to :func:`copixiv.core.services.has_image_placeholders_bytes`
-so the 238 k-row sweep never decodes a novel just to look for a marker.
-
-The ``has_epub`` *state machine* (``NO`` / ``PENDING`` / ``DONE`` /
-``NO_IMAGES``) stays in :mod:`copixiv.tasks.maintenance` — it is a product
-decision (when is a book finished for the reader), not a file fact.
+Persisted ``(has_epub, file_missing)`` state transitions belong to the
+maintenance/reconciler layer rather than this module.
 """
 
 from __future__ import annotations
@@ -81,7 +69,7 @@ def _archive_has_raw_markers(archive: zipfile.ZipFile) -> bool:
     """Scan *archive*'s XHTML members for an unresolved marker.
 
     Read/decompression errors (CRC mismatch, truncated stream, missing member)
-    propagate so callers like :func:`is_complete` treat a damaged archive as
+    propagate so callers like :func:`inspect_epub` treat a damaged archive as
     incomplete rather than clean.
     """
     for name in archive.namelist():

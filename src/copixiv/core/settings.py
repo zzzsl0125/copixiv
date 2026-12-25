@@ -33,7 +33,7 @@ DEFAULT_TASK_TIMEOUT_SETTING_KEY = "default_task_timeout_sec"
 
 DEFAULT_BROWSE_MIN_LIKE = 500
 DEFAULT_BROWSE_MIN_TEXT = 3000
-DEFAULT_BROWSE_ORDER_BY: Literal["random", "like", "id"] = "random"
+DEFAULT_BROWSE_ORDER_BY: Literal["random", "like", "create_time"] = "random"
 DEFAULT_BROWSE_PAGE_SIZE = 30
 DEFAULT_EXPORT_FORMAT: Literal["txt", "prefer_epub"] = "txt"
 DEFAULT_EXPORT_RETENTION_HOURS = 24
@@ -58,7 +58,7 @@ AUTHOR_COOLDOWN_HOURS_MIN = 0
 AUTHOR_COOLDOWN_HOURS_MAX = 168
 DEFAULT_TASK_TIMEOUT_MIN = 0
 DEFAULT_TASK_TIMEOUT_MAX = 86_400
-ALLOWED_BROWSE_ORDER_BY: frozenset[str] = frozenset({"random", "like", "id"})
+ALLOWED_BROWSE_ORDER_BY: frozenset[str] = frozenset({"random", "like", "create_time"})
 ALLOWED_EXPORT_FORMATS: frozenset[str] = frozenset({"txt", "prefer_epub"})
 
 
@@ -249,12 +249,12 @@ def validate_browse_min_text(value: int) -> int:
     return validate_int_setting("default_min_text", value)
 
 
-def validate_browse_order_by(value: str) -> Literal["random", "like", "id"]:
+def validate_browse_order_by(value: str) -> Literal["random", "like", "create_time"]:
     """Validate default ordering axis for discovery browsing."""
     cleaned = value.strip() if isinstance(value, str) else ""
     if cleaned not in ALLOWED_BROWSE_ORDER_BY:
-        raise ValidationError("默认排序方式仅支持 random / like / id")
-    return cast(Literal["random", "like", "id"], cleaned)
+        raise ValidationError("默认排序方式仅支持 random / like / create_time")
+    return cast(Literal["random", "like", "create_time"], cleaned)
 
 
 def validate_browse_page_size(value: int) -> int:

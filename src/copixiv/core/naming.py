@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from copixiv.core.models import SOURCE_PIXIV, UNKNOWN_AUTHOR
+from copixiv.core.models import UNKNOWN_AUTHOR
 
 _JST = ZoneInfo("Asia/Tokyo")
 
@@ -118,7 +118,9 @@ def build_path(
     """
     id_int = int(novel_id)
     normalized_source = source.strip() if source is not None else ""
-    effective_source = source_subdir(normalized_source) if normalized_source else SOURCE_PIXIV
+    if not normalized_source:
+        raise ValueError("build_path requires a non-empty source")
+    effective_source = source_subdir(normalized_source)
 
     index_prefix = (
         f"{series_index:04d}_"
