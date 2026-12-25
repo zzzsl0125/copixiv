@@ -126,7 +126,7 @@ def _build_cases(probe: dict[str, Any]) -> list[BenchCase]:
             summary=_novel_summary,
         ),
         BenchCase(
-            name="Hot track: abs_id DESC min_like=500 min_text=3000",
+            name="Hot track: id DESC min_like=500 min_text=3000",
             run=lambda nr, _tr: nr.get_novels(
                 QuerySpec(order_by="id", min_like=500, min_text=3000, per_page=30)
             ),

@@ -39,7 +39,7 @@ dev = [
     "import-linter>=2.1",
     "maturin>=1.7",
 ]
-# 本地自托管 PostgreSQL 二进制（scripts/pg_dev.py 与 copixiv-pg.service）。
+# 本地自托管 PostgreSQL 二进制（仅用于 scripts/pg_dev.py 与本地开发/测试）。
 local-pg = [
     "pgserver>=0.1.4",
 ]

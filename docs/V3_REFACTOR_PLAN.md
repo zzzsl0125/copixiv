@@ -1,7 +1,6 @@
-# Copixiv v3 架构重构蓝图（最终敲定版 · 新会话交接文档）
+# Copixiv v3 架构重构蓝图（已归档 · 实施已完成）
 
-> 本文档是 **Copixiv v3 重构** 的唯一权威交接规范，已包含全项目审计结果、存量数据基线、12 项最终拍板的架构决策、5 阶段自底向上实施路线、离线割接与回滚 Runbook。
-> **新会话请直接从分支 `refactor/v3-clean` 的「实施路线 Step 1」开始执行，无需回溯历史对话。**
+> **状态：已完成并归档。** 本文档保留 v3 架构重构决策与离线割接 Runbook 作为历史参考；当前代码已进入 v3 主干并持续演进（例如迁移链已推进至 `0013_drop_pixiv_source_defaults`，`novel.ingested_at` 已在 `0012` 移除，`ConnectionTestBanner.vue` 已删除），请以当前源码、`README.md` 与 `docs/MODULARITY.md` 为准。
 
 ---
 

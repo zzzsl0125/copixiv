@@ -1,4 +1,6 @@
-# copixiv PostgreSQL 迁移后性能核查报告（搜索 / 翻页 / 冷启动）
+# copixiv PostgreSQL 迁移后性能核查报告（历史归档 · v2 SQLite → PG 基线）
+
+> **状态：历史归档（2026-09-05，pre-v3）。** 文中引用的 `scripts/bench_pg_query_performance.py`、`.spike/pgdata`、`novel_search`/`tag` 表、`ix_novel_like_id` 与 `_warm_database` 均已在后续演进中移除或被 `copixiv_rs` 进程内引擎取代；`docs/perf/evidence/*.txt` 保留作为历史证据。
 
 - **日期**：2026-09-05（实测）
 - **范围**：SQLite → PostgreSQL 迁移完成后，对「小说列表 / 搜索 / 计数 / 翻页 / 冷启动」做系统性实测，并与迁移前基线对比。

@@ -9,7 +9,7 @@
 | 后端 | Python 3.12+，FastAPI + SQLAlchemy 2.0 + Pydantic v2 + Alembic + `httpx` + Loguru |
 | 检索引擎 | Rust 进程内引擎 (`crates/copixiv_rs`，PyO3 + `DocKey::Novel/Series` + `lasso` + `roaring` + `memchr` + `rayon` + `parking_lot`) |
 | 前端 | Vue 3 + Vite + TypeScript + Tailwind CSS v4 + `@tanstack/vue-query` + `@tanstack/vue-virtual` + `reka-ui` |
-| 数据库 | 系统原生 PostgreSQL 16（纯正数 `IDENTITY` 主键、`UNIQUE(source, source_key)`、Alembic 迁移链 `0001..0012_drop_novel_ingested_at`） |
+| 数据库 | 系统原生 PostgreSQL 16（纯正数 `IDENTITY` 主键、`UNIQUE(source, source_key)`、Alembic 迁移链 `0001..0013_drop_pixiv_source_defaults`） |
 | 磁盘与导出 | 统一运行目录 `COPIXIV_DATA_DIR`（默认 `./runtime/{download,backups,exports,log}`）+ 唯一流式 EPUB3 构建器 |
 | 安全模型 | Localhost + EasyTier 网段白名单（`allowed_cidrs`）+ `HostValidationMiddleware` + `Origin`/`Sec-Fetch-Site` CSRF 防护 + `esj.base_url` SSRF 校验 |
 
@@ -39,7 +39,7 @@ PYO3_PYTHON=.venv/bin/python .venv/bin/maturin develop --release --manifest-path
 cd frontend && npm install && npm run build && cd ..
 
 # 启动服务（默认监听 127.0.0.1:9000，内置 /healthz 健康检查）
-.venv/bin/python -u main.py
+.venv/bin/copixiv
 ```
 
 ### 4. Systemd 部署（系统原生 PG16）
@@ -58,9 +58,9 @@ sudo systemctl enable --now postgresql.service copixiv.service
 
 ```bash
 # 先干跑审查迁移计划
-.venv/bin/python scripts/migrate_to_v3.py --database-url "$V3_DB_URL" --src-download ./download --data-dir ./runtime --dry-run
+.venv/bin/python scripts/migrate_to_v3.py --database-url "$V3_DB_URL" --old-download-dir ./download --data-dir ./runtime --dry-run
 # 确认无误后正式迁移
-.venv/bin/python scripts/migrate_to_v3.py --database-url "$V3_DB_URL" --src-download ./download --data-dir ./runtime
+.venv/bin/python scripts/migrate_to_v3.py --database-url "$V3_DB_URL" --old-download-dir ./download --data-dir ./runtime --apply
 ```
 
 ---

@@ -6,11 +6,11 @@
 #        cd /path/to/copixiv/frontend && npm run build
 #        cd /path/to/copixiv && PYO3_PYTHON=.venv/bin/python .venv/bin/maturin develop --release --manifest-path crates/copixiv_rs/Cargo.toml
 #   3) 可选创建环境配置文件 /etc/copixiv/env 覆盖参数：
-#        COPIXIV_DATABASE_URL=postgresql+psycopg2://copixiv@127.0.0.1:5432/copixiv
+#        COPIXIV_DATABASE_URL=postgresql+psycopg2://postgres@127.0.0.1:5432/copixiv  # 生产 PG16 为 5432；本地开发 pg_dev 为 5433
 #        COPIXIV_DATA_DIR=/path/to/copixiv/runtime
 #        COPIXIV_SERVER__BIND_HOST=127.0.0.1
 #        COPIXIV_SERVER__PORT=9000
-#        COPIXIV_PG_HOST=127.0.0.1
+#        COPIXIV_PG_HOST=127.0.0.1   # 需与 COPIXIV_DATABASE_URL / config.yaml 中的主机端口保持一致
 #        COPIXIV_PG_PORT=5432
 #   4) 根据部署路径调整下方 User / Group / WorkingDirectory / ExecStart 后安装：
 #        sudo cp deploy/copixiv.service /etc/systemd/system/
@@ -34,7 +34,7 @@ Environment=COPIXIV_PG_HOST=127.0.0.1
 Environment=COPIXIV_PG_PORT=5432
 EnvironmentFile=-/etc/copixiv/env
 ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do pg_isready -q -h "${COPIXIV_PG_HOST}" -p "${COPIXIV_PG_PORT}" && exit 0; sleep 1; done; echo "PostgreSQL not ready" >&2; exit 1'
-ExecStart=/home/invocation/project/copixiv/.venv/bin/python -u main.py
+ExecStart=/home/invocation/project/copixiv/.venv/bin/copixiv
 Restart=always
 RestartSec=5s
 TimeoutStopSec=30

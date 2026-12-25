@@ -6,12 +6,12 @@
 # 请在启动后通过 Web UI「其他设置」（/settings）与「书源管理」（/sources）热配置。
 #
 # 环境变量覆盖：使用 COPIXIV_ 前缀与 __ 嵌套分隔符，例如：
-#   COPIXIV_DATABASE_URL=postgresql+psycopg2://copixiv@127.0.0.1:5432/copixiv
+#   COPIXIV_DATABASE_URL=postgresql+psycopg2://postgres@127.0.0.1:5432/copixiv  # 生产系统 PG16（本地开发/pg_dev 默认 5433）
 #   COPIXIV_DATA_DIR=./runtime
 #   COPIXIV_SERVER__BIND_HOST=0.0.0.0
 #   COPIXIV_SERVER__PORT=9000
 
-# 系统原生 PostgreSQL 16 连接串（推荐生产使用系统 PG 5432；本地开发默认 5433）
+# 系统原生 PostgreSQL 16 连接串（生产系统 PG 默认 5432；本地开发 scripts/pg_dev.py 与 AppConfig 代码默认 5433）
 database_url: postgresql+psycopg2://postgres@127.0.0.1:5432/copixiv
 
 # 运行期数据根目录（自动管理 download/、backups/、exports/、log/ 四个子目录）
