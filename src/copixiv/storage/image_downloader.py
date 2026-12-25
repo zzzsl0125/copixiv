@@ -17,39 +17,38 @@ from tenacity import (
     wait_exponential,
 )
 
+from copixiv.core.time import parse_retry_after
 from copixiv.log import logger
 from copixiv.storage.atomic import write_atomic
 
 _PERMANENT_HTTP_STATUS = frozenset({400, 401, 403, 404, 410})
 _DEFAULT_MAX_IMAGE_BYTES = 50 * 1024 * 1024
+_MAX_RETRY_AFTER_SEC = 30.0
+_EXP_WAIT = wait_exponential(multiplier=0.5, min=0.25, max=4.0)
 
 
 class _TransientImageError(RuntimeError):
     """Retryable network, CDN 5xx/429, truncated body, or corrupt pixel error."""
 
+    def __init__(self, msg: str, *, retry_after: float | None = None) -> None:
+        self.retry_after = retry_after
+        super().__init__(msg)
+
 
 class _PermanentImageError(RuntimeError):
     """Non-retryable 4xx / size limit error."""
 
+    def __init__(self, msg: str, *, status_code: int | None = None) -> None:
+        self.status_code = status_code
+        super().__init__(msg)
 
-def _is_decodable_image_bytes(data: bytes) -> bool:
-    """True when PIL can open and verify *data* in memory."""
+
+def _is_decodable_image(source: Path | io.BytesIO) -> bool:
+    """True when PIL can open and verify *source* as an image."""
     from PIL import Image, UnidentifiedImageError
 
     try:
-        with Image.open(io.BytesIO(data)) as img:
-            img.verify()
-        return True
-    except (UnidentifiedImageError, OSError, ValueError):
-        return False
-
-
-def _is_decodable_image(path: Path) -> bool:
-    """True when PIL can open and verify *path* as an image."""
-    from PIL import Image, UnidentifiedImageError
-
-    try:
-        with Image.open(path) as img:
+        with Image.open(source) as img:
             img.verify()
         return True
     except (UnidentifiedImageError, OSError, ValueError):
@@ -58,12 +57,12 @@ def _is_decodable_image(path: Path) -> bool:
 
 def _write_and_verify_image(
     save_path: Path,
-    data: bytes,
+    data: bytearray,
     root: Path | None,
 ) -> None:
-    """Verify PIL decoding in memory, then write *data* atomically."""
-    if not _is_decodable_image_bytes(data):
-        head = data[:32]
+    """Verify PIL decoding in memory without copying, then write *data* atomically."""
+    if not _is_decodable_image(io.BytesIO(data)):
+        head = bytes(data[:32])
         raise _TransientImageError(f"Not a decodable image ({len(data)} bytes, head={head!r})")
     write_atomic(save_path, data, root=root)
 
@@ -137,7 +136,20 @@ class ImageDownloader:
                     timeout=self._timeout,
                 ) as resp:
                     if resp.status_code in _PERMANENT_HTTP_STATUS:
-                        raise _PermanentImageError(f"HTTP {resp.status_code} for {url}")
+                        raise _PermanentImageError(
+                            f"HTTP {resp.status_code} for {url}",
+                            status_code=resp.status_code,
+                        )
+                    if resp.status_code == 429:
+                        retry_after = parse_retry_after(
+                            resp.headers.get("retry-after"),
+                            default=0.0,
+                            max_wait=_MAX_RETRY_AFTER_SEC,
+                        )
+                        raise _TransientImageError(
+                            f"HTTP 429 for {url}",
+                            retry_after=retry_after if retry_after > 0 else None,
+                        )
                     if resp.status_code >= 400:
                         raise _TransientImageError(f"HTTP {resp.status_code} for {url}")
 
@@ -169,7 +181,14 @@ class ImageDownloader:
                     f"Incomplete download: expected {expected_size}, got {downloaded_size}"
                 )
 
-        await asyncio.to_thread(_write_and_verify_image, save_path, bytes(buf), root)
+        await asyncio.to_thread(_write_and_verify_image, save_path, buf, root)
+
+    @staticmethod
+    def _wait_seconds(retry_state: RetryCallState) -> float:
+        exc = retry_state.outcome.exception() if retry_state.outcome else None
+        if isinstance(exc, _TransientImageError) and exc.retry_after is not None:
+            return exc.retry_after
+        return _EXP_WAIT(retry_state)
 
     async def download_image(
         self,
@@ -201,7 +220,7 @@ class ImageDownloader:
             async for attempt in AsyncRetrying(
                 stop=stop_after_attempt(self._max_attempts),
                 retry=retry_if_exception_type(_TransientImageError),
-                wait=wait_exponential(multiplier=0.5, min=0.25, max=4.0),
+                wait=self._wait_seconds,
                 before_sleep=_log_retry,
                 sleep=asyncio.sleep,
                 reraise=True,
@@ -209,8 +228,14 @@ class ImageDownloader:
                 with attempt:
                     await self._download_once(url, save_path, merged_headers, root)
             return True
-        except (_PermanentImageError, _TransientImageError) as exc:
-            logger.debug(f"图片下载失败 {save_path.name}: {exc}")
+        except _PermanentImageError as exc:
+            if exc.status_code in (404, 410):
+                logger.debug(f"图片下载失败 {save_path.name}: {exc}")
+            else:
+                logger.warning(f"图片下载永久失败 {save_path.name}: {exc}")
+            return False
+        except _TransientImageError as exc:
+            logger.warning(f"图片下载重试耗尽 {save_path.name}: {exc}")
             return False
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"图片下载异常 {save_path.name}: {exc}")

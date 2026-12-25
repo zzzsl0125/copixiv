@@ -118,17 +118,36 @@ class SourceHttpManager:
         for client in clients:
             self._retired.append(client)
 
+    def _make_spec_locked(
+        self,
+        *,
+        proxy_mode: ProxyMode,
+        proxy_url: str | None,
+        strip_cookies: bool,
+        image_headers: Mapping[str, str] | None,
+        timeout: float | None,
+    ) -> _SourceHttpSpec:
+        effective_proxy = self._resolve_proxy_locked(proxy_mode, proxy_url)
+        effective_timeout = self._timeout if timeout is None else timeout
+        normalized_headers = tuple(sorted((str(k), str(v)) for k, v in (image_headers or {}).items()))
+        return _SourceHttpSpec(
+            proxy=effective_proxy,
+            strip_cookies=strip_cookies,
+            image_headers=normalized_headers,
+            timeout=effective_timeout,
+        )
+
     def _ensure_entry_locked(self, source: str) -> _SourceHttpEntry:
         entry = self._entries.get(source)
         if entry is None:
-            entry = self._build_entry_locked(
-                source,
+            spec = self._make_spec_locked(
                 proxy_mode="inherit",
                 proxy_url=None,
                 strip_cookies=False,
                 image_headers=None,
                 timeout=None,
             )
+            entry = self._build_entry_locked(spec)
             self._entries[source] = entry
         return entry
 
@@ -139,42 +158,24 @@ class SourceHttpManager:
             return normalize_proxy_url(proxy_url)
         return self._global_proxy_url
 
-    def _build_entry_locked(
-        self,
-        source: str,
-        *,
-        proxy_mode: ProxyMode,
-        proxy_url: str | None,
-        strip_cookies: bool,
-        image_headers: Mapping[str, str] | None,
-        timeout: float | None,
-    ) -> _SourceHttpEntry:
-        del source
-        effective_proxy = self._resolve_proxy_locked(proxy_mode, proxy_url)
-        effective_timeout = self._timeout if timeout is None else timeout
-        normalized_headers = tuple(sorted((str(k), str(v)) for k, v in (image_headers or {}).items()))
-        spec = _SourceHttpSpec(
-            proxy=effective_proxy,
-            strip_cookies=strip_cookies,
-            image_headers=normalized_headers,
-            timeout=effective_timeout,
-        )
+    def _build_entry_locked(self, spec: _SourceHttpSpec) -> _SourceHttpEntry:
         client = _build_async_client(
-            proxy=effective_proxy,
-            timeout=effective_timeout,
+            proxy=spec.proxy,
+            timeout=spec.timeout,
             limits=_DEFAULT_LIMITS,
-            strip_cookies=strip_cookies,
+            strip_cookies=spec.strip_cookies,
         )
         image_client = _build_async_client(
-            proxy=effective_proxy,
-            timeout=effective_timeout,
+            proxy=spec.proxy,
+            timeout=spec.timeout,
             limits=_IMAGE_LIMITS,
-            strip_cookies=True,
+            strip_cookies=spec.strip_cookies,
         )
         downloader = ImageDownloader(
             http_client=image_client,
             max_concurrency=4,
-            default_headers=dict(normalized_headers) if normalized_headers else None,
+            default_headers=dict(spec.image_headers) if spec.image_headers else None,
+            timeout=spec.timeout,
         )
         return _SourceHttpEntry(
             spec=spec,
@@ -239,28 +240,19 @@ class SourceHttpManager:
     ) -> httpx.AsyncClient:
         """Create or hot-swap the HTTP client and image downloader for *source*."""
         with self._lock:
-            effective_proxy = self._resolve_proxy_locked(proxy_mode, proxy_url)
-            effective_timeout = self._timeout if timeout is None else timeout
-            normalized_headers = tuple(sorted((str(k), str(v)) for k, v in (image_headers or {}).items()))
-            spec = _SourceHttpSpec(
-                proxy=effective_proxy,
-                strip_cookies=strip_cookies,
-                image_headers=normalized_headers,
-                timeout=effective_timeout,
-            )
-
-            existing = self._entries.get(source)
-            if existing is not None and existing.spec == spec and not existing.client.is_closed:
-                return existing.client
-
-            entry = self._build_entry_locked(
-                source,
+            spec = self._make_spec_locked(
                 proxy_mode=proxy_mode,
                 proxy_url=proxy_url,
                 strip_cookies=strip_cookies,
                 image_headers=image_headers,
                 timeout=timeout,
             )
+
+            existing = self._entries.get(source)
+            if existing is not None and existing.spec == spec and not existing.client.is_closed:
+                return existing.client
+
+            entry = self._build_entry_locked(spec)
             self._entries[source] = entry
             if existing is not None:
                 self._retire_locked(existing.client, existing.image_client)

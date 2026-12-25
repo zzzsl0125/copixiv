@@ -6,12 +6,14 @@ import asyncio
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from types import MappingProxyType
 from typing import TypeVar
 from urllib.parse import quote, urljoin
 from weakref import WeakKeyDictionary
 
 import httpx
 from pydantic import JsonValue
+from tenacity import AsyncRetrying, RetryCallState, retry_if_exception, stop_after_attempt
 
 from copixiv.core.exceptions import DomainError, NotFoundError, SourceChallengeError, ValidationError
 from copixiv.core.models import SOURCE_ESJ
@@ -21,12 +23,19 @@ from copixiv.core.sources import (
     SourceTestResult,
     validate_esj_base_url,
 )
+from copixiv.log import logger
+from copixiv.pixiv.http import parse_retry_after
 from copixiv.sources.esj.parser import (
     extract_jinjing_token,
     is_challenge_html,
     is_password_challenge_html,
 )
 from copixiv.sources.http import SourceHttpManager
+
+_RETRYABLE_HTTP_STATUS: frozenset[int] = frozenset({429, 500, 502, 504})
+_MAX_RETRIES = 2
+_BACKOFF_BASE = 0.5
+_BACKOFF_CAP = 10.0
 
 _T = TypeVar("_T")
 
@@ -35,22 +44,26 @@ _DEFAULT_USER_AGENT = (
 )
 _PROFILE_NAME_RE = re.compile(r"""href=["'][^"']*/my/profile\?uid=(\d+)[^"']*["'][^>]*>([^<]+)<""")
 
-ESJ_CATEGORY_LABELS: dict[int, str] = {
-    0: "全部",
-    1: "日轻",
-    2: "原创",
-    3: "韩轻",
-}
-ESJ_SORT_LABELS: dict[int, str] = {
-    1: "最新更新",
-    2: "最新上架",
-    3: "最高评分",
-    4: "最多观看",
-    5: "最多文章",
-    6: "最多讨论",
-    7: "最多收藏",
-    8: "最多字数",
-}
+ESJ_CATEGORY_LABELS: Mapping[int, str] = MappingProxyType(
+    {
+        0: "全部",
+        1: "日轻",
+        2: "原创",
+        3: "韩轻",
+    }
+)
+ESJ_SORT_LABELS: Mapping[int, str] = MappingProxyType(
+    {
+        1: "最新更新",
+        2: "最新上架",
+        3: "最高评分",
+        4: "最多观看",
+        5: "最多文章",
+        6: "最多讨论",
+        7: "最多收藏",
+        8: "最多字数",
+    }
+)
 ESJ_SORT_DISPLAY_ORDER: tuple[int, ...] = (7, 1, 8, 3, 4, 5, 6, 2)
 
 ESJ_CATEGORIES: frozenset[int] = frozenset(ESJ_CATEGORY_LABELS)
@@ -72,9 +85,6 @@ def validate_esj_list_params(category: int, sort: int, page: int = 1) -> None:
         raise ValidationError("ESJ 排序仅支持 1 ~ 8（推荐 7=最多收藏、1=最新更新）")
     if page < 1:
         raise ValidationError("ESJ 页码必须大于等于 1")
-
-
-_validate_list_params = validate_esj_list_params
 
 
 class EsjError(DomainError):
@@ -254,6 +264,58 @@ def _extract_profile_summary(html: str, fallback: str) -> str:
     return fallback
 
 
+class _RetryableEsjStatusError(Exception):
+    """Internal signal for tenacity to retry transient HTTP 429/500/502/504 responses."""
+
+    def __init__(self, response: httpx.Response, *, retry_after: float | None = None) -> None:
+        self.response = response
+        self.retry_after = retry_after
+        super().__init__(f"HTTP {response.status_code}")
+
+
+def _is_retryable_esj_exc(exc: BaseException) -> bool:
+    return isinstance(exc, (_RetryableEsjStatusError, httpx.HTTPError))
+
+
+def _is_login_redirect_response(resp: httpx.Response) -> bool:
+    """True when *resp* redirected to (or landed on) an ESJZone login page."""
+    if "/my/login" in str(resp.url).lower() or "inc/mem_login" in str(resp.url).lower():
+        return True
+    return any("login" in r.headers.get("location", "").lower() for r in resp.history)
+
+
+def _response_has_new_cookie(resp: httpx.Response) -> bool:
+    return bool(resp.cookies) or bool(resp.headers.get_list("set-cookie"))
+
+
+def _verify_login_response(resp: httpx.Response, url: str) -> None:
+    """Verify ``POST /inc/mem_login.php`` actually established a session."""
+    text = _check_response(resp, url=url)
+    if text.lstrip().startswith("{"):
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise EsjRequestError(f"ESJZone 登录失败：响应 JSON 无效 ({url})") from exc
+        if not isinstance(payload, dict):
+            raise EsjRequestError(f"ESJZone 登录失败：响应格式异常 ({url})")
+        status_val = payload.get("status")
+        if status_val is not None and str(status_val) != "200":
+            msg = str(payload.get("msg") or "账号或密码错误")
+            raise EsjRequestError(f"ESJZone 登录失败：{msg}")
+        if payload.get("success") is False or payload.get("error"):
+            msg = str(payload.get("msg") or payload.get("error") or "登录失败")
+            raise EsjRequestError(f"ESJZone 登录失败：{msg}")
+        return
+
+    # Non-JSON HTML response: require positive proof of login rather than assuming HTTP 200 succeeded.
+    if _is_login_redirect_response(resp) or not _is_logged_in_profile_html(text):
+        raise EsjRequestError("ESJZone 登录失败：返回登录页面或账号密码错误")
+    lowered = text.lower()
+    has_logout = "/my/logout" in lowered or "登出" in text
+    if not (_response_has_new_cookie(resp) or has_logout):
+        raise EsjRequestError("ESJZone 登录失败：响应未包含有效的登录状态或会话 Cookie")
+
+
 class EsjClient:
     """Rate-limited async HTTP client for ESJZone HTML fetching and auth."""
 
@@ -268,7 +330,9 @@ class EsjClient:
         self._default_request_interval = max(0.0, float(default_request_interval))
         self._last_request_end: float = 0.0
         self._locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
-        self._logged_in_sessions: set[tuple[int, str, int, str]] = set()
+        self._logged_in_sessions: WeakKeyDictionary[httpx.AsyncClient, set[tuple[str, int, str]]] = (
+            WeakKeyDictionary()
+        )
 
     @property
     def http_manager(self) -> SourceHttpManager:
@@ -321,6 +385,14 @@ class EsjClient:
             finally:
                 self._last_request_end = time.monotonic()
 
+    @staticmethod
+    def _esj_wait_seconds(retry_state: RetryCallState) -> float:
+        exc = retry_state.outcome.exception() if retry_state.outcome else None
+        if isinstance(exc, _RetryableEsjStatusError) and exc.retry_after is not None:
+            return exc.retry_after
+        attempt = max(retry_state.attempt_number - 1, 0)
+        return min(_BACKOFF_BASE * (2**attempt), _BACKOFF_CAP)
+
     async def _send(
         self,
         client: httpx.AsyncClient,
@@ -332,20 +404,76 @@ class EsjClient:
         data: Mapping[str, str] | None = None,
         follow_redirects: bool = True,
     ) -> httpx.Response:
-        async def _do_request() -> httpx.Response:
-            try:
-                return await client.request(
-                    method,
-                    url,
-                    headers=headers,
-                    data=data,
-                    follow_redirects=follow_redirects,
-                )
-            except httpx.HTTPError as exc:
-                detail = str(exc) or type(exc).__name__
-                raise EsjRequestError(f"ESJZone 网络请求异常：{detail}") from exc
+        total_attempts = _MAX_RETRIES + 1
 
-        return await self._throttled(runtime, _do_request)
+        def _log_retry(retry_state: RetryCallState) -> None:
+            exc = retry_state.outcome.exception() if retry_state.outcome else None
+            logger.debug(
+                "ESJZone 请求重试 ({}/{}) {} {}: {}",
+                retry_state.attempt_number,
+                total_attempts,
+                method,
+                url,
+                exc,
+            )
+
+        async def _do_request() -> httpx.Response:
+            return await client.request(
+                method,
+                url,
+                headers=headers,
+                data=data,
+                follow_redirects=follow_redirects,
+            )
+
+        try:
+            async for attempt in AsyncRetrying(
+                stop=stop_after_attempt(total_attempts),
+                retry=retry_if_exception(_is_retryable_esj_exc),
+                wait=self._esj_wait_seconds,
+                before_sleep=_log_retry,
+                sleep=asyncio.sleep,
+                reraise=True,
+            ):
+                with attempt:
+                    resp = await self._throttled(runtime, _do_request)
+                    if resp.status_code in _RETRYABLE_HTTP_STATUS:
+                        retry_after = None
+                        if resp.status_code == 429:
+                            attempt_no = max(attempt.retry_state.attempt_number - 1, 0)
+                            default_wait = min(_BACKOFF_BASE * (2**attempt_no), _BACKOFF_CAP)
+                            retry_after = parse_retry_after(
+                                resp.headers.get("retry-after"),
+                                default=default_wait,
+                                max_wait=_BACKOFF_CAP,
+                            )
+                        raise _RetryableEsjStatusError(resp, retry_after=retry_after)
+                    return resp
+        except _RetryableEsjStatusError as exc:
+            return exc.response
+        except httpx.HTTPError as exc:
+            detail = str(exc) or type(exc).__name__
+            raise EsjRequestError(f"ESJZone 网络请求异常：{detail}") from exc
+
+        raise AssertionError("unreachable")
+
+    def _session_set(self, client: httpx.AsyncClient) -> set[tuple[str, int, str]]:
+        sessions = self._logged_in_sessions.get(client)
+        if sessions is None:
+            sessions = set()
+            self._logged_in_sessions[client] = sessions
+        return sessions
+
+    def _invalidate_session(
+        self,
+        client: httpx.AsyncClient,
+        base_url: str,
+        cred: SourceCredentialRecord,
+    ) -> None:
+        sessions = self._logged_in_sessions.get(client)
+        if sessions is not None:
+            username = str(cred.secret.get("username", ""))
+            sessions.discard((base_url, cred.id, username))
 
     async def _ensure_auth(
         self,
@@ -353,6 +481,8 @@ class EsjClient:
         base_url: str,
         runtime: SourceRuntimeConfig,
         credentials: Sequence[SourceCredentialRecord],
+        *,
+        force_relogin: bool = False,
     ) -> tuple[SourceCredentialRecord | None, str | None]:
         cred = _select_credential(credentials)
         if cred is None:
@@ -362,9 +492,13 @@ class EsjClient:
 
         username = str(cred.secret["username"])
         password = str(cred.secret["password"])
-        session_key = (id(client), base_url, cred.id, username)
-        if session_key in self._logged_in_sessions:
-            return cred, None
+        session_key = (base_url, cred.id, username)
+        existing_sessions = self._logged_in_sessions.get(client)
+        if existing_sessions is not None:
+            if not force_relogin and session_key in existing_sessions:
+                return cred, None
+            if force_relogin:
+                existing_sessions.discard(session_key)
 
         login_url = f"{base_url}/inc/mem_login.php"
         headers = _build_request_headers(base_url, client, None, request_url=login_url)
@@ -376,23 +510,43 @@ class EsjClient:
             headers=headers,
             data={"email": username, "pwd": password, "remember_me": "on"},
         )
-        text = _check_response(resp, url=login_url)
-        if text.lstrip().startswith("{"):
-            try:
-                payload = resp.json()
-            except ValueError:
-                payload = None
-            if isinstance(payload, dict):
-                status_val = payload.get("status")
-                if status_val is not None and str(status_val) != "200":
-                    msg = str(payload.get("msg") or "账号或密码错误")
-                    raise EsjRequestError(f"ESJZone 登录失败：{msg}")
-                if payload.get("success") is False or payload.get("error"):
-                    msg = str(payload.get("msg") or payload.get("error") or "登录失败")
-                    raise EsjRequestError(f"ESJZone 登录失败：{msg}")
-
-        self._logged_in_sessions.add(session_key)
+        _verify_login_response(resp, login_url)
+        self._session_set(client).add(session_key)
         return cred, None
+
+    async def _get_with_reauth(
+        self,
+        client: httpx.AsyncClient,
+        base_url: str,
+        runtime: SourceRuntimeConfig,
+        credentials: Sequence[SourceCredentialRecord],
+        url: str,
+    ) -> str:
+        cred, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
+        headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
+        resp = await self._send(client, runtime, "GET", url, headers=headers)
+        html = _check_response(resp, url=url)
+
+        # If a password-authenticated session expired server-side, re-authenticate once and retry.
+        if (
+            cred is not None
+            and cred.kind == "password"
+            and (_is_login_redirect_response(resp) or not _is_logged_in_profile_html(html))
+        ):
+            logger.warning("ESJZone 会话已失效，尝试重新登录一次: {}", url)
+            self._invalidate_session(client, base_url, cred)
+            _, cookie_str = await self._ensure_auth(
+                client,
+                base_url,
+                runtime,
+                credentials,
+                force_relogin=True,
+            )
+            retry_headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
+            retry_resp = await self._send(client, runtime, "GET", url, headers=retry_headers)
+            return _check_response(retry_resp, url=url)
+
+        return html
 
     async def fetch_book_html(
         self,
@@ -403,11 +557,8 @@ class EsjClient:
         """Fetch raw HTML for an ESJZone book detail page."""
         base_url = resolve_esj_base_url(runtime)
         async with self._http_manager.borrow(SOURCE_ESJ) as client:
-            _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
             url = f"{base_url}/detail/{book_id}.html"
-            headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
-            resp = await self._send(client, runtime, "GET", url, headers=headers)
-            return _check_response(resp, url=url)
+            return await self._get_with_reauth(client, base_url, runtime, credentials, url)
 
     async def fetch_list_html(
         self,
@@ -419,15 +570,12 @@ class EsjClient:
         credentials: Sequence[SourceCredentialRecord],
     ) -> str:
         """Fetch raw HTML for an ESJZone ``/list-{category}{sort}/`` page."""
-        _validate_list_params(category, sort, page)
+        validate_esj_list_params(category, sort, page)
         base_url = resolve_esj_base_url(runtime)
         async with self._http_manager.borrow(SOURCE_ESJ) as client:
-            _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
             suffix = "" if page == 1 else f"{page}.html"
             url = f"{base_url}/list-{category}{sort}/{suffix}"
-            headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
-            resp = await self._send(client, runtime, "GET", url, headers=headers)
-            return _check_response(resp, url=url)
+            return await self._get_with_reauth(client, base_url, runtime, credentials, url)
 
     async def fetch_tag_html(
         self,
@@ -443,15 +591,12 @@ class EsjClient:
         cleaned_query = (query or "").strip()
         if not cleaned_query:
             raise ValidationError("ESJ 标签/关键词/作者查询不能为空")
-        _validate_list_params(category, sort, page)
+        validate_esj_list_params(category, sort, page)
         base_url = resolve_esj_base_url(runtime)
         async with self._http_manager.borrow(SOURCE_ESJ) as client:
-            _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
             encoded = quote(cleaned_query, safe="")
             url = f"{base_url}/tags-{category}{sort}/{encoded}/{page}.html"
-            headers = _build_request_headers(base_url, client, cookie_str, request_url=url)
-            resp = await self._send(client, runtime, "GET", url, headers=headers)
-            return _check_response(resp, url=url)
+            return await self._get_with_reauth(client, base_url, runtime, credentials, url)
 
     async def fetch_chapter_html(
         self,
@@ -466,14 +611,12 @@ class EsjClient:
         """Fetch raw HTML for an ESJZone chapter, unlocking password protection once if needed."""
         base_url = resolve_esj_base_url(runtime)
         async with self._http_manager.borrow(SOURCE_ESJ) as client:
-            _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
             chapter_url = f"{base_url}/forum/{book_id}/{chapter_id}.html"
-            headers = _build_request_headers(base_url, client, cookie_str, request_url=chapter_url)
-
-            resp = await self._send(client, runtime, "GET", chapter_url, headers=headers)
-            html = _check_response(resp, url=chapter_url)
+            html = await self._get_with_reauth(client, base_url, runtime, credentials, chapter_url)
             if not is_password_challenge_html(html):
                 return html
+
+            _, cookie_str = await self._ensure_auth(client, base_url, runtime, credentials)
 
             pw = resolve_chapter_password(book_id, chapter_id, runtime, password)
             if pw is None:
@@ -557,7 +700,7 @@ class EsjClient:
                 if _has_cf_challenge_header(resp) or is_challenge_html(resp.text):
                     raise EsjChallengeError(f"ESJZone 返回 Cloudflare Turnstile/人机验证页面：{profile_url}")
                 location = resp.headers.get("location", "")
-                if "login" in location.lower() or location:
+                if "login" in location.lower():
                     if cred is not None:
                         return SourceTestResult(
                             ok=False,
@@ -570,6 +713,13 @@ class EsjClient:
                         latency_ms=latency_ms,
                         message="ESJZone 站点可达（匿名访问模式，未配置凭据）",
                         account_summary="匿名访问",
+                    )
+                if location:
+                    return SourceTestResult(
+                        ok=True,
+                        latency_ms=latency_ms,
+                        message=f"ESJZone 站点可达（重定向至 {location}）",
+                        account_summary=cred.name if cred is not None else "匿名访问",
                     )
 
             html = _check_response(resp, url=profile_url)

@@ -54,7 +54,7 @@ def atomic_write(path: Path, *, root: Path | None = None) -> Iterator[Path]:
         raise
 
 
-def write_atomic(path: Path, data: bytes, *, root: Path | None = None) -> None:
+def write_atomic(path: Path, data: bytes | bytearray, *, root: Path | None = None) -> None:
     """:func:`atomic_write` 的字节便利壳。"""
     with atomic_write(path, root=root) as tmp_path:
         tmp_path.write_bytes(data)

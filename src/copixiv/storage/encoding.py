@@ -69,9 +69,12 @@ def decode_text_bytes(
     """
     if declared_encoding:
         try:
-            return data.decode(declared_encoding)
+            candidate = data.decode(declared_encoding)
         except (UnicodeError, LookupError):
             pass
+        else:
+            if not strict or suspicious_ratio(candidate) <= max_suspicious_ratio:
+                return candidate
 
     try:
         return data.decode(_UTF8)

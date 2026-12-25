@@ -7,6 +7,7 @@ import os
 import re
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, tzinfo
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -114,10 +115,38 @@ def month_ranges(end_date: datetime, months: int) -> Iterator[tuple[datetime, da
         )
 
 
+def parse_retry_after(
+    header_value: str | None,
+    *,
+    default: float,
+    max_wait: float = 600.0,
+) -> float:
+    """Parse an HTTP ``Retry-After`` header (integer seconds or HTTP-date)."""
+    if not header_value:
+        return default
+    raw = header_value.strip()
+    if not raw:
+        return default
+    try:
+        seconds = float(raw)
+        return min(max(seconds, 0.0), max_wait)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta = (dt - datetime.now(UTC)).total_seconds()
+        return min(max(delta, 0.0), max_wait)
+    except (TypeError, ValueError):
+        return default
+
+
 __all__ = [
     "datetime_to_us",
     "month_ranges",
     "parse_pixiv_time",
+    "parse_retry_after",
     "resolve_local_timezone",
     "timezone_display_name",
     "us_to_datetime",

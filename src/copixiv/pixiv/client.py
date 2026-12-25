@@ -19,13 +19,15 @@ from copixiv.log import logger
 
 from .account import (
     PIXIV_APP_HOSTS,
-    AccountInvalidError,
     AccountStrategy,
     PixivAccount,
+)
+from .accounts import AccountPool
+from .errors import (
+    AccountInvalidError,
     PixivApiError,
     RateLimitError,
 )
-from .accounts import AccountPool
 from .models import (
     NovelListResponse,
     PixivNovelInfo,
@@ -226,8 +228,8 @@ class PixivClient:
         """Search novels by keyword."""
         params: dict[str, Any] = {
             "word": keyword,
-            "search_target": search_type or "partial_match_for_tags",
-            "sort": order or "date_desc",
+            "search_target": search_type or "keyword",
+            "sort": order or "popular_desc",
             "merge_plain_keyword_results": "true",
             "include_translated_tag_results": "true",
         }
@@ -334,6 +336,15 @@ class PixivClient:
             with attempt:
                 account = self.pool.select()
                 current_account[0] = account
+                # Wait out cooldown *before* acquiring the concurrency semaphore so
+                # parked tasks do not starve other accounts/requests, then re-select.
+                if account.in_cooldown:
+                    wait = account.cooldown_remaining
+                    if wait > 0:
+                        logger.warning(f"{account} 处于冷却中，等待 {wait:.0f} 秒")
+                        await asyncio.sleep(wait)
+                        account = self.pool.select()
+                        current_account[0] = account
                 logger.info(f"{account} API → {label}")
                 try:
                     async with self._semaphore:
@@ -343,6 +354,7 @@ class PixivClient:
                             params=params,
                             data=data,
                             extract_payload=extract_payload,
+                            wait_on_cooldown=False,
                         )
                     logger.debug(f"{account} {label} completed.")
                     return result
@@ -434,6 +446,6 @@ class PixivClient:
                         fetch_til = fetch_til.replace(tzinfo=None)
                     if create_dt < fetch_til:
                         return True
-                except Exception:
-                    return False
+                except (ValueError, TypeError):
+                    pass
         return bool(fetch_minlike and last_item.total_bookmarks < fetch_minlike)

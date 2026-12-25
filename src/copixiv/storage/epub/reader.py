@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import codecs
-import html
 import io
 import posixpath
 import re
@@ -16,7 +14,7 @@ from urllib.parse import quote, unquote
 
 from copixiv.core import naming as formats
 from copixiv.log import logger
-from copixiv.storage.encoding import decode_text_bytes
+from copixiv.storage.encoding import TextDecodeError, decode_text_bytes
 
 EPUB_INVALID_ERROR = "不是有效的 EPUB 文件"
 EPUB_EMPTY_ERROR = "EPUB 中没有可提取的正文"
@@ -116,7 +114,7 @@ def _parse_xml(raw: bytes) -> ET.Element:
         text = decode_text_bytes(
             raw,
             declared_encoding=_declared_encoding(raw),
-            strict=False,
+            strict=True,
         )
         text = _XML_DECL_ENCODING_RE.sub(r"\1\2", text.lstrip("\ufeff"), count=1)
         return ET.fromstring(text)
@@ -137,7 +135,7 @@ def looks_like_epub(name: str, data: bytes) -> bool:
     """是否按 EPUB 处理（``ingest`` 的分发判据）。"""
     if name.lower().endswith(formats.suffix_for(formats.EPUB)):
         return True
-    return data[:4] == b"PK\x03\x04" and _zip_mimetype_is_epub(data)
+    return zipfile.is_zipfile(io.BytesIO(data)) and _zip_mimetype_is_epub(data)
 
 
 def read_epub(data: bytes) -> EpubContent:
@@ -159,8 +157,8 @@ def read_epub(data: bytes) -> EpubContent:
     except ET.ParseError as exc:
         logger.warning("EPUB 的 XML 解析失败：{}", exc)
         raise EpubReadError(EPUB_INVALID_ERROR) from exc
-    except Exception as exc:  # noqa: BLE001 —— 不可信输入，仍按单条失败
-        logger.exception("读取 EPUB 时发生预期外异常：{}", type(exc).__name__)
+    except (TextDecodeError, ValueError) as exc:
+        logger.warning("EPUB 内容解码失败：{}: {}", type(exc).__name__, exc)
         raise EpubReadError(EPUB_INVALID_ERROR) from exc
 
     if len(body) > MAX_BODY_CHARS:
@@ -280,11 +278,20 @@ def _role_of(element: ET.Element) -> str:
     return ""
 
 
+def _normalize_ws(raw: str) -> str:
+    return _WS_RE.sub(" ", raw.replace("\xa0", " ")).strip()
+
+
+def _extract_html_text(markup: str) -> str:
+    parser = _TextExtractor()
+    parser.feed(markup)
+    parser.close()
+    return parser.text()
+
+
 def _clean_metadata(value: str) -> str:
-    text = re.sub(r"<[^>]*>", " ", value)
-    text = html.unescape(text)
-    text = _WS_RE.sub(" ", text.replace("\xa0", " ")).strip()
-    return text[:MAX_METADATA_CHARS]
+    text = _extract_html_text(value)
+    return _normalize_ws(text)[:MAX_METADATA_CHARS]
 
 
 def _read_package(archive: zipfile.ZipFile) -> _Package:
@@ -385,7 +392,7 @@ def _decode_markup(data: bytes) -> str:
     return decode_text_bytes(
         data,
         declared_encoding=_declared_encoding(data),
-        strict=False,
+        strict=True,
     )
 
 
@@ -393,21 +400,12 @@ def _declared_encoding(data: bytes) -> str | None:
     match = _DECLARED_ENCODING_RE.search(data[:1024])
     if not match:
         return None
-    name = match.group(1).decode("ascii", "ignore")
-    try:
-        codecs.lookup(name)
-    except LookupError:
-        return None
-    return name
+    return match.group(1).decode("ascii", "ignore") or None
 
 
 def html_to_text(markup: bytes) -> str:
     """一段 XHTML → 纯文本（一行一段，行内空白折叠）。"""
-    parser = _TextExtractor()
-    parser.feed(_decode_markup(markup))
-    parser.close()
-
-    lines = (_WS_RE.sub(" ", raw.replace("\xa0", " ")).strip() for raw in parser.text().split("\n"))
+    lines = (_normalize_ws(raw) for raw in _extract_html_text(_decode_markup(markup)).split("\n"))
     return "\n".join(line for line in lines if line)
 
 

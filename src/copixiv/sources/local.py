@@ -157,7 +157,7 @@ def parse_upload(name: str, data: bytes) -> ParsedUpload:
 
 def normalize_text(text: str) -> str:
     """Normalize line endings to ``\\n`` and strip leading/trailing whitespace."""
-    return text.replace("\r\n", "\n").strip()
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 def body_fingerprint(normalized: str) -> str:

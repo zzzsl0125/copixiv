@@ -13,6 +13,15 @@ from copixiv.log import logger
 from copixiv.storage.atomic import resolve_within_root
 
 EXPORT_FILE_PREFIX = "batch_export_"
+_STALE_TMP_MIN_AGE_SECONDS = 3600
+
+
+def _is_atomic_tmp_file(path: Path) -> bool:
+    return path.name.startswith(".copixiv-") and path.suffix == ".tmp"
+
+
+def _normalize_protected_dirs(protected_top_dirs: Iterable[str]) -> set[str]:
+    return {name.strip() for name in protected_top_dirs if isinstance(name, str) and name.strip()}
 
 
 class CleanupCancelledError(RuntimeError):
@@ -34,13 +43,16 @@ def collect_orphan_files(
 ) -> list[tuple[Path, int]]:
     """Walk *root* and return ``[(path, size_bytes), ...]`` not present in *known_paths*.
 
-    Skips ``.tmp`` in-flight atomic-write files and files younger than *min_age_days*.
+    Skips fresh ``.copixiv-*.tmp`` in-flight atomic-write files and files younger
+    than *min_age_days*; stale ``.copixiv-*.tmp`` files older than
+    ``max(min_age_days, 1h)`` are reclaimed.
     """
     resolved_root = root.resolve()
     normalized_known_paths = {p.resolve() for p in known_paths}
     current_time = time.time() if now is None else now
     orphans: list[tuple[Path, int]] = []
     min_age_seconds = min_age_days * 86400
+    tmp_min_age_seconds = max(min_age_seconds, _STALE_TMP_MIN_AGE_SECONDS)
 
     stack: list[Path] = [resolved_root]
     while stack:
@@ -62,8 +74,6 @@ def collect_orphan_files(
                     entry_path = Path(entry.path)
                     if resolve_within_root(entry_path, resolved_root) is None:
                         continue
-                    if not entry_path.is_file():
-                        continue
                 elif not entry.is_file(follow_symlinks=False):
                     continue
                 else:
@@ -71,18 +81,19 @@ def collect_orphan_files(
             except OSError:
                 continue
 
-            if entry_path.suffix == ".tmp":
-                continue
-
             if entry_path.resolve() in normalized_known_paths:
                 continue
 
             try:
-                st = entry.stat()
+                st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
 
-            if (current_time - st.st_mtime) < min_age_seconds:
+            age = current_time - st.st_mtime
+            if _is_atomic_tmp_file(entry_path):
+                if age < tmp_min_age_seconds:
+                    continue
+            elif age < min_age_seconds:
                 continue
 
             orphans.append((entry_path, st.st_size))
@@ -103,7 +114,7 @@ def unlink_files(
         try:
             path.unlink()
         except OSError as exc:
-            logger.warning(f"prune_orphan_files: 删除失败 {path}: {exc}")
+            logger.warning(f"orphan_cleanup: 删除失败 {path}: {exc}")
             continue
         deleted += 1
         freed += size
@@ -134,8 +145,9 @@ def collect_empty_dirs(
 
     current_time = time.time() if now is None else now
     min_age_seconds = min_age_days * 86400
-    protected_set = {name.strip() for name in protected_top_dirs if isinstance(name, str) and name.strip()}
+    protected_set = _normalize_protected_dirs(protected_top_dirs)
     normalized_deleted = {p.resolve() for p in assumed_deleted}
+    normalized_deleted_raw = {Path(os.path.normpath(p)) for p in assumed_deleted}
 
     scanned: dict[Path, _DirScanInfo] = {}
     stack: list[Path] = [resolved_root]
@@ -157,7 +169,11 @@ def collect_empty_dirs(
         for entry in entries:
             try:
                 if entry.is_symlink():
-                    has_blocking_entry = True
+                    symlink_norm = Path(os.path.normpath(entry.path))
+                    if symlink_norm in normalized_deleted_raw:
+                        deleted_direct_files = True
+                    else:
+                        has_blocking_entry = True
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     child_path = Path(entry.path).resolve()
@@ -219,7 +235,7 @@ def remove_empty_dirs(
 ) -> int:
     """Remove empty directories in *dirs* deepest-first, guarding *root* and top-level source dirs."""
     resolved_root = root.resolve()
-    protected_set = {name.strip() for name in protected_top_dirs if isinstance(name, str) and name.strip()}
+    protected_set = _normalize_protected_dirs(protected_top_dirs)
     removed = 0
 
     for candidate in sorted({d.resolve() for d in dirs}, key=lambda p: (-len(p.parts), str(p))):
@@ -238,7 +254,7 @@ def remove_empty_dirs(
             candidate.rmdir()
             removed += 1
         except OSError as exc:
-            logger.warning(f"prune_orphan_files: 删除空目录失败 {candidate}: {exc}")
+            logger.warning(f"orphan_cleanup: 删除空目录失败 {candidate}: {exc}")
             continue
     return removed
 

@@ -166,18 +166,21 @@ class FileStorage:
                 series_dir=series_dir,
             )
         )
+        resolved = resolve_within_root(path, self._root)
+        if resolved is None:
+            logger.warning("拒绝读取 download 根之外的文件，按无本地副本处理: {}", path)
+            return None
         try:
-            if not path.is_file() or path.stat().st_size == 0:
+            if not resolved.is_file() or resolved.stat().st_size == 0:
                 return None
-            content = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            logger.warning(f"读取本地正文失败，按无本地副本处理: {path}")
+            content = resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.warning("读取本地正文失败，按无本地副本处理: {} ({})", resolved, exc)
             return None
         return content or None
 
-    def delete_novel_files(self, novel_path: str, *, novel_id: int | None = None) -> None:
+    def delete_novel_files(self, novel_path: str) -> None:
         """Delete a novel's ``.txt`` and ``.epub`` files and prune empty parent dirs."""
-        del novel_id
         resolved = resolve_within_root(Path(novel_path), self._root)
         if resolved is None:
             logger.warning(
@@ -190,29 +193,9 @@ class FileStorage:
             _unlink(resolved.with_suffix(suffix))
         self._rmdir_if_empty(resolved.parent)
 
-    def delete_novels_files(self, novel_paths: Iterable[str | None]) -> None:
-        """Batch-delete novel ``.txt`` and ``.epub`` files and prune empty parent dirs."""
-        parents: set[Path] = set()
-        for novel_path in novel_paths:
-            if not novel_path:
-                continue
-            resolved = resolve_within_root(Path(novel_path), self._root)
-            if resolved is None:
-                logger.warning(
-                    "Refusing to delete files outside download dir: {}",
-                    novel_path,
-                )
-                continue
-            for suffix in formats.ALL_SUFFIXES:
-                _unlink(resolved.with_suffix(suffix))
-            parents.add(resolved.parent)
-
-        for parent in parents:
-            self._rmdir_if_empty(parent)
-
     def _rmdir_if_empty(self, parent: Path) -> None:
         current = parent.resolve()
-        while current != self._root and resolve_within_root(current, self._root) is not None:
+        while current != self._root and current.is_relative_to(self._root):
             try:
                 if any(current.iterdir()):
                     break

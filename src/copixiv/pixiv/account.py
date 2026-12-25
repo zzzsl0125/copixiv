@@ -221,11 +221,7 @@ class PixivAccount:
                 ) from exc
 
             if isinstance(payload, dict) and "error" in payload:
-                try:
-                    self._raise_for_error_body(payload)
-                except AccountInvalidError:
-                    await self._mark_invalid_and_persist()
-                    raise
+                await self._raise_for_error_body(payload)
 
             token_block = (
                 payload["response"]
@@ -264,15 +260,14 @@ class PixivAccount:
     def _is_auth_message(msg: str) -> bool:
         return any(kw in msg for kw in ("oauth", "invalid_grant", "access token"))
 
-    def _raise_for_error_body(self, result: dict[str, Any]) -> None:
+    async def _raise_for_error_body(self, result: dict[str, Any]) -> None:
         """Classify an ``{"error": {...}}`` response body and raise."""
         msg = self._error_body_message(result)
         if self._is_rate_limit_message(msg):
             self.start_cooldown()
             raise RateLimitError(str(self)) from None
         if self._is_auth_message(msg):
-            self.status = AccountStatus.INVALID
-            self._access_token = None
+            await self._mark_invalid_and_persist()
             raise AccountInvalidError(str(self)) from None
         raise PixivApiError(f"{self} API error in body: {msg}") from None
 
@@ -334,7 +329,7 @@ class PixivAccount:
         if isinstance(payload, dict) and "error" in payload:
             if self._is_auth_message(self._error_body_message(payload)):
                 return True, payload
-            self._raise_for_error_body(payload)
+            await self._raise_for_error_body(payload)
 
         return False, payload
 
@@ -346,16 +341,14 @@ class PixivAccount:
         params: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
         extract_payload: Callable[[httpx.Response], dict[str, Any]] | None = None,
+        wait_on_cooldown: bool = True,
     ) -> dict[str, Any]:
         """Issue an authenticated Pixiv HTTP request with cooldown, pacing, and unified re-auth."""
-        if self.in_cooldown:
-            wait = self.cooldown_remaining
-            logger.warning(f"{self} 处于冷却中，等待 {wait:.0f} 秒")
-            await asyncio.sleep(wait)
-
         async with self._req_lock:
             if self.in_cooldown:
                 wait = self.cooldown_remaining
+                if not wait_on_cooldown:
+                    raise RateLimitError(str(self), retry_after=wait)
                 logger.warning(f"{self} 处于冷却中，等待 {wait:.0f} 秒")
                 await asyncio.sleep(wait)
 
@@ -385,15 +378,9 @@ class PixivAccount:
                 )
                 if still_reauth:
                     if retry_payload and "error" in retry_payload:
-                        try:
-                            self._raise_for_error_body(retry_payload)
-                        except AccountInvalidError:
-                            await self._mark_invalid_and_persist()
-                            raise
-                    raise PixivApiError(
-                        f"HTTP 401 for {method} {url}",
-                        status_code=401,
-                    )
+                        await self._raise_for_error_body(retry_payload)
+                    await self._mark_invalid_and_persist()
+                    raise AccountInvalidError(f"{self} HTTP 401 after re-auth for {method} {url}")
                 return retry_payload
 
             return payload
