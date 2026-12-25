@@ -324,3 +324,48 @@ async def test_batch_export_packages_local_and_pixiv_novels(
     assert "30000000" in names
     assert "25000000" in names
     assert "10000000" in names
+
+
+def test_local_ingest_custom_unknown_author_and_unchanged_duplicate_author(
+    uow: SqlUnitOfWork,
+    tmp_path: Path,
+):
+    storage = FileStorage(str(tmp_path))
+    with uow.begin():
+        results = ingest_uploads(
+            uow.session,
+            storage,
+            [("无作者书.txt", "自定义未知作者测试正文内容".encode())],
+            default_unknown_author="佚名",
+        )
+        assert results[0].status == STATUS_CREATED
+        novel = uow.session.get(models.Novel, results[0].novel_id)
+        assert novel is not None
+        assert novel.author_id is None
+        assert (
+            uow.session.execute(
+                select(models.Author).where(models.Author.author_name == "佚名")
+            ).scalar_one_or_none()
+            is None
+        )
+
+        # Duplicate with the same preset author does not falsely report author_name as written
+        uow.session.add(models.Author(author_id=950, source="local", source_key="name:甲", author_name="甲"))
+        uow.session.flush()
+        r_first = ingest_uploads(
+            uow.session,
+            storage,
+            [("dup_auth.txt", "自定义未知作者测试正文内容".encode())],
+            preset_author_id=950,
+        )
+        assert r_first[0].status == STATUS_DUPLICATE
+        assert r_first[0].author_name == "甲"
+
+        r_second = ingest_uploads(
+            uow.session,
+            storage,
+            [("dup_auth2.txt", "自定义未知作者测试正文内容".encode())],
+            preset_author_id=950,
+        )
+        assert r_second[0].status == STATUS_DUPLICATE
+        assert r_second[0].author_name is None

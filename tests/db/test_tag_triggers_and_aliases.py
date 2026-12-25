@@ -268,3 +268,38 @@ def test_suggest_aliases_end_to_end_via_rust_tag_index(uow: SqlUnitOfWork):
         res = SQLAlchemyTagRepository(uow.session).suggest_aliases(limit=5, offset=0, target_tag="百合")
         assert len(res["items"]) == 1
         assert eng.needs_rebuild() is False
+
+
+def test_tag_preference_alias_resolution_migration_and_missing_cursor(uow: SqlUnitOfWork):
+    from copixiv.features.tags.repo import create_and_apply_aliases_batch, replace_alias_group
+
+    with uow.begin():
+        seed_novels(
+            uow,
+            [
+                build_novel(id=201, title="N1", author_id=1, author_name="A", tags=["old_a", "old_b"]),
+                build_novel(id=202, title="N2", author_id=1, author_name="A", tags=["old_b", "pref_src"]),
+            ],
+        )
+
+    with uow.begin():
+        tag_repo = SQLAlchemyTagRepository(uow.session)
+        # Missing cursor returns empty page instead of resetting to 0
+        assert tag_repo.suggest_aliases(limit=5, offset=999999) == {"items": [], "next_cursor": None}
+
+        # Create preference on old_a before aliasing old_a -> mid_tgt
+        tag_repo.create_preference({"tag": "old_a", "preference": "blocked"})
+        create_and_apply_aliases_batch(uow.session, ["old_a", "old_b"], "mid_tgt")
+        prefs = tag_repo.get_preferences()
+        assert [p.tag for p in prefs] == ["mid_tgt"]
+
+        # Creating a preference via an alias source resolves to canonical target (conflict detected)
+        with pytest.raises(ValidationError, match="已存在"):
+            tag_repo.create_preference({"tag": "OLD_A", "preference": "favourite"})
+
+        # Creating preference on pref_src, then renaming alias group mid_tgt -> final_tgt (with conflict)
+        tag_repo.create_preference({"tag": "final_tgt", "preference": "favourite"})
+        replace_alias_group(uow.session, "mid_tgt", "final_tgt", ["old_a", "old_b"])
+        # Conflicting mid_tgt preference was merged cleanly into existing final_tgt
+        assert [p.tag for p in tag_repo.get_preferences()] == ["final_tgt"]
+        assert uow.session.get(models.Novel, 201).tags == ["final_tgt"]

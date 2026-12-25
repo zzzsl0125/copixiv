@@ -171,8 +171,12 @@ async def test_update_novel_metadata_policy_and_unlink_semantics(
     assert "title" not in editable_fields("pixiv")
     uow = SqlUnitOfWork(committed_session_factory)
     with uow.begin():
-        uow.session.add(models.Author(author_id=77, author_name="LocalAuth", source_key="77"))
-        uow.session.add(models.Series(series_id=88, series_name="LocalSeries", author_id=77, source_key="88"))
+        uow.session.add(models.Author(author_id=77, author_name="LocalAuth", source="pixiv", source_key="77"))
+        uow.session.add(
+            models.Series(
+                series_id=88, series_name="LocalSeries", author_id=77, source="pixiv", source_key="88"
+            )
+        )
         uow.session.flush()
         uow.session.add_all(
             [
@@ -244,7 +248,7 @@ async def test_batch_tag_export_delete_and_delete_oserror_resilience(
 
     uow = SqlUnitOfWork(committed_session_factory)
     with uow.begin():
-        uow.session.add(models.Author(author_id=10, author_name="Auth10", source_key="10"))
+        uow.session.add(models.Author(author_id=10, author_name="Auth10", source="pixiv", source_key="10"))
         uow.session.flush()
         uow.session.add_all(
             [
@@ -326,8 +330,10 @@ async def test_sync_novel_series_transitions_and_redownload_skips_ledger(
 ):
     uow = SqlUnitOfWork(committed_session_factory)
     with uow.begin():
-        uow.session.add(models.Author(author_id=20, author_name="KeepMe", source_key="20"))
-        uow.session.add(models.Series(series_id=300, series_name="OldS", author_id=20, source_key="300"))
+        uow.session.add(models.Author(author_id=20, author_name="KeepMe", source="pixiv", source_key="20"))
+        uow.session.add(
+            models.Series(series_id=300, series_name="OldS", author_id=20, source="pixiv", source_key="300")
+        )
         uow.session.flush()
         uow.session.add(
             models.Novel(
@@ -391,14 +397,17 @@ async def test_ingest_series_index_resolution_and_failure_retry_limits(
 ):
     now = datetime.now(UTC)
     with committed_session_factory() as s:
-        s.add(models.Author(author_id=50, author_name="Auth50", source_key="50"))
+        s.add(models.Author(author_id=50, author_name="Auth50", source="pixiv", source_key="50"))
         s.add_all(
             [
-                models.Series(series_id=500, series_name="S500", author_id=50, source_key="500"),
+                models.Series(
+                    series_id=500, series_name="S500", author_id=50, source="pixiv", source_key="500"
+                ),
                 models.Series(
                     series_id=501,
                     series_name="S501",
                     author_id=50,
+                    source="pixiv",
                     source_key="501",
                     index_sync_failures=3,
                     index_sync_retired_at=now,
@@ -408,13 +417,21 @@ async def test_ingest_series_index_resolution_and_failure_retry_limits(
         s.flush()
         s.add_all(
             [
-                models.Novel(id=5001, title="S2S", author_id=50, source_key="5001", create_time=now),
+                models.Novel(
+                    id=5001,
+                    title="S2S",
+                    author_id=50,
+                    source="pixiv",
+                    source_key="5001",
+                    create_time=now,
+                ),
                 models.Novel(
                     id=5002,
                     title="Idx",
                     author_id=50,
                     series_id=500,
                     series_index=1,
+                    source="pixiv",
                     source_key="5002",
                     create_time=now,
                 ),
@@ -424,11 +441,26 @@ async def test_ingest_series_index_resolution_and_failure_retry_limits(
                     author_id=50,
                     series_id=501,
                     series_index=None,
+                    source="pixiv",
                     source_key="5003",
                     create_time=now,
                 ),
-                models.Novel(id=7001, title="RetryOk", author_id=50, source_key="7001", create_time=now),
-                models.Novel(id=7002, title="RetryMax", author_id=50, source_key="7002", create_time=now),
+                models.Novel(
+                    id=7001,
+                    title="RetryOk",
+                    author_id=50,
+                    source="pixiv",
+                    source_key="7001",
+                    create_time=now,
+                ),
+                models.Novel(
+                    id=7002,
+                    title="RetryMax",
+                    author_id=50,
+                    source="pixiv",
+                    source_key="7002",
+                    create_time=now,
+                ),
             ]
         )
         s.add_all(

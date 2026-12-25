@@ -94,20 +94,17 @@ def make_local_novel(
     author_id: int | None = 1,
     path: str | None = None,
     source_key: str | None = None,
+    likes: int = 0,
+    views: int = 0,
+    char_count: int = 100,
+    create_time: datetime | None = None,
     has_epub: bool = False,
     file_missing: bool = False,
-    **kwargs,
+    tags: list[str] | None = None,
+    **kwargs: Any,
 ):
     """Build a ``models.Novel`` ORM row representing a locally uploaded book."""
     from copixiv.db import models
-
-    likes = kwargs.pop("likes", kwargs.pop("like", 0))
-    views = kwargs.pop("views", kwargs.pop("view", 0))
-    char_count = kwargs.pop("char_count", kwargs.pop("text", 100))
-    create_time = kwargs.pop("create_time", datetime.now(UTC))
-    kwargs.pop("author_name", None)
-    kwargs.pop("series_name", None)
-    kwargs.pop("caption", None)
 
     return models.Novel(
         id=novel_id,
@@ -117,10 +114,10 @@ def make_local_novel(
         likes=likes,
         views=views,
         char_count=char_count,
-        create_time=create_time,
+        create_time=create_time or datetime.now(UTC),
         has_epub=bool(has_epub),
         file_missing=bool(file_missing),
-        tags=kwargs.pop("tags", []),
+        tags=list(tags) if tags is not None else [],
         source="local",
         source_key=source_key or f"sha_local_{abs(novel_id)}",
         **kwargs,
@@ -167,7 +164,6 @@ def seed_novels(uow_or_session, drafts) -> int:
 
     from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-    from copixiv.core.models import SOURCE_PIXIV
     from copixiv.db import models
     from copixiv.features.novels.repo import SQLAlchemyNovelRepository
     from copixiv.features.sources.entity_resolver import EntityResolver
@@ -177,7 +173,9 @@ def seed_novels(uow_or_session, drafts) -> int:
     max_aid: int | None = None
     max_sid: int | None = None
     for d in drafts:
-        src = str(d.source or SOURCE_PIXIV)
+        src = str(d.source).strip() if d.source is not None else ""
+        if not src:
+            raise ValueError(f"seed_novels requires explicit non-empty source on draft {d.title!r}")
         if d.author_id is not None:
             aid = int(d.author_id)
             akey = str(d.author_source_key or aid)

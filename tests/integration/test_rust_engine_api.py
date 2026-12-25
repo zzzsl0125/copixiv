@@ -154,7 +154,7 @@ def test_http_endpoints_rust_engine_and_live_mutations(
             "/api/tag-preferences",
             json={"tag": "spoiler", "preference": "blocked", "sort_index": 0},
         )
-        assert rp.status_code in (200, 201)
+        assert rp.status_code == 200
         assert client.get("/api/novels/blocked-ids").status_code == 405
         r_blk = client.get("/api/novels", params={"only_blocked": True}).json()
         assert [n["id"] for n in r_blk["novels"]] == [2]

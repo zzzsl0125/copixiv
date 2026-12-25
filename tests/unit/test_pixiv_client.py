@@ -400,3 +400,64 @@ async def test_client_rate_limit_and_account_invalid_error_types():
             await client.user_detail(1)
     finally:
         PixivAccount.request = orig  # type: ignore[method-assign]
+
+
+@pytest.mark.asyncio
+async def test_client_401_after_reauth_marks_invalid_and_search_defaults_and_should_stop(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from copixiv.pixiv.models import PixivNovelInfo
+
+    async def _no_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr("copixiv.pixiv.client.asyncio.sleep", _no_sleep)
+    invalidated: list[str] = []
+
+    async with httpx.AsyncClient() as http_client:
+        pool = AccountPool(min_interval=0.0, cooling_duration=60.0, http_client=http_client)
+        pool.add_account(
+            PixivAccount(
+                token_info=TokenInfo(token="tok_revoked", username="revoked", valid=True),
+                min_interval=0.0,
+                cooling_duration=60.0,
+                http_client=http_client,
+                on_invalid=invalidated.append,
+            )
+        )
+        client = PixivClient(pool, max_concurrency=1)
+
+        with respx.mock:
+            auth_route = respx.post("https://oauth.secure.pixiv.net/auth/token").mock(
+                return_value=httpx.Response(200, json={"response": {"access_token": "tok"}})
+            )
+            api_route = respx.get("https://app-api.pixiv.net/v1/user/detail").mock(
+                return_value=httpx.Response(401, text="Unauthorized")
+            )
+            with pytest.raises(RuntimeError, match="No valid Pixiv accounts"):
+                await client.user_detail(1)
+            assert pool.accounts[0].status == AccountStatus.INVALID
+            assert invalidated == ["tok_revoked"]
+            assert auth_route.call_count == 2
+            assert api_route.call_count == 2
+
+    # search_novel empty-string fallbacks match signature defaults
+    async with httpx.AsyncClient() as http_client:
+        pool = _make_pool("ok", http_client=http_client)
+        client = PixivClient(pool, max_concurrency=1)
+        with respx.mock:
+            respx.post("https://oauth.secure.pixiv.net/auth/token").mock(
+                return_value=httpx.Response(200, json={"response": {"access_token": "tok"}})
+            )
+            route = respx.get("https://app-api.pixiv.net/v1/search/novel").mock(
+                return_value=httpx.Response(200, json={"novels": []})
+            )
+            await client.search_novel("kw", search_type="", order="")
+            params = route.calls[0].request.url.params
+            assert params["search_target"] == "keyword"
+            assert params["sort"] == "popular_desc"
+
+    # _should_stop falls through to fetch_minlike even if create_date fails to parse
+    item = PixivNovelInfo(id=1, total_bookmarks=5, create_date="not-a-date")
+    assert PixivClient._should_stop(item, datetime(2026, 1, 1), 100) is True
+    assert PixivClient._should_stop(item, datetime(2026, 1, 1), 1) is False

@@ -230,8 +230,9 @@ def test_rust_engine_full_reference_oracle(
     oracle_rows = _oracle_matches(rows, blocked, exclude_blocked_default, query)
     oracle_ids = sorted(r.id for r in oracle_rows)
 
-    matching_ids = engine.list_matching_ids(query)
-    assert matching_ids == oracle_ids
+    matching_nids, matching_sids = engine.list_matching_keys(query)
+    assert matching_nids == oracle_ids
+    assert matching_sids == []
     count_res = engine.count_novels(query, cap=10_000)
     assert count_res.truncated is False
     assert count_res.count == len(oracle_ids)
@@ -260,10 +261,9 @@ def test_rust_engine_full_reference_oracle(
     if order_by != "random":
         expected_sorted = [r.id for r in _oracle_sort(oracle_rows, order_by, descending)]
         assert collected == expected_sorted
-        assert (
-            engine.sort_ids(list(reversed(oracle_ids)), order_by=order_by, descending=descending)
-            == expected_sorted
-        )
+        assert engine.sort_keys(list(reversed(oracle_ids)), [], order_by=order_by, descending=descending) == [
+            (False, nid) for nid in expected_sorted
+        ]
         first_page = engine.query_novel_rows(
             query, order_by=order_by, descending=descending, limit=len(rows) + 10
         )
@@ -283,7 +283,7 @@ def test_rust_engine_incremental_upsert_and_delete_roundtrip(rows: list[SlimNove
     engine.apply_delta(delete_ids=to_delete)
 
     remaining = set(all_ids) - set(to_delete)
-    assert set(engine.list_matching_ids(EngineQuery())) == remaining
+    assert set(engine.list_matching_keys(EngineQuery())[0]) == remaining
     assert engine.count_novels(EngineQuery(), cap=10_000).count == len(remaining)
     assert engine.get_novel_rows_by_ids(to_delete) == []
 

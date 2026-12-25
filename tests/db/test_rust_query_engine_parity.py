@@ -36,7 +36,7 @@ from copixiv.features.novels.schemas import NovelBase
 from copixiv.features.series.repo import SQLAlchemySeriesRepository
 from copixiv.features.system.repo import SQLAlchemySettingRepository
 from copixiv.features.tags.repo import SQLAlchemyTagRepository
-from copixiv.query_engine.sync import attach_and_start_engine
+from copixiv.query_engine.sync import BackgroundRebuilder, attach_and_start_engine
 
 
 def _ascii_lower(s: str) -> str:
@@ -418,10 +418,18 @@ def _assert_db_oracle_parity(session_factory, engine, specs: list[QuerySpec]) ->
                 exp_scope_sids,
             )
 
-        req_ids = [r["id"] for r in rows[:3]] + [999999]
+        req_ids = [r["id"] for r in rows[:3] if not r["is_series"]] + [999999]
         cards = rs_repo.get_novel_cards_by_ids(req_ids)
         assert [c.id for c in cards] == [nid for nid in req_ids if nid in by_id]
         _assert_cards_equal(cards, "get_novel_cards_by_ids")
+
+        req_series_ids = [r["series_id"] for r in rows[:3] if r["is_series"]]
+        if req_series_ids:
+            mixed_cards = rs_repo.get_cards_by_keys(
+                [r["id"] for r in rows[:3] if not r["is_series"]],
+                req_series_ids,
+            )
+            _assert_cards_equal(mixed_cards, "get_cards_by_keys")
 
         all_nids = [r["id"] for r in rows if not r["is_series"]] + [999999]
         all_sids = [r["series_id"] for r in rows if r["is_series"]] + [999999]
@@ -629,6 +637,7 @@ def test_raw_session_bypass_uow_and_savepoint_isolation(committed_session_factor
                 author_id=10,
                 likes=777,
                 tags=["raw_tag"],
+                source="pixiv",
                 source_key="501",
                 create_time=now,
             )
@@ -647,6 +656,7 @@ def test_raw_session_bypass_uow_and_savepoint_isolation(committed_session_factor
                 title="OuterKept",
                 author_id=10,
                 tags=["kept_tag"],
+                source="pixiv",
                 source_key="502",
                 create_time=now,
             )
@@ -658,6 +668,7 @@ def test_raw_session_bypass_uow_and_savepoint_isolation(committed_session_factor
                     title="InnerSavepointAborted",
                     author_id=10,
                     tags=["aborted_sp_tag"],
+                    source="pixiv",
                     source_key="503",
                     create_time=now,
                 )
@@ -678,6 +689,7 @@ def test_raw_session_bypass_uow_and_savepoint_isolation(committed_session_factor
                     id=504,
                     title="InnerCommitOuterAbort",
                     author_id=10,
+                    source="pixiv",
                     source_key="504",
                     create_time=now,
                 )
@@ -709,6 +721,7 @@ def test_pool_size_one_no_deadlock_on_after_transaction_end(pg_test_engine, comm
                     title="PoolOneCheck",
                     likes=42,
                     tags=["pool1"],
+                    source="pixiv",
                     source_key="801",
                     create_time=datetime(2025, 6, 2, 12, 0, tzinfo=UTC),
                 )
@@ -786,6 +799,7 @@ def test_concurrent_readers_writers_and_self_healing_rebuild(committed_session_f
     store_module = importlib.util.find_spec("copixiv.query_engine.sync")
     assert store_module is not None
     detach_engine_runtime(committed_session_factory)
+    monkeypatch.setattr(BackgroundRebuilder, "_BASE_BACKOFF_SEC", 0.0)
     eng2 = attach_and_start_engine(store, build_initial=True)
 
     orig_fetch = PgSnapshotStore.fetch_delta_payload
@@ -815,6 +829,7 @@ def test_concurrent_readers_writers_and_self_healing_rebuild(committed_session_f
                 id=3001,
                 title="NeedRebuildRow",
                 author_id=10,
+                source="pixiv",
                 source_key="3001",
                 create_time=datetime(2025, 6, 2, 12, 0, tzinfo=UTC),
             )
@@ -829,6 +844,7 @@ def test_concurrent_readers_writers_and_self_healing_rebuild(committed_session_f
                 id=3002,
                 title="HealedRow",
                 author_id=10,
+                source="pixiv",
                 source_key="3002",
                 create_time=datetime(2025, 6, 2, 12, 0, tzinfo=UTC),
             )

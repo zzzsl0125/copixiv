@@ -178,3 +178,51 @@ def test_extract_legacy_settings_from_v2_config(tmp_path: Path):
         "telegram_bot_token": "123456:TESTTOKEN",
         "telegram_chat_id": "5947378292",
     }
+
+
+def test_load_config_raises_for_missing_explicit_path(tmp_path: Path):
+    with pytest.raises(FileNotFoundError, match="Config file not found"):
+        load_config(tmp_path / "does_not_exist.yaml")
+
+
+@pytest.mark.asyncio
+async def test_cidr_rejects_missing_peer_and_csrf_checks_all_fetch_site_headers():
+    from copixiv.middleware import AllowedCidrMiddleware, CsrfProtectionMiddleware
+
+    async def _ok(_scope, _receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def _noop_receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def _invoke(mw, scope) -> int:
+        sent: list[dict] = []
+
+        async def _send(msg):
+            sent.append(msg)
+
+        await mw(scope, _noop_receive, _send)
+        return int(sent[0]["status"])
+
+    cidr = AllowedCidrMiddleware(_ok, allowed_cidrs=["127.0.0.0/8", "::1/128"])
+    assert await _invoke(cidr, {"type": "http", "headers": []}) == 403
+    assert await _invoke(cidr, {"type": "http", "client": (None, 0), "headers": []}) == 403
+    assert await _invoke(cidr, {"type": "http", "client": ("", 0), "headers": []}) == 403
+    assert await _invoke(cidr, {"type": "http", "client": ("127.0.0.1", 1234), "headers": []}) == 200
+
+    csrf = CsrfProtectionMiddleware(_ok)
+    assert (
+        await _invoke(
+            csrf,
+            {
+                "type": "http",
+                "method": "POST",
+                "headers": [
+                    (b"sec-fetch-site", b"same-origin"),
+                    (b"sec-fetch-site", b"cross-site"),
+                ],
+            },
+        )
+        == 403
+    )

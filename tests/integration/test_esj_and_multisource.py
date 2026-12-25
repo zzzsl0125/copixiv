@@ -559,7 +559,10 @@ def test_cross_source_novel_hydration_and_dynamic_esj_base_url(
         def _check(ser_url: str, ch_url: str, esj_sync: bool) -> None:
             for rows in (
                 client.get("/api/novels", params={"order_by": "id", "per_page": 20}).json()["novels"],
-                client.post("/api/novels/by-ids", json={"novel_ids": [esj_nid, 5002, 200]}).json()["novels"],
+                client.post(
+                    "/api/novels/by-ids",
+                    json={"novel_ids": [5002, 200], "series_ids": [esj_sid]},
+                ).json()["novels"],
             ):
                 m = {i["id"]: i for i in rows}
                 assert (m[esj_nid]["is_series"], m[esj_nid]["external_url"], m[esj_nid]["can_sync"]) == (

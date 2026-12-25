@@ -171,3 +171,66 @@ def test_replace_content_and_body_locked_guards(db_session_factory, tmp_path: Pa
             files={"file": ("full.txt", b"hello", "text/plain")},
         )
         assert missing_resp.status_code == 404
+
+        # 7. Replacing SOURCE_LOCAL body updates source_key fingerprint and rejects duplicates
+        from copixiv.sources.local import body_fingerprint
+
+        local_a = tmp_path / "download" / "local" / "a.txt"
+        local_b = tmp_path / "download" / "local" / "b.txt"
+        local_a.parent.mkdir(parents=True, exist_ok=True)
+        local_a.write_text("本地书甲原始正文", encoding="utf-8")
+        local_b.write_text("本地书乙原始正文", encoding="utf-8")
+        with uow.begin():
+            uow.session.add_all(
+                [
+                    models.Novel(
+                        id=200101,
+                        title="本地甲",
+                        author_id=None,
+                        path=str(local_a),
+                        likes=0,
+                        views=0,
+                        char_count=8,
+                        has_epub=False,
+                        file_missing=False,
+                        tags=[],
+                        is_favourite=False,
+                        source="local",
+                        source_key=body_fingerprint("本地书甲原始正文"),
+                    ),
+                    models.Novel(
+                        id=200102,
+                        title="本地乙",
+                        author_id=None,
+                        path=str(local_b),
+                        likes=0,
+                        views=0,
+                        char_count=8,
+                        has_epub=False,
+                        file_missing=False,
+                        tags=[],
+                        is_favourite=False,
+                        source="local",
+                        source_key=body_fingerprint("本地书乙原始正文"),
+                    ),
+                ]
+            )
+
+        dup_resp = client.put(
+            "/api/novels/200101/content",
+            files={"file": ("dup.txt", "本地书乙原始正文".encode(), "text/plain")},
+        )
+        assert dup_resp.status_code == 400
+        assert local_a.read_text(encoding="utf-8") == "本地书甲原始正文"
+
+        new_local_body = "本地书甲替换后的全新正文"
+        ok_resp = client.put(
+            "/api/novels/200101/content",
+            files={"file": ("new.txt", new_local_body.encode("utf-8"), "text/plain")},
+        )
+        assert ok_resp.status_code == 200
+        assert local_a.read_text(encoding="utf-8") == new_local_body
+        with uow.begin(read_only=True):
+            refreshed = uow.session.get(models.Novel, 200101)
+            assert refreshed is not None
+            assert refreshed.source_key == body_fingerprint(new_local_body)

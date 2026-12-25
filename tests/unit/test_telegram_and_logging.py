@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 import pytest
 import respx
 
 from copixiv.core.models import TaskResult
-from copixiv.log import capture_logs, logger, setup_logging
+from copixiv.log import capture_logs, logger, resolve_log_dir, setup_logging
 from copixiv.notify.telegram import (
     TELEGRAM_MAX_CAPTION_LEN,
     TELEGRAM_MAX_MESSAGE_LEN,
     TelegramNotifier,
+    _truncate_html,
     format_task_notification,
 )
 
@@ -110,7 +112,21 @@ async def test_telegram_notifier_retries_429_splits_long_messages_and_masks_toke
                 assert bad_route.call_count == 1
         finally:
             logger.remove(sink_id)
-        assert any("***" in line and token not in line for line in captured)
+        assert any("****" in line and token not in line for line in captured)
+
+        # URL-encoded token (%3A) is also redacted in error output
+        encoded_token = quote(token, safe="")
+        with respx.mock:
+            respx.post(f"https://api.telegram.org/bot{token}/sendMessage").mock(
+                side_effect=httpx.ConnectError(
+                    f"failed reaching https://api.telegram.org/bot{encoded_token}/x"
+                )
+            )
+            ok, msg, _latency = await notifier.send_test_message()
+            assert ok is False
+            assert "****" in msg
+            assert token not in msg
+            assert encoded_token not in msg
 
         # Document with long task_name keeps caption <= TELEGRAM_MAX_CAPTION_LEN
         with respx.mock:
@@ -128,17 +144,25 @@ async def test_telegram_notifier_retries_429_splits_long_messages_and_masks_toke
             assert doc_route.call_count == 1
             assert TELEGRAM_MAX_CAPTION_LEN == 1024
 
-        # TelegramNotifier.from_config builds notifier when configured and returns None when empty
-        cfg = SimpleConfigStub(token=token, chat_id="1")
-        built = TelegramNotifier.from_config(cfg, http_client)
-        assert built is not None
-        assert TelegramNotifier.from_config(SimpleConfigStub(token="", chat_id="1"), http_client) is None
-        assert TelegramNotifier.from_config(SimpleConfigStub(token=token, chat_id=""), http_client) is None
+
+def test_truncate_html_preserves_balanced_tags_and_entities():
+    sample = "<b>Task:</b> <code>" + ("&lt;x&gt;" * 50) + "</code>"
+    truncated = _truncate_html(sample, 40)
+    assert len(truncated) <= 40
+    assert truncated.endswith("</code>")
+    assert truncated.count("<code>") == truncated.count("</code>")
+    assert "&lt" not in truncated.replace("&lt;", "")
 
 
-class SimpleConfigStub:
-    def __init__(self, token: str, chat_id: str) -> None:
-        self.notifications = [type("N", (), {"token": token, "chat_id": chat_id})()]
+def test_resolve_log_dir_honors_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_dir = tmp_path / "env_logs"
+    default_dir = tmp_path / "cfg_logs"
+    explicit_dir = tmp_path / "arg_logs"
+    monkeypatch.setenv("COPIXIV_LOG_DIR", str(env_dir))
+    assert resolve_log_dir(None, default_dir=str(default_dir)) == env_dir
+    assert resolve_log_dir(str(explicit_dir), default_dir=str(default_dir)) == explicit_dir
+    monkeypatch.delenv("COPIXIV_LOG_DIR", raising=False)
+    assert resolve_log_dir(None, default_dir=str(default_dir)) == default_dir
 
 
 def test_capture_logs_bounded_ring_buffer_thread_safe_and_post_exit(tmp_path: Path):

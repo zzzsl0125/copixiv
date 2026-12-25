@@ -126,7 +126,7 @@ def test_orm_author_name_update_syncs_unfolded_novels_and_folded_series(committe
 
     with committed_session_factory() as s:
         repo = SQLAlchemyNovelRepository(s)
-        cards = {c.id: c for c in repo.get_novel_cards_by_ids([6001, 6002])}
+        cards = {c.id: c for c in repo.get_cards_by_keys([6001], [600])}
         assert cards[6001].author_name == "RenamedPixAuth"
         assert cards[6002].author_name == "RenamedEsjAuth"
         assert cards[6002].is_series is True

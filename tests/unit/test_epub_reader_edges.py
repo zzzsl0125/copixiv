@@ -152,3 +152,10 @@ def test_read_epub_concurrent_and_cumulative_byte_bounds(monkeypatch: pytest.Mon
     assert parsed_mb.author_name == "简体作者"
     assert "這是繁體中文小說正文內容" in parsed_mb.body
     assert "这是简体中文小说正文内容" in parsed_mb.body
+
+    # Severely corrupt undecodable chapter bytes are rejected under strict decoding
+    corrupt_epub = make_minimal_epub(
+        chapters={"OEBPS/ch1.xhtml": b"\xff\xfe\x00\x00" + b"\x80\x81\x82\x83" * 20}
+    )
+    with pytest.raises(reader.EpubReadError, match=reader.EPUB_INVALID_ERROR):
+        reader.read_epub(corrupt_epub)

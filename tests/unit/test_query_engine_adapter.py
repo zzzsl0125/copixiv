@@ -108,15 +108,15 @@ def test_ascii_only_case_fold_cjk_and_empty_segments():
     eng = _build_engine(rows)
 
     # C-locale parity: ASCII case folds, non-ASCII 'Ñ' stays exact.
-    assert eng.list_matching_ids(EngineQuery(keyword_segments=("hello", "Ñ"))) == [1]
-    assert eng.list_matching_ids(EngineQuery(keyword_segments=("HERO",))) == [1, 2]
-    assert eng.list_matching_ids(EngineQuery(keyword_segments=("原",))) == [1, 2]
+    assert eng.list_matching_keys(EngineQuery(keyword_segments=("hello", "Ñ")))[0] == [1]
+    assert eng.list_matching_keys(EngineQuery(keyword_segments=("HERO",)))[0] == [1, 2]
+    assert eng.list_matching_keys(EngineQuery(keyword_segments=("原",)))[0] == [1, 2]
     # 1-byte ASCII query
-    assert eng.list_matching_ids(EngineQuery(keyword_segments=("a",))) == [1, 3]
+    assert eng.list_matching_keys(EngineQuery(keyword_segments=("a",)))[0] == [1, 3]
     # Joined fields match series_name + tags together
-    assert eng.list_matching_ids(EngineQuery(keyword_segments=("bob", "arc", "r-18"))) == [3]
+    assert eng.list_matching_keys(EngineQuery(keyword_segments=("bob", "arc", "r-18")))[0] == [3]
     # Case-insensitive exact tag filter
-    assert eng.list_matching_ids(EngineQuery(tags=("r-18",))) == [3]
+    assert eng.list_matching_keys(EngineQuery(tags=("r-18",)))[0] == [3]
 
 
 def test_id_create_time_sort_order_source_key_and_js_safe_random_cursor():
@@ -199,9 +199,9 @@ def test_id_create_time_sort_order_source_key_and_js_safe_random_cursor():
     ] == [250, 300]
 
     # Exact source_key filter & boolean has_epub filter
-    assert eng.list_matching_ids(EngineQuery(str_filters=(("source_key", "local-200"),))) == [200]
-    assert eng.list_matching_ids(EngineQuery(int_filters=(("has_epub", 1),))) == [100]
-    assert eng.list_matching_ids(EngineQuery(int_filters=(("has_epub", 0),))) == [200, 250, 300]
+    assert eng.list_matching_keys(EngineQuery(str_filters=(("source_key", "local-200"),)))[0] == [200]
+    assert eng.list_matching_keys(EngineQuery(int_filters=(("has_epub", 1),)))[0] == [100]
+    assert eng.list_matching_keys(EngineQuery(int_filters=(("has_epub", 0),)))[0] == [200, 250, 300]
 
     # Stateless true-random walk produces hex cursors (JS safe) and covers all 4 rows cleanly.
     seen: list[int] = []
@@ -295,12 +295,17 @@ def test_series_dockey_roundtrips_in_place_and_keeps_random_cursor_stable():
     )
     eng = _build_engine([unfolded_ch, folded_book])
 
-    initial = {r.id: r for r in eng.get_novel_rows_by_ids([101, 202])}
-    assert initial[101].series_id == 10
-    assert initial[101].is_series is False
-    assert initial[202].series_id == 20
-    assert initial[202].is_series is True
-    assert initial[202].source_key == "20"
+    # get_novel_rows_by_ids only returns DocKey::Novel rows; folded series live under get_series_rows_by_ids.
+    initial_novels = {r.id: r for r in eng.get_novel_rows_by_ids([101, 202])}
+    assert set(initial_novels) == {101}
+    assert initial_novels[101].series_id == 10
+    assert initial_novels[101].is_series is False
+    initial_series = eng.get_series_rows_by_ids([20])
+    assert len(initial_series) == 1
+    assert initial_series[0].id == 202
+    assert initial_series[0].series_id == 20
+    assert initial_series[0].is_series is True
+    assert initial_series[0].source_key == "20"
 
     # Update folded series 20 in-place with a new representative chapter 203 (NO delete_series_ids needed!)
     # Also pass delete_series_ids=[10] (unfolded series) -> must NOT remove unfolded chapter 101!
@@ -319,10 +324,111 @@ def test_series_dockey_roundtrips_in_place_and_keeps_random_cursor_stable():
         ],
         delete_series_ids=[10],
     )
-    updated = {r.id: r for r in eng.get_novel_rows_by_ids([101, 102, 202, 203])}
-    assert set(updated) == {101, 102, 203}
-    assert updated[101].is_series is False
-    assert updated[102].is_series is False
-    assert updated[203].is_series is True
-    assert updated[203].chapter_count == 2
-    assert eng.get_series_rows_by_ids([20])[0].id == 203
+    updated_novels = {r.id: r for r in eng.get_novel_rows_by_ids([101, 102, 202, 203])}
+    assert set(updated_novels) == {101, 102}
+    assert updated_novels[101].is_series is False
+    assert updated_novels[102].is_series is False
+    updated_series = eng.get_series_rows_by_ids([20])
+    assert len(updated_series) == 1
+    assert updated_series[0].id == 203
+    assert updated_series[0].is_series is True
+    assert updated_series[0].chapter_count == 2
+
+
+def test_background_rebuilder_records_error_and_backs_off():
+    from copixiv.query_engine.sync import BackgroundRebuilder
+
+    calls = 0
+
+    class _FailingStore:
+        def stream_snapshot(self, consume_total, consume_batch, batch_size=2000):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("pg down")
+            consume_total(0)
+            return [], True
+
+    eng = RustNovelQueryEngine()
+    rebuilder = BackgroundRebuilder(_FailingStore(), eng)
+    rebuilder.schedule()
+    assert rebuilder.wait(timeout=5.0) is True
+    assert isinstance(rebuilder.last_error, RuntimeError)
+    assert eng.needs_rebuild() is True
+    assert calls == 1
+
+    # Immediate re-schedule is suppressed by backoff (no retry storm).
+    rebuilder.schedule()
+    assert rebuilder.wait(timeout=5.0) is True
+    assert calls == 1
+
+    # Forced schedule recovers and clears last_error.
+    rebuilder.schedule(force=True)
+    assert rebuilder.wait(timeout=5.0) is True
+    assert rebuilder.last_error is None
+    assert eng.needs_rebuild() is False
+    assert calls == 2
+    rebuilder.close()
+
+
+def test_attach_engine_runtime_does_not_leak_and_sync_explicit_engine():
+    import gc
+    import weakref
+
+    from sqlalchemy.orm import sessionmaker
+
+    from copixiv.db.delta import attach_engine_runtime, detach_engine_runtime, sync_engine_if_needed
+
+    sf = sessionmaker()
+    sf_ref = weakref.ref(sf)
+    eng = _build_engine([_row(1, title="A")])
+    detached = []
+
+    def _hook(_delta):
+        return None
+
+    attach_engine_runtime(sf, eng, _hook, on_detach=lambda: detached.append(True))
+    detach_engine_runtime(sf)
+    assert detached == [True]
+
+    del sf
+    gc.collect()
+    assert sf_ref() is None
+
+    # Even without explicit detach, delta.py holds no global strong reference to session_factory.
+    def _attach_without_detach():
+        sf2 = sessionmaker()
+        ref = weakref.ref(sf2)
+        eng_local = _build_engine([_row(1, title="C")])
+
+        def _noncyclic_hook(_delta):
+            return None
+
+        attach_engine_runtime(sf2, eng_local, _noncyclic_hook, on_detach=lambda: None)
+        return ref
+
+    sf2_ref = _attach_without_detach()
+    gc.collect()
+    assert sf2_ref() is None
+
+    # sync_engine_if_needed with explicit engine schedules rebuild via rebuilder when hook is absent.
+    scheduled = []
+
+    class _DummyRebuilder:
+        def is_busy(self):
+            return False
+
+        def schedule(self, *, force: bool = False):
+            scheduled.append(force)
+
+        def wait(self, timeout: float = 60.0):
+            return True
+
+    class _DummySession:
+        info: dict = {}
+
+    eng2 = _build_engine([_row(1, title="B")])
+    eng2.attach_rebuilder(_DummyRebuilder())
+    eng2.mark_needs_rebuild()
+    sync_engine_if_needed(_DummySession(), engine=eng2)
+    assert scheduled == [False]

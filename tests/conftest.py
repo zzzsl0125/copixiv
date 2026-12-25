@@ -125,7 +125,7 @@ class FakePixivClient:
 
 
 def _reset_test_schema(engine, test_db_url: str) -> None:
-    """Reset the test database schema via pure ``alembic upgrade head`` (Phase 6 baseline)."""
+    """Reset the test database schema via pure ``alembic upgrade head``."""
     db_name = make_url(test_db_url).database or ""
     assert "test" in db_name.lower(), f"Refusing schema reset on non-test DB: {db_name!r}"
 

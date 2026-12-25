@@ -239,18 +239,29 @@ async def test_fetch_author_novels_cooldown_force_and_jp_placeholder(
     with uow.begin():
         uow.session.add_all(
             [
-                models.Author(author_id=101, author_name="Fresh", last_update=now, source_key="101"),
                 models.Author(
-                    author_id=102, author_name="Stale", last_update=now - timedelta(days=2), source_key="102"
+                    author_id=101, author_name="Fresh", last_update=now, source="pixiv", source_key="101"
+                ),
+                models.Author(
+                    author_id=102,
+                    author_name="Stale",
+                    last_update=now - timedelta(days=2),
+                    source="pixiv",
+                    source_key="102",
                 ),
                 models.Author(
                     author_id=103,
                     author_name="DriftOk",
                     last_update=now - timedelta(hours=23, minutes=5),
+                    source="pixiv",
                     source_key="103",
                 ),
                 models.Author(
-                    author_id=104, author_name="Cool", last_update=now - timedelta(hours=22), source_key="104"
+                    author_id=104,
+                    author_name="Cool",
+                    last_update=now - timedelta(hours=22),
+                    source="pixiv",
+                    source_key="104",
                 ),
             ]
         )

@@ -633,3 +633,77 @@ async def test_parse_book_list_and_author_feed():
                 await plugin.fetch_author_feed(["name:Blocked"], _rt(), ())
     finally:
         await hm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_esj_redirect_login_verification_reauth_retry_and_immutable_labels(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from copixiv.sources.esj.client import ESJ_CATEGORY_LABELS, ESJ_SORT_LABELS
+
+    with pytest.raises(TypeError):
+        ESJ_CATEGORY_LABELS[99] = "x"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        ESJ_SORT_LABELS[99] = "x"  # type: ignore[index]
+
+    sleeps: list[float] = []
+
+    async def _fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+
+    monkeypatch.setattr("copixiv.sources.esj.client.asyncio.sleep", _fake_sleep)
+
+    hm = SourceHttpManager()
+    try:
+        client = EsjClient(http_manager=hm, default_request_interval=0.0)
+        rt, pw = _rt(), _pw_cred()
+
+        # Non-login 302 redirect in test_connection must NOT be flagged as unauthenticated
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(f"{_ESJ}/my/profile").mock(
+                return_value=httpx.Response(302, headers={"Location": "/my/profile/"})
+            )
+            res = await client.test_connection(rt, [_cookie_cred()])
+            assert res.ok is True
+
+        # HTTP 200 non-JSON HTML error page on login must fail & NOT cache session
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post(f"{_ESJ}/inc/mem_login.php").mock(
+                return_value=httpx.Response(200, text="<p>wrong password</p>")
+            )
+            with pytest.raises(EsjRequestError, match="登录失败"):
+                await client.fetch_book_html("1", rt, [pw])
+            assert len(client._logged_in_sessions) == 0
+
+        # Expired session triggers one re-auth + retry on fetch_book_html
+        with respx.mock(assert_all_called=True) as mock:
+            lr = mock.post(f"{_ESJ}/inc/mem_login.php").mock(
+                return_value=httpx.Response(200, json={"status": 200}, headers={"Set-Cookie": "s=ok; Path=/"})
+            )
+            br = mock.get(f"{_ESJ}/detail/2.html").mock(
+                side_effect=[
+                    httpx.Response(200, text='<form action="/inc/mem_login.php"><input name="pwd"></form>'),
+                    httpx.Response(200, text='<div class="book-detail"><h2>OK</h2></div>'),
+                ]
+            )
+            html = await client.fetch_book_html("2", rt, [pw])
+            assert "OK" in html
+            assert lr.call_count == 2
+            assert br.call_count == 2
+
+        # Transient 429 (with Retry-After) + 500 retry and eventually succeed
+        sleeps.clear()
+        with respx.mock(assert_all_called=True) as mock:
+            route = mock.get(f"{_ESJ}/detail/3.html").mock(
+                side_effect=[
+                    httpx.Response(429, headers={"Retry-After": "3"}),
+                    httpx.Response(500, text="err"),
+                    httpx.Response(200, text='<div class="book-detail"><h2>Retried</h2></div>'),
+                ]
+            )
+            html = await client.fetch_book_html("3", rt, ())
+            assert "Retried" in html
+            assert route.call_count == 3
+            assert sleeps[0] == 3.0
+    finally:
+        await hm.aclose()

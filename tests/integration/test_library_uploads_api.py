@@ -22,7 +22,9 @@ def test_library_uploads_http_contract(
     txt_bytes = "这是HTTP上传的TXT正文内容".encode()
 
     with db_session_factory() as session:
-        session.add(models.Author(author_id=9001, source="esj", source_key="uid:9001", author_name="ESJ预设作者"))
+        session.add(
+            models.Author(author_id=9001, source="esj", source_key="uid:9001", author_name="ESJ预设作者")
+        )
         session.commit()
 
     with TestClient(app, base_url="http://localhost") as client:

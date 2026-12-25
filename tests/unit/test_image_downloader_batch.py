@@ -158,6 +158,28 @@ async def test_image_downloader_async_respx_retries_corrupt_and_permanent_404(
         assert sleep_calls == 0
         assert not blob_target.exists()
 
+        # HTTP 429 honors Retry-After header
+        waits: list[float] = []
+
+        async def _record_sleep(sec: float) -> None:
+            waits.append(sec)
+
+        monkeypatch.setattr("copixiv.storage.image_downloader.asyncio.sleep", _record_sleep)
+        rl_target = tmp_path / "0000" / "10_u_6.png"
+        with respx.mock:
+            rl_route = respx.get("https://i.pximg.net/rl.png").mock(
+                side_effect=[
+                    httpx.Response(429, headers={"Retry-After": "7"}),
+                    httpx.Response(200, content=png_bytes),
+                ]
+            )
+            assert (
+                await downloader.download_image("https://i.pximg.net/rl.png", rl_target, root=tmp_path)
+                is True
+            )
+            assert rl_route.call_count == 2
+            assert waits == [7.0]
+
 
 @pytest.mark.asyncio
 async def test_asset_batches_isolate_overlapping_and_disjoint_novels_without_rescan(
@@ -351,6 +373,7 @@ async def test_fetch_novel_and_assets_has_epub_only_none_when_stored_path_and_no
                 pipeline,
                 stored_path=None,
                 asset_batch=batch1,
+                existing_novel_id=77,
             )
             await batch1.await_all()
             assert draft_new is not None
@@ -367,6 +390,7 @@ async def test_fetch_novel_and_assets_has_epub_only_none_when_stored_path_and_no
                 pipeline,
                 stored_path=expected_path,
                 asset_batch=batch2,
+                existing_novel_id=77,
             )
             await batch2.await_all()
             assert draft_existing is not None

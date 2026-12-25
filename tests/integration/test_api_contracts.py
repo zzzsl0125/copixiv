@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from tests.conftest import DEFAULT_TEST_DB_URL
 from tests.factories import make_local_novel, make_test_app, seed_novels
 
 from copixiv.app import create_app
@@ -62,11 +63,14 @@ def test_security_middlewares_cidr_host_and_csrf(db_session_factory, tmp_path: P
                 ).status_code
                 == 403
             )
-        assert client.post(
-            "/api/tag-preferences",
-            json={"tag": "csrf_ok", "preference": "blocked"},
-            headers={"Origin": "http://localhost", "Sec-Fetch-Site": "same-origin"},
-        ).status_code in (200, 201)
+        assert (
+            client.post(
+                "/api/tag-preferences",
+                json={"tag": "csrf_ok", "preference": "blocked"},
+                headers={"Origin": "http://localhost", "Sec-Fetch-Site": "same-origin"},
+            ).status_code
+            == 200
+        )
 
     async def _asgi() -> tuple[int, int, int]:
         async def _ok(_s, _r, send):
@@ -236,9 +240,7 @@ def test_lifespan_defers_runtime_init_and_cleans_up_resources(
     assert gc.is_closed
     assert detached == [True]
 
-    test_db_url = os.environ.get(
-        "COPIXIV_TEST_DATABASE_URL", "postgresql+psycopg2://postgres@127.0.0.1:5433/copixiv_test"
-    )
+    test_db_url = os.environ.get("COPIXIV_TEST_DATABASE_URL", DEFAULT_TEST_DB_URL)
     eng = create_database_engine(test_db_url)
     disposed: list[bool] = []
     orig_disp = eng.dispose
@@ -350,7 +352,7 @@ def test_failed_novels_list_join_removed_endpoints_and_batch_contracts(
                 )
             ],
         )
-        uow.session.add(make_local_novel(-501, title="LocalBook", author_id=7, path=str(tmp_path / "l.txt")))
+        uow.session.add(make_local_novel(1501, title="LocalBook", author_id=7, path=str(tmp_path / "l.txt")))
         repo = FailedNovelRepository(uow.session)
         repo.record("pixiv", "501", "network timeout", title=None)
         repo.record("pixiv", "502", "not found", title="Explicit Title")
@@ -384,7 +386,7 @@ def test_failed_novels_list_join_removed_endpoints_and_batch_contracts(
             json={"operation": "add_tags", "scope": {"novel_ids": [501, 501]}, "tags": ["batch_ok"]},
         ).json() == {"matched": 1, "affected": 1}
         assert client.post(
-            "/api/novels/batch-metadata", json={"scope": {"novel_ids": [-501, 501, 501]}, "apply": False}
+            "/api/novels/batch-metadata", json={"scope": {"novel_ids": [1501, 501, 501]}, "apply": False}
         ).json() == {"matched": 2, "applicable": 1, "skipped": 1, "affected": 0}
         assert (
             client.post(
@@ -396,6 +398,6 @@ def test_failed_novels_list_join_removed_endpoints_and_batch_contracts(
             "path": "Auth7/PixivBook_501.txt"
         }
         assert (
-            client.post("/api/novels/batch-export", json={"novel_ids": [501, -501, 501]}).json()["matched"]
+            client.post("/api/novels/batch-export", json={"novel_ids": [501, 1501, 501]}).json()["matched"]
             == 2
         )

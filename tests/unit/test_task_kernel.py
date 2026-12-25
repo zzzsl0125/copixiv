@@ -110,12 +110,26 @@ def test_cron_next_occurrence_fire_due_and_locking(monkeypatch: pytest.MonkeyPat
 
     rows = [
         SimpleNamespace(
-            id=1, name="due", task="unit_cron", cron="0 * * * *", params={"x": 1}, is_enabled=True
+            id=1,
+            name="due",
+            task="unit_cron",
+            cron="0 * * * *",
+            params={"x": 1},
+            is_enabled=True,
+            notify=True,
         ),
-        SimpleNamespace(id=2, name="late", task="unit_cron", cron="0 * * * *", params={}, is_enabled=True),
-        SimpleNamespace(id=3, name="off", task="unit_cron", cron="0 * * * *", params={}, is_enabled=False),
-        SimpleNamespace(id=4, name="missing", task="no_such", cron="0 * * * *", params={}, is_enabled=True),
-        SimpleNamespace(id=5, name="bad", task="unit_cron", cron="bad", params={}, is_enabled=True),
+        SimpleNamespace(
+            id=2, name="late", task="unit_cron", cron="0 * * * *", params={}, is_enabled=True, notify=True
+        ),
+        SimpleNamespace(
+            id=3, name="off", task="unit_cron", cron="0 * * * *", params={}, is_enabled=False, notify=True
+        ),
+        SimpleNamespace(
+            id=4, name="missing", task="no_such", cron="0 * * * *", params={}, is_enabled=True, notify=True
+        ),
+        SimpleNamespace(
+            id=5, name="bad", task="unit_cron", cron="bad", params={}, is_enabled=True, notify=True
+        ),
     ]
 
     class _FakeSess:
@@ -359,3 +373,38 @@ async def test_task_executor_lifecycle_timeouts_and_notify_override(monkeypatch:
             notify=override,
         )  # type: ignore[arg-type]
         assert bool(ntf.calls) is expect
+
+
+@pytest.mark.asyncio
+async def test_task_executor_timeout_sets_cancel_event_for_threaded_task():
+    ex = TaskExecutor(session_factory=None, deps={})
+    rec, ntf = _FakeRecorder(), _FakeNotifier()
+    observed_cancel = threading.Event()
+
+    def _blocking_worker(cancel_event: threading.Event) -> None:
+        if cancel_event.wait(timeout=2.0):
+            observed_cancel.set()
+
+    async def _threaded_task(ctx: TaskContext):
+        await asyncio.to_thread(_blocking_worker, ctx.cancel_event)
+        return TaskResult(summary="finished")
+
+    await ex.run_and_record(
+        registry.TaskSpec(name="threaded_timeout", description="", func=_threaded_task, timeout=0.05),
+        {},
+        99,
+        recorder=rec,
+        notifier=ntf,
+    )  # type: ignore[arg-type]
+    assert observed_cancel.wait(timeout=1.0)
+    assert rec.updates[-1][1] == "failed"
+    assert ntf.calls[-1]["error"] == "Task timed out after 0.05s"
+
+
+def test_discover_tasks_reraises_import_error(monkeypatch: pytest.MonkeyPatch):
+    def _boom(_name: str):
+        raise RuntimeError("import boom")
+
+    monkeypatch.setattr(registry.importlib, "import_module", _boom)
+    with pytest.raises(RuntimeError, match="import boom"):
+        registry.discover_tasks()
