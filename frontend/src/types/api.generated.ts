@@ -965,9 +965,10 @@ export interface paths {
          * Suggest Tag Aliases
          * @description 相似标签建议。
          *
-         *     ``offset`` 是游标（不是行偏移）：把上一次响应里的 ``next_cursor`` 原样
-         *     传回来续扫即可（``None`` 表示已扫描结束）。``target_tag=`` 模式只指名一个
-         *     target，没有「页」可续，因此忽略 ``offset`` 且 ``next_cursor`` 恒为 ``None``。
+         *     支持两种分页游标：推荐使用基于标签名的 ``after_tag``（配合响应里的
+         *     ``next_after_tag`` 与 ``exclude_targets``）；同时保留旧版 ``offset``
+         *     与 ``next_cursor`` 向后兼容。``target_tag=`` 模式只指名一个 target，
+         *     忽略分页参数且游标恒为 ``None``。
          */
         get: operations["suggest_tag_aliases_api_tag_aliases_suggest_get"];
         put?: never;
@@ -1025,6 +1026,27 @@ export interface paths {
         post?: never;
         /** Delete Tag Preference */
         delete: operations["delete_tag_preference_api_tag_preferences__pref_id__delete"];
+        options?: never;
+        head?: never;
+        /** Update Tag Preference */
+        patch: operations["update_tag_preference_api_tag_preferences__pref_id__patch"];
+        trace?: never;
+    };
+    "/api/tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Tags
+         * @description Browse or autocomplete live tags with reference counts, preferences, and alias counts.
+         */
+        get: operations["list_tags_api_tags_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -1348,6 +1370,8 @@ export interface components {
             author_id?: number | null;
             /** Files */
             files?: string[] | null;
+            /** Tags */
+            tags?: string | null;
         };
         /**
          * CredentialFieldSpecSchema
@@ -1549,6 +1573,8 @@ export interface components {
             author_id?: number | null;
             /** Exclude Blocked */
             exclude_blocked?: boolean | null;
+            /** Exclude Tags */
+            exclude_tags?: string[];
             /** Has Epub */
             has_epub?: boolean | null;
             /** Min Like */
@@ -1557,6 +1583,11 @@ export interface components {
             min_text?: number | null;
             /** Novel Ids */
             novel_ids?: number[];
+            /**
+             * Only Favourite Tags
+             * @default false
+             */
+            only_favourite_tags: boolean;
             /** Q */
             q?: string | null;
             /** Series Id */
@@ -2415,6 +2446,8 @@ export interface components {
         TagAliasSuggestListResponse: {
             /** Items */
             items: components["schemas"]["TagAliasSuggestResponse"][];
+            /** Next After Tag */
+            next_after_tag?: string | null;
             /** Next Cursor */
             next_cursor?: number | null;
         };
@@ -2432,6 +2465,13 @@ export interface components {
             name: string;
             /** Reference Count */
             reference_count: number;
+        };
+        /** TagListResponse */
+        TagListResponse: {
+            /** Items */
+            items: components["schemas"]["TagSummaryItem"][];
+            /** Total */
+            total: number;
         };
         /** TagPreferenceCreate */
         TagPreferenceCreate: {
@@ -2454,10 +2494,37 @@ export interface components {
              * @enum {string}
              */
             preference: "favourite" | "blocked";
+            /**
+             * Reference Count
+             * @default 0
+             */
+            reference_count: number;
             /** Sort Index */
             sort_index: number;
             /** Tag */
             tag: string;
+        };
+        /** TagPreferenceUpdate */
+        TagPreferenceUpdate: {
+            /**
+             * Preference
+             * @enum {string}
+             */
+            preference: "favourite" | "blocked";
+        };
+        /** TagSummaryItem */
+        TagSummaryItem: {
+            /**
+             * Alias Count
+             * @default 0
+             */
+            alias_count: number;
+            /** Name */
+            name: string;
+            /** Preference */
+            preference?: ("favourite" | "blocked") | null;
+            /** Reference Count */
+            reference_count: number;
         };
         /** TaskArgumentField */
         TaskArgumentField: {
@@ -2855,6 +2922,8 @@ export interface operations {
                 series_id?: number | null;
                 author_id?: number | null;
                 tags?: string[];
+                exclude_tags?: string[];
+                only_favourite_tags?: boolean;
                 source_key?: string | null;
                 q?: string | null;
                 min_like?: number | null;
@@ -3194,6 +3263,8 @@ export interface operations {
                 series_id?: number | null;
                 author_id?: number | null;
                 tags?: string[];
+                exclude_tags?: string[];
+                only_favourite_tags?: boolean;
                 source_key?: string | null;
                 q?: string | null;
                 min_like?: number | null;
@@ -3266,6 +3337,8 @@ export interface operations {
                 series_id?: number | null;
                 author_id?: number | null;
                 tags?: string[];
+                exclude_tags?: string[];
+                only_favourite_tags?: boolean;
                 source_key?: string | null;
                 q?: string | null;
                 min_like?: number | null;
@@ -4416,6 +4489,8 @@ export interface operations {
                 limit?: number;
                 offset?: number;
                 target_tag?: string | null;
+                after_tag?: string | null;
+                exclude_targets?: string[];
             };
             header?: never;
             path?: never;
@@ -4546,6 +4621,75 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_tag_preference_api_tag_preferences__pref_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pref_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TagPreferenceUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TagPreferenceResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_tags_api_tags_get: {
+        parameters: {
+            query?: {
+                q?: string | null;
+                limit?: number;
+                offset?: number;
+                sort?: "count" | "name";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TagListResponse"];
+                };
             };
             /** @description Validation Error */
             422: {

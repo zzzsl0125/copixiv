@@ -7,7 +7,7 @@ use crate::filter::{IntFilterField, QueryFilter, StrFilterField};
 use crate::interner::StringInterner;
 use crate::postings::PostingHandle;
 use crate::query::mask::CandidateMask;
-use crate::storage::{fxhash_ascii_lower, fxhash_bytes, EngineState};
+use crate::storage::{eq_tag_ci, eq_tag_lower, fxhash_bytes, fxhash_lower, EngineState};
 use crate::text_index::{collect_query_char_bigrams, contains_ascii_ci, SegmentMatcher};
 
 const PRECOMPUTE_INTERNER_THRESHOLD: u64 = 512;
@@ -23,6 +23,33 @@ pub enum ResidualMatcher {
 }
 
 impl EngineState {
+    fn collect_matching_tag_tids(&self, tag: &str, out: &mut SmallVec<[u32; 4]>) {
+        let lh = fxhash_lower(tag);
+        let Some(tids) = self.tag_lower_index.get(&lh) else {
+            return;
+        };
+        if tag.is_ascii() {
+            for &tid in tids {
+                if eq_tag_ci(self.tag_interner.get_str(tid), tag)
+                    && !self.tag_postings[tid as usize].is_empty()
+                    && !out.contains(&tid)
+                {
+                    out.push(tid);
+                }
+            }
+        } else {
+            let tag_lower = tag.to_lowercase();
+            for &tid in tids {
+                if eq_tag_lower(self.tag_interner.get_str(tid), &tag_lower)
+                    && !self.tag_postings[tid as usize].is_empty()
+                    && !out.contains(&tid)
+                {
+                    out.push(tid);
+                }
+            }
+        }
+    }
+
     fn build_residual_matcher(&self, matcher: SegmentMatcher, cand_len: u64) -> ResidualMatcher {
         if cand_len > PRECOMPUTE_INTERNER_THRESHOLD {
             let nl = matcher.lower.len();
@@ -231,19 +258,8 @@ impl EngineState {
         }
 
         for tag in &filter.tags {
-            let lh = fxhash_ascii_lower(tag);
-            let Some(tids) = self.tag_lower_index.get(&lh) else {
-                return (CandidateMask::Bitmap(RoaringBitmap::new()), Vec::new());
-            };
-            let mut matched_tids: SmallVec<[u32; 2]> = SmallVec::new();
-            for &tid in tids {
-                if self.tag_interner.get_str(tid).eq_ignore_ascii_case(tag) {
-                    let h = self.tag_postings[tid as usize];
-                    if !h.is_empty() {
-                        matched_tids.push(tid);
-                    }
-                }
-            }
+            let mut matched_tids: SmallVec<[u32; 4]> = SmallVec::new();
+            self.collect_matching_tag_tids(tag, &mut matched_tids);
             if matched_tids.is_empty() {
                 return (CandidateMask::Bitmap(RoaringBitmap::new()), Vec::new());
             }
@@ -258,6 +274,31 @@ impl EngineState {
                     self.tag_postings[tid as usize].union_into(&self.postings_slab, &mut tag_bm);
                 }
                 mask.intersect_bm(&tag_bm);
+            }
+            if mask.is_empty(&self.alive) {
+                return (mask, Vec::new());
+            }
+        }
+
+        if !filter.any_tags.is_empty() {
+            let mut any_tids: SmallVec<[u32; 4]> = SmallVec::new();
+            for tag in &filter.any_tags {
+                self.collect_matching_tag_tids(tag, &mut any_tids);
+            }
+            if any_tids.is_empty() {
+                return (CandidateMask::Bitmap(RoaringBitmap::new()), Vec::new());
+            }
+            if any_tids.len() == 1 {
+                mask.intersect_posting(
+                    self.tag_postings[any_tids[0] as usize],
+                    &self.postings_slab,
+                );
+            } else {
+                let mut any_bm = RoaringBitmap::new();
+                for tid in any_tids {
+                    self.tag_postings[tid as usize].union_into(&self.postings_slab, &mut any_bm);
+                }
+                mask.intersect_bm(&any_bm);
             }
             if mask.is_empty(&self.alive) {
                 return (mask, Vec::new());
@@ -387,6 +428,23 @@ impl EngineState {
             mask.subtract_bm(&self.blocked_bitmap, &self.alive);
             if mask.is_empty(&self.alive) {
                 return (mask, Vec::new());
+            }
+        }
+
+        if !filter.exclude_tags.is_empty() {
+            let mut ex_tids: SmallVec<[u32; 4]> = SmallVec::new();
+            for tag in &filter.exclude_tags {
+                self.collect_matching_tag_tids(tag, &mut ex_tids);
+            }
+            for tid in ex_tids {
+                mask.subtract_posting(
+                    self.tag_postings[tid as usize],
+                    &self.postings_slab,
+                    &self.alive,
+                );
+                if mask.is_empty(&self.alive) {
+                    return (mask, Vec::new());
+                }
             }
         }
 

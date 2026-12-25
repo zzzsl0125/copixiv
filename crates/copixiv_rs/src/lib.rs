@@ -61,6 +61,8 @@ impl PyQueryFilter {
         count_blocked = false,
         restrict_ids = None,
         exclude_ids = None,
+        exclude_tags = vec![],
+        any_tags = vec![],
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -76,6 +78,8 @@ impl PyQueryFilter {
         count_blocked: bool,
         restrict_ids: Option<Vec<i64>>,
         exclude_ids: Option<Vec<i64>>,
+        exclude_tags: Vec<String>,
+        any_tags: Vec<String>,
     ) -> PyResult<Self> {
         let mut parsed_ints = Vec::with_capacity(int_filters.len());
         for (name, val) in int_filters {
@@ -90,6 +94,8 @@ impl PyQueryFilter {
         Ok(Self {
             inner: QueryFilter {
                 tags,
+                exclude_tags,
+                any_tags,
                 keyword_segments,
                 int_filters: parsed_ints,
                 str_filters: parsed_strs,

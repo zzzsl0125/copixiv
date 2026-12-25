@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import { useSources } from '../../composables/useSources'
 import { DEFAULT_LIKE_TIERS, hexToRgba, matchLikeTier } from '../../lib/filterTiers'
 import { formatLocalDate, formatNumber } from '../../lib/utils'
@@ -16,6 +16,7 @@ const props = defineProps<{
   novel: Novel
   isActive: boolean
   tagPreferenceMap?: ReadonlyMap<string, TagPreference['preference']>
+  tagPreferences?: readonly TagPreference[]
   likeTiers?: readonly LikeFilterTier[]
   defaultExportFormat?: 'txt' | 'prefer_epub'
   batchMode?: boolean
@@ -24,6 +25,9 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   search: [type: 'author' | 'series' | 'tag', value: string | number]
+  'exclude-tag': [tag: string]
+  'set-tag-preference': [payload: { tag: string; preference: 'favourite' | 'blocked' | null }]
+  'find-similar-tag': [tag: string]
   'toggle-active': [key: string]
   'toggle-batch-select': [novel: Novel]
   'toggle-favourite': [novel: Novel]
@@ -148,23 +152,198 @@ const likeBorderStyle = computed<Record<string, string> | undefined>(() => {
   }
 })
 
-const normalizedTagPreferenceMap = computed(() => {
-  const map = props.tagPreferenceMap
-  if (!map || map.size === 0) return null
-  const next = new Map<string, TagPreference['preference']>()
-  for (const [k, v] of map.entries()) {
-    next.set(k.toLowerCase(), v)
+interface TagPrefEntry {
+  preference: TagPreference['preference']
+  sortIndex: number
+}
+
+const tagPrefLookup = computed(() => {
+  const exact = new Map<string, TagPrefEntry>()
+  const lower = new Map<string, TagPrefEntry>()
+  for (const p of props.tagPreferences ?? []) {
+    const entry: TagPrefEntry = { preference: p.preference, sortIndex: p.sort_index }
+    if (!exact.has(p.tag)) exact.set(p.tag, entry)
+    const key = p.tag.toLowerCase()
+    if (!lower.has(key)) lower.set(key, entry)
   }
-  return next
+  if (props.tagPreferenceMap && props.tagPreferenceMap.size > 0) {
+    for (const [k, v] of props.tagPreferenceMap.entries()) {
+      const entry: TagPrefEntry = { preference: v, sortIndex: Number.MAX_SAFE_INTEGER }
+      if (!exact.has(k)) exact.set(k, entry)
+      const key = k.toLowerCase()
+      if (!lower.has(key)) lower.set(key, entry)
+    }
+  }
+  return { exact, lower }
+})
+
+const getTagPrefEntry = (tag: string): TagPrefEntry | undefined =>
+  tagPrefLookup.value.exact.get(tag) ?? tagPrefLookup.value.lower.get(tag.toLowerCase())
+
+const sortedTags = computed<string[]>(() => {
+  const raw = props.novel.tags || []
+  if (raw.length <= 1) return raw
+  return raw
+    .map((tag, index) => {
+      const entry = getTagPrefEntry(tag)
+      const bucket =
+        entry?.preference === 'favourite' ? 0 : entry?.preference === 'blocked' ? 2 : 1
+      return {
+        tag,
+        index,
+        bucket,
+        sortIndex: entry?.sortIndex ?? Number.MAX_SAFE_INTEGER,
+      }
+    })
+    .sort((a, b) => {
+      if (a.bucket !== b.bucket) return a.bucket - b.bucket
+      if (a.bucket === 0 && a.sortIndex !== b.sortIndex) return a.sortIndex - b.sortIndex
+      return a.index - b.index
+    })
+    .map((item) => item.tag)
 })
 
 const getTagClass = (tag: string) => {
-  const preference =
-    props.tagPreferenceMap?.get(tag) ?? normalizedTagPreferenceMap.value?.get(tag.toLowerCase())
+  const preference = getTagPrefEntry(tag)?.preference
   if (preference === 'favourite') return 'bg-blue-100 text-blue-800 font-bold'
   if (preference === 'blocked') return 'line-through text-red-400 bg-gray-50'
   return 'bg-gray-100 text-gray-800'
 }
+
+// ---- Tag quick-action floating context menu ----
+const MENU_ESTIMATED_WIDTH = 176
+const MENU_ESTIMATED_HEIGHT = 216
+const MENU_MARGIN = 8
+
+const tagMenu = ref<{ tag: string; x: number; y: number } | null>(null)
+const tagMenuRef = ref<HTMLElement | null>(null)
+
+const tagMenuPreference = computed<TagPreference['preference'] | undefined>(() =>
+  tagMenu.value ? getTagPrefEntry(tagMenu.value.tag)?.preference : undefined,
+)
+
+function clampMenuPosition(rawX: number, rawY: number, width: number, height: number) {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1024
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 768
+  return {
+    x: Math.max(MENU_MARGIN, Math.min(rawX, vw - width - MENU_MARGIN)),
+    y: Math.max(MENU_MARGIN, Math.min(rawY, vh - height - MENU_MARGIN)),
+  }
+}
+
+function detachMenuListeners() {
+  document.removeEventListener('mousedown', handleOutsidePointer, true)
+  document.removeEventListener('contextmenu', handleOutsideContextMenu, true)
+  document.removeEventListener('keydown', handleMenuKeydown, true)
+  window.removeEventListener('scroll', closeTagMenu, true)
+  window.removeEventListener('resize', closeTagMenu)
+}
+
+function closeTagMenu() {
+  if (!tagMenu.value) return
+  tagMenu.value = null
+  detachMenuListeners()
+}
+
+function handleOutsidePointer(event: MouseEvent) {
+  if (tagMenuRef.value && tagMenuRef.value.contains(event.target as Node)) return
+  closeTagMenu()
+}
+
+function handleOutsideContextMenu(event: MouseEvent) {
+  if (tagMenuRef.value && tagMenuRef.value.contains(event.target as Node)) return
+  closeTagMenu()
+}
+
+function handleMenuKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeTagMenu()
+  }
+}
+
+function attachMenuListeners() {
+  detachMenuListeners()
+  document.addEventListener('mousedown', handleOutsidePointer, true)
+  document.addEventListener('contextmenu', handleOutsideContextMenu, true)
+  document.addEventListener('keydown', handleMenuKeydown, true)
+  window.addEventListener('scroll', closeTagMenu, true)
+  window.addEventListener('resize', closeTagMenu)
+}
+
+async function showTagMenuAt(tag: string, rawX: number, rawY: number) {
+  const initial = clampMenuPosition(rawX, rawY, MENU_ESTIMATED_WIDTH, MENU_ESTIMATED_HEIGHT)
+  tagMenu.value = { tag, x: initial.x, y: initial.y }
+  attachMenuListeners()
+  await nextTick()
+  const rect = tagMenuRef.value?.getBoundingClientRect()
+  if (rect && rect.width > 0 && rect.height > 0 && tagMenu.value) {
+    const refined = clampMenuPosition(rawX, rawY, rect.width, rect.height)
+    tagMenu.value = { ...tagMenu.value, x: refined.x, y: refined.y }
+  }
+}
+
+function openTagMenu(event: MouseEvent, tag: string) {
+  const rawX = event.clientX || (event.currentTarget as HTMLElement | null)?.getBoundingClientRect().left || 0
+  const rawY = event.clientY || (event.currentTarget as HTMLElement | null)?.getBoundingClientRect().bottom || 0
+  void showTagMenuAt(tag, rawX, rawY)
+}
+
+function openTagMenuFromElement(el: HTMLElement | null, tag: string) {
+  const rect = el?.getBoundingClientRect()
+  void showTagMenuAt(tag, rect ? rect.left : 16, rect ? rect.bottom + 4 : 16)
+}
+
+function handleTagClick(event: MouseEvent, tag: string) {
+  event.stopPropagation()
+  if (event.shiftKey) {
+    openTagMenu(event, tag)
+    return
+  }
+  closeTagMenu()
+  emit('search', 'tag', tag)
+}
+
+function runMenuFilter() {
+  if (!tagMenu.value) return
+  const tag = tagMenu.value.tag
+  closeTagMenu()
+  emit('search', 'tag', tag)
+}
+
+function runMenuExclude() {
+  if (!tagMenu.value) return
+  const tag = tagMenu.value.tag
+  closeTagMenu()
+  emit('exclude-tag', tag)
+}
+
+function runMenuToggleFavourite() {
+  if (!tagMenu.value) return
+  const tag = tagMenu.value.tag
+  const nextPref = tagMenuPreference.value === 'favourite' ? null : 'favourite'
+  closeTagMenu()
+  emit('set-tag-preference', { tag, preference: nextPref })
+}
+
+function runMenuToggleBlocked() {
+  if (!tagMenu.value) return
+  const tag = tagMenu.value.tag
+  const nextPref = tagMenuPreference.value === 'blocked' ? null : 'blocked'
+  closeTagMenu()
+  emit('set-tag-preference', { tag, preference: nextPref })
+}
+
+function runMenuFindSimilar() {
+  if (!tagMenu.value) return
+  const tag = tagMenu.value.tag
+  closeTagMenu()
+  emit('find-similar-tag', tag)
+}
+
+onBeforeUnmount(() => {
+  detachMenuListeners()
+})
 </script>
 
 <template>
@@ -230,11 +409,19 @@ const getTagClass = (tag: string) => {
 
       <div class="flex flex-wrap gap-1">
         <span
-          v-for="(tag, idx) in novel.tags || []"
-          :key="idx"
+          v-for="(tag, idx) in sortedTags"
+          :key="`${tag}-${idx}`"
+          data-testid="novel-card-tag"
+          role="button"
+          tabindex="0"
+          title="左键筛选此标签；右键或 Shift+点击打开更多操作"
           class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium cursor-pointer hover:bg-gray-200 hover:text-blue-600 transition-colors"
           :class="getTagClass(tag)"
-          @click="stopPropagation($event); emit('search', 'tag', tag)"
+          @click="handleTagClick($event, tag)"
+          @contextmenu.prevent.stop="openTagMenu($event, tag)"
+          @keydown.enter.prevent.stop="emit('search', 'tag', tag)"
+          @keydown.f10.shift.prevent.stop="openTagMenuFromElement($event.currentTarget as HTMLElement, tag)"
+          @keydown.context-menu.prevent.stop="openTagMenuFromElement($event.currentTarget as HTMLElement, tag)"
         >
           {{ tag }}
         </span>
@@ -313,5 +500,72 @@ const getTagClass = (tag: string) => {
         </div>
       </div>
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="tagMenu"
+        ref="tagMenuRef"
+        role="menu"
+        data-testid="tag-context-menu"
+        :style="{ left: `${tagMenu.x}px`, top: `${tagMenu.y}px` }"
+        class="fixed z-50 min-w-[172px] max-w-[240px] rounded-lg border border-gray-200 bg-white py-1 shadow-lg text-xs text-gray-700 select-none"
+        @click.stop
+        @contextmenu.prevent.stop
+      >
+        <div
+          class="px-3 py-1 text-[11px] font-medium text-gray-400 border-b border-gray-100 truncate"
+          :title="tagMenu.tag"
+        >
+          #{{ tagMenu.tag }}
+        </div>
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="tag-menu-filter"
+          class="w-full text-left px-3 py-1.5 hover:bg-gray-100 text-gray-700 cursor-pointer transition-colors"
+          @click="runMenuFilter"
+        >
+          筛选此标签
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="tag-menu-exclude"
+          class="w-full text-left px-3 py-1.5 hover:bg-rose-50 text-rose-600 cursor-pointer transition-colors"
+          @click="runMenuExclude"
+        >
+          临时排除此标签
+        </button>
+        <div class="my-1 border-t border-gray-100"></div>
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="tag-menu-toggle-favourite"
+          class="w-full text-left px-3 py-1.5 hover:bg-blue-50 text-blue-700 cursor-pointer transition-colors"
+          @click="runMenuToggleFavourite"
+        >
+          {{ tagMenuPreference === 'favourite' ? '取消喜爱标签' : '设为喜爱标签' }}
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="tag-menu-toggle-blocked"
+          class="w-full text-left px-3 py-1.5 hover:bg-red-50 text-red-600 cursor-pointer transition-colors"
+          @click="runMenuToggleBlocked"
+        >
+          {{ tagMenuPreference === 'blocked' ? '取消厌恶标签' : '设为厌恶标签' }}
+        </button>
+        <div class="my-1 border-t border-gray-100"></div>
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="tag-menu-find-similar"
+          class="w-full text-left px-3 py-1.5 hover:bg-gray-100 text-gray-700 cursor-pointer transition-colors"
+          @click="runMenuFindSimilar"
+        >
+          查找相似别名
+        </button>
+      </div>
+    </Teleport>
   </div>
 </template>

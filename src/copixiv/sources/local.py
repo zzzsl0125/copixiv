@@ -133,6 +133,7 @@ class ParsedUpload:
     title: str | None = None
     author_name: str | None = None
     original: bytes | None = None
+    tags: tuple[str, ...] = ()
 
 
 def parse_upload(name: str, data: bytes) -> ParsedUpload:
@@ -147,6 +148,7 @@ def parse_upload(name: str, data: bytes) -> ParsedUpload:
             title=content.title,
             author_name=content.author_name,
             original=data,
+            tags=content.tags,
         )
 
     try:

@@ -67,6 +67,8 @@ export interface NovelFilters {
   series_id?: number
   author_id?: number
   tags: string[]
+  exclude_tags: string[]
+  only_favourite_tags?: boolean
   source_key?: string
   q: string
   has_epub?: boolean
@@ -82,6 +84,8 @@ export interface GetNovelsParams {
   series_id?: number
   author_id?: number
   tags?: string[]
+  exclude_tags?: string[]
+  only_favourite_tags?: boolean
   source_key?: string
   q?: string
   has_epub?: boolean

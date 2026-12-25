@@ -57,6 +57,7 @@ _SORTABLE_NOVEL_FIELDS = _INT_FILTER_COLS | frozenset(
 _VALID_CONDITION_FIELDS = _FILTERABLE_NOVEL_FIELDS | frozenset(
     {
         "tags",
+        "exclude_tags",
         "keyword",
         "is_favourite",
         "is_special_follow",
@@ -198,9 +199,10 @@ def _slim_sort_value(obj: Any, order_by: str) -> Any:
     return getattr(obj, order_by, None)
 
 
-def _categorize_conditions(conditions) -> tuple[set[str], set[str], dict[str, str]]:
-    """Split an ordered condition list into ``(tags, keywords, field_filters)``."""
+def _categorize_conditions(conditions) -> tuple[set[str], set[str], set[str], dict[str, str]]:
+    """Split an ordered condition list into ``(tags, exclude_tags, keywords, field_filters)``."""
     tags: set[str] = set()
+    exclude_tags: set[str] = set()
     keywords: set[str] = set()
     field_filters: dict[str, str] = {}
     for qtype, value in conditions:
@@ -208,11 +210,13 @@ def _categorize_conditions(conditions) -> tuple[set[str], set[str], dict[str, st
             continue
         if qtype == "tags":
             tags.add(value)
+        elif qtype == "exclude_tags":
+            exclude_tags.add(value)
         elif qtype == "keyword":
             keywords.add(value)
         else:
             field_filters[qtype] = value
-    return tags, keywords, field_filters
+    return tags, exclude_tags, keywords, field_filters
 
 
 def _novel_from_record(rec: copixiv_rs.NovelRecord | SlimNovelRecord) -> NovelBase:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from collections.abc import Sequence
 from typing import Any
 
@@ -16,8 +17,8 @@ _SPLIT_PATTERN: re.Pattern[str] = re.compile(r"[/|#、\\]")
 
 
 def normalize_tag(tag: str) -> str:
-    """Normalise a single tag by trimming whitespace and lowercasing."""
-    return tag.strip().lower()
+    """Normalise a single tag via NFKC, trimming whitespace, and lowercasing."""
+    return unicodedata.normalize("NFKC", tag).strip().lower()
 
 
 def parse_tags(tags: Sequence[str | dict[str, Any]]) -> list[str]:

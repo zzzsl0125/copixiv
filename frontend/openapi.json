@@ -415,6 +415,17 @@
               }
             ],
             "title": "Files"
+          },
+          "tags": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tags"
           }
         },
         "title": "Body_upload_novels_api_library_uploads_post",
@@ -776,6 +787,13 @@
             ],
             "title": "Exclude Blocked"
           },
+          "exclude_tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Exclude Tags",
+            "type": "array"
+          },
           "has_epub": {
             "anyOf": [
               {
@@ -815,6 +833,11 @@
             },
             "title": "Novel Ids",
             "type": "array"
+          },
+          "only_favourite_tags": {
+            "default": false,
+            "title": "Only Favourite Tags",
+            "type": "boolean"
           },
           "q": {
             "anyOf": [
@@ -2802,6 +2825,17 @@
             "title": "Items",
             "type": "array"
           },
+          "next_after_tag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next After Tag"
+          },
           "next_cursor": {
             "anyOf": [
               {
@@ -2863,6 +2897,27 @@
         "title": "TagCandidate",
         "type": "object"
       },
+      "TagListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TagSummaryItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "TagListResponse",
+        "type": "object"
+      },
       "TagPreferenceCreate": {
         "properties": {
           "preference": {
@@ -2910,6 +2965,11 @@
             "title": "Preference",
             "type": "string"
           },
+          "reference_count": {
+            "default": 0,
+            "title": "Reference Count",
+            "type": "integer"
+          },
           "sort_index": {
             "title": "Sort Index",
             "type": "integer"
@@ -2926,6 +2986,61 @@
           "sort_index"
         ],
         "title": "TagPreferenceResponse",
+        "type": "object"
+      },
+      "TagPreferenceUpdate": {
+        "properties": {
+          "preference": {
+            "enum": [
+              "favourite",
+              "blocked"
+            ],
+            "title": "Preference",
+            "type": "string"
+          }
+        },
+        "required": [
+          "preference"
+        ],
+        "title": "TagPreferenceUpdate",
+        "type": "object"
+      },
+      "TagSummaryItem": {
+        "properties": {
+          "alias_count": {
+            "default": 0,
+            "title": "Alias Count",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preference": {
+            "anyOf": [
+              {
+                "enum": [
+                  "favourite",
+                  "blocked"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preference"
+          },
+          "reference_count": {
+            "title": "Reference Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "reference_count"
+        ],
+        "title": "TagSummaryItem",
         "type": "object"
       },
       "TaskArgumentField": {
@@ -3769,6 +3884,28 @@
           },
           {
             "in": "query",
+            "name": "exclude_tags",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Exclude Tags",
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "only_favourite_tags",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Only Favourite Tags",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
             "name": "source_key",
             "required": false,
             "schema": {
@@ -4440,6 +4577,28 @@
           },
           {
             "in": "query",
+            "name": "exclude_tags",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Exclude Tags",
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "only_favourite_tags",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Only Favourite Tags",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
             "name": "source_key",
             "required": false,
             "schema": {
@@ -4688,6 +4847,28 @@
               },
               "title": "Tags",
               "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "exclude_tags",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Exclude Tags",
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "only_favourite_tags",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Only Favourite Tags",
+              "type": "boolean"
             }
           },
           {
@@ -6402,7 +6583,7 @@
     },
     "/api/tag-aliases/suggest": {
       "get": {
-        "description": "相似标签建议。\n\n``offset`` 是游标（不是行偏移）：把上一次响应里的 ``next_cursor`` 原样\n传回来续扫即可（``None`` 表示已扫描结束）。``target_tag=`` 模式只指名一个\ntarget，没有「页」可续，因此忽略 ``offset`` 且 ``next_cursor`` 恒为 ``None``。",
+        "description": "相似标签建议。\n\n支持两种分页游标：推荐使用基于标签名的 ``after_tag``（配合响应里的\n``next_after_tag`` 与 ``exclude_targets``）；同时保留旧版 ``offset``\n与 ``next_cursor`` 向后兼容。``target_tag=`` 模式只指名一个 target，\n忽略分页参数且游标恒为 ``None``。",
         "operationId": "suggest_tag_aliases_api_tag_aliases_suggest_get",
         "parameters": [
           {
@@ -6442,6 +6623,35 @@
                 }
               ],
               "title": "Target Tag"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after_tag",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After Tag"
+            }
+          },
+          {
+            "in": "query",
+            "name": "exclude_targets",
+            "required": false,
+            "schema": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Exclude Targets",
+              "type": "array"
             }
           }
         ],
@@ -6612,6 +6822,143 @@
         "summary": "Delete Tag Preference",
         "tags": [
           "tag_preferences"
+        ]
+      },
+      "patch": {
+        "operationId": "update_tag_preference_api_tag_preferences__pref_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "pref_id",
+            "required": true,
+            "schema": {
+              "title": "Pref Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TagPreferenceUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagPreferenceResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Tag Preference",
+        "tags": [
+          "tag_preferences"
+        ]
+      }
+    },
+    "/api/tags": {
+      "get": {
+        "description": "Browse or autocomplete live tags with reference counts, preferences, and alias counts.",
+        "operationId": "list_tags_api_tags_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "default": "count",
+              "enum": [
+                "count",
+                "name"
+              ],
+              "title": "Sort",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Tags",
+        "tags": [
+          "tags"
         ]
       }
     },

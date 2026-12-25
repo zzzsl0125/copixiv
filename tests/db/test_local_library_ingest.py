@@ -369,3 +369,48 @@ def test_local_ingest_custom_unknown_author_and_unchanged_duplicate_author(
         )
         assert r_second[0].status == STATUS_DUPLICATE
         assert r_second[0].author_name is None
+
+
+def test_local_ingest_merges_epub_subject_tags_and_preset_tags_with_aliases(
+    uow: SqlUnitOfWork,
+    tmp_path: Path,
+):
+    from tests.factories import make_minimal_epub
+
+    from copixiv.features.tags.repo import SQLAlchemyTagRepository
+
+    opf = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        "<dc:title>带标签的EPUB</dc:title>"
+        "<dc:creator>EPUB作者</dc:creator>"
+        "<dc:subject>epub_src</dc:subject>"
+        "<dc:subject>Original Subject</dc:subject>"
+        "<dc:subject>百合</dc:subject>"
+        "</metadata>"
+        '<manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+        '<spine><itemref idref="c1"/></spine>'
+        "</package>"
+    ).encode()
+    epub_bytes = make_minimal_epub(
+        opf_xml=opf,
+        chapters={"OEBPS/ch1.xhtml": "<html><body><p>这是带主题标签的正文</p></body></html>".encode()},
+    )
+    storage = FileStorage(str(tmp_path))
+
+    with uow.begin():
+        tag_repo = SQLAlchemyTagRepository(uow.session)
+        tag_repo.create_alias({"source": "epub_src", "target": "epub_dst"})
+        tag_repo.create_alias({"source": "preset_src", "target": "preset_dst"})
+
+        results = ingest_uploads(
+            uow.session,
+            storage,
+            [("tagged.epub", epub_bytes)],
+            tags=["sci-fi sf", "preset_src", "百合"],
+        )
+        assert results[0].status == STATUS_CREATED
+        novel = uow.session.get(models.Novel, results[0].novel_id)
+        assert novel is not None
+        assert novel.tags == ["epub_dst", "original subject", "preset_dst", "sci-fi sf", "百合"]

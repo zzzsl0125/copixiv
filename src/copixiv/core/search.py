@@ -66,6 +66,7 @@ VALID_DSL_FIELDS: frozenset[str] = frozenset(
         "source",
         "source_key",
         "tags",
+        "exclude_tags",
         "keyword",
         "is_favourite",
         "is_special_follow",
@@ -114,6 +115,8 @@ class QuerySpec(BaseModel):
     min_like: int | None = None
     min_text: int | None = None
     exclude_ids: list[int] = Field(default_factory=list)
+    exclude_tags: list[str] = Field(default_factory=list)
+    any_tags: list[str] | None = None
     exclude_blocked_tags: bool | None = None
 
 

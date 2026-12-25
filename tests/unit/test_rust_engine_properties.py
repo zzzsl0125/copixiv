@@ -13,7 +13,18 @@ from copixiv.features.tags.suggestions import suggest_tag_aliases_from_counts
 from copixiv.query_engine.adapter import RustNovelQueryEngine
 from copixiv.query_engine.port import EngineCursor, EngineQuery
 
-_TAGS_POOL = ["百合", "校园", "R-18", "blocked_tag", "科幻", "fantasy", "原神"]
+_TAGS_POOL = [
+    "百合",
+    "校园",
+    "R-18",
+    "blocked_tag",
+    "科幻",
+    "fantasy",
+    "原神",
+    "Café",
+    "Ñoño",
+    "Привет",
+]
 
 
 def _ascii_lower(s: str) -> str:
@@ -112,7 +123,7 @@ def _oracle_matches(
     exclude_active = (
         query.exclude_blocked_tags if query.exclude_blocked_tags is not None else exclude_blocked_default
     )
-    blocked_low = {_ascii_lower(t) for t in blocked_tags}
+    blocked_low = {t.lower() for t in blocked_tags}
     out: list[SlimNovelRecord] = []
     for row in rows:
         if query.restrict_ids is not None and row.id not in query.restrict_ids:
@@ -150,8 +161,12 @@ def _oracle_matches(
         if any(str_vals.get(k) != v for k, v in query.str_filters):
             continue
 
-        tag_lows = {_ascii_lower(t) for t in row.tags}
-        if any(_ascii_lower(t) not in tag_lows for t in query.tags):
+        tag_lows = {t.lower() for t in row.tags}
+        if any(t.lower() not in tag_lows for t in query.tags):
+            continue
+        if query.any_tags and not any(t.lower() in tag_lows for t in query.any_tags):
+            continue
+        if query.exclude_tags and any(t.lower() in tag_lows for t in query.exclude_tags):
             continue
         has_blocked = bool(tag_lows & blocked_low)
         if query.count_blocked:
@@ -180,7 +195,7 @@ def _oracle_sort(rows: list[SlimNovelRecord], order_by: str, descending: bool) -
     return sorted(rows, key=key_map[order_by], reverse=descending)
 
 
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=50, deadline=None)
 @given(
     rows=_novel_rows(),
     order_by=st.sampled_from(["id", "like", "text", "view", "create_time", "random"]),
@@ -191,8 +206,19 @@ def _oracle_sort(rows: list[SlimNovelRecord], order_by: str, descending: bool) -
     only_sf=st.booleans(),
     exclude_blocked_default=st.booleans(),
     exclude_override=st.one_of(st.none(), st.booleans()),
+    count_blocked=st.booleans(),
     keyword=st.sampled_from(["", "ab", "恋", "auth", "a b", "r-18"]),
-    tag_filter=st.one_of(st.none(), st.sampled_from(["百合", "r-18", "R-18"])),
+    tag_filter=st.one_of(st.none(), st.sampled_from(["百合", "r-18", "R-18", "café", "ПРИВЕТ"])),
+    exclude_tags=st.lists(
+        st.sampled_from(["百合", "r-18", "CAFÉ", "ñoño", "missing_tag"]),
+        max_size=2,
+        unique=True,
+    ),
+    any_tags=st.lists(
+        st.sampled_from(["校园", "FANTASY", "café", "привет", "missing_tag"]),
+        max_size=2,
+        unique=True,
+    ),
 )
 def test_rust_engine_full_reference_oracle(
     rows: list[SlimNovelRecord],
@@ -204,13 +230,16 @@ def test_rust_engine_full_reference_oracle(
     only_sf: bool,
     exclude_blocked_default: bool,
     exclude_override: bool | None,
+    count_blocked: bool,
     keyword: str,
     tag_filter: str | None,
+    exclude_tags: list[str],
+    any_tags: list[str],
 ):
     engine = RustNovelQueryEngine()
     staging = engine.create_staging(capacity=len(rows))
     staging.push_batch(rows)
-    blocked = {"blocked_tag"}
+    blocked = {"blocked_tag", "ÑOÑO"}
     engine.swap_from_staging(
         staging,
         blocked_tags=list(blocked),
@@ -220,11 +249,14 @@ def test_rust_engine_full_reference_oracle(
 
     query = EngineQuery(
         tags=(tag_filter,) if tag_filter else (),
+        exclude_tags=tuple(exclude_tags),
+        any_tags=tuple(any_tags),
         keyword_segments=tuple(normalize_search_segments(keyword)),
         only_favourite=only_favourite,
         only_special_follow=only_sf,
         min_like=min_like,
         exclude_blocked_tags=exclude_override,
+        count_blocked=count_blocked,
     )
 
     oracle_rows = _oracle_matches(rows, blocked, exclude_blocked_default, query)
@@ -286,6 +318,14 @@ def test_rust_engine_incremental_upsert_and_delete_roundtrip(rows: list[SlimNove
     assert set(engine.list_matching_keys(EngineQuery())[0]) == remaining
     assert engine.count_novels(EngineQuery(), cap=10_000).count == len(remaining)
     assert engine.get_novel_rows_by_ids(to_delete) == []
+
+    expected_counts: dict[str, int] = {}
+    for row in rows:
+        if row.id in remaining:
+            for tag in set(row.tags):
+                expected_counts[tag] = expected_counts.get(tag, 0) + 1
+    actual_counts = {name: rc for _, name, rc in engine.tag_counts()}
+    assert actual_counts == expected_counts
 
 
 def _novel_record(novel_id: int, tags: list[str]) -> SlimNovelRecord:

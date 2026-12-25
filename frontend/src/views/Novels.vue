@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { useQuery } from '@tanstack/vue-query'
+import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import NovelCard, { type NovelStateChange } from '../components/features/NovelCard.vue'
 import NovelHeader from '../components/features/NovelHeader.vue'
 import LoadMore from '../components/features/LoadMore.vue'
@@ -9,9 +9,9 @@ import CardSkeleton from '../components/ui/CardSkeleton.vue'
 import ErrorAlert from '../components/ui/ErrorAlert.vue'
 import BatchBar from '../components/features/BatchBar.vue'
 import SeriesBar from '../components/features/SeriesBar.vue'
-import SourceShelfBar from '../components/features/SourceShelfBar.vue'
 import ExclusionBar from '../components/features/ExclusionBar.vue'
 import NovelModalsHost from '../components/features/NovelModalsHost.vue'
+import AliasSuggestModal from '../components/features/AliasSuggestModal.vue'
 import {
   canonicalFilterKey,
   useBatchMode,
@@ -20,8 +20,7 @@ import {
   useToast,
   useVirtualMasonry,
 } from '../composables'
-import { useSources } from '../composables/useSources'
-import { hasActiveStructuredQuery } from '../config'
+import { hasActiveStructuredQuery, shouldBypassBlockedTags } from '../config'
 import { getApiErrorMessage, novelApi, queryKeys, tagPreferenceApi } from '../api'
 import { downloadUrl } from '../lib/utils'
 import {
@@ -40,6 +39,7 @@ const emit = defineEmits<{
 }>()
 
 const toast = useToast()
+const queryClient = useQueryClient()
 const viewingExcluded = ref(false)
 
 const {
@@ -62,13 +62,7 @@ const {
   removeNovelFromCache,
 } = useNovels({ onlyBlocked: viewingExcluded })
 
-const { shelves } = useSources()
 const { likeTiers, defaultExportFormat } = useSystem()
-const activeSourceShelf = computed(() => {
-  const source = filters.value.source
-  if (!source) return null
-  return shelves.value.find((entry) => entry.shelf.source === source) ?? null
-})
 const activeAuthorLabel = computed(() => {
   const aid = filters.value.author_id
   if (aid == null) return null
@@ -117,7 +111,6 @@ const displayNovels = computed<Novel[]>(() =>
 
 const stickyHeaderRef = ref<HTMLElement | null>(null)
 const masonryContainerRef = ref<HTMLElement | null>(null)
-const isUploadModalOpen = ref(false)
 const activeCardId = ref<string | null>(null)
 const getCardKey = (novel: Novel): string => selectionKeyString(cardToSelectionKey(novel))
 
@@ -133,9 +126,11 @@ watch(
   },
 )
 
+const tagPreferences = computed<TagPreference[]>(() => tagPrefsQuery.data.value ?? [])
+
 const tagPreferenceMap = computed<ReadonlyMap<string, TagPreference['preference']>>(() => {
   const map = new Map<string, TagPreference['preference']>()
-  for (const p of tagPrefsQuery.data.value ?? []) {
+  for (const p of tagPreferences.value) {
     if (!map.has(p.tag)) map.set(p.tag, p.preference)
   }
   return map
@@ -148,6 +143,8 @@ const tagOperation = ref<'add_tags' | 'remove_tags'>('add_tags')
 const exportOpen = ref(false)
 const batchEditOpen = ref(false)
 const editingNovel = ref<Novel | null>(null)
+const aliasSuggestOpen = ref(false)
+const aliasSuggestTargetTag = ref<string | undefined>(undefined)
 
 function toggleViewExcluded() {
   viewingExcluded.value = !viewingExcluded.value
@@ -156,10 +153,6 @@ function toggleViewExcluded() {
 
 watch(batchMode, (on) => {
   if (on) viewingExcluded.value = false
-})
-
-watch(hasActiveQuery, (active) => {
-  if (!active) viewingExcluded.value = false
 })
 
 function estimateNovelCardHeight(novel: Novel, _index: number, colWidth: number): number {
@@ -193,15 +186,12 @@ const handleLoadMore = () => {
 
 const filterKey = computed(() => canonicalFilterKey(filters.value))
 watch(filterKey, () => {
+  viewingExcluded.value = false
   window.scrollTo({ top: 0 })
 })
 
 const handleLogoClick = () => {
   void resetFilters()
-}
-
-const handleUploaded = () => {
-  void invalidateNovels()
 }
 
 // ---- Batch bar & modal handlers ----
@@ -321,6 +311,65 @@ const handleToggleFollow = async (novel: Novel) => {
   }
 }
 
+function tagsEqual(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const listA = a ?? []
+  const listB = b ?? []
+  if (listA.length !== listB.length) return false
+  const sortedA = [...listA].sort()
+  const sortedB = [...listB].sort()
+  return sortedA.every((tag, idx) => tag === sortedB[idx])
+}
+
+const handleSetTagPreference = async (payload: {
+  tag: string
+  preference: 'favourite' | 'blocked' | null
+}) => {
+  const { tag, preference } = payload
+  const existing = tagPreferences.value.find((p) => p.tag.toLowerCase() === tag.toLowerCase())
+  try {
+    if (preference === null) {
+      if (!existing) return
+      await tagPreferenceApi.deleteTagPreference(existing.id)
+      toast.success(
+        existing.preference === 'favourite'
+          ? `已取消喜爱标签「${tag}」`
+          : `已取消厌恶标签「${tag}」`,
+      )
+    } else if (existing) {
+      if (existing.preference === preference) return
+      await tagPreferenceApi.updateTagPreference(existing.id, preference)
+      toast.success(
+        preference === 'favourite' ? `已将「${tag}」设为喜爱标签` : `已将「${tag}」设为厌恶标签`,
+      )
+    } else {
+      await tagPreferenceApi.setTagPreference(tag, preference)
+      toast.success(
+        preference === 'favourite' ? `已将「${tag}」设为喜爱标签` : `已将「${tag}」设为厌恶标签`,
+      )
+    }
+    await queryClient.invalidateQueries({ queryKey: queryKeys.tagPreferences() })
+    await invalidateNovels()
+  } catch (err: unknown) {
+    toast.error(getApiErrorMessage(err, '更新标签偏好失败'))
+  }
+}
+
+const handleFindSimilarTag = (tag: string) => {
+  aliasSuggestTargetTag.value = tag
+  aliasSuggestOpen.value = true
+}
+
+const handleAliasSuggestClose = () => {
+  aliasSuggestOpen.value = false
+  aliasSuggestTargetTag.value = undefined
+}
+
+const handleAliasSuggestUpdated = () => {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.tagAliases() })
+  void queryClient.invalidateQueries({ queryKey: queryKeys.tagPreferences() })
+  void invalidateNovels()
+}
+
 const handleNovelUpdated = (updated: Novel) => {
   const prev = editingNovel.value
   const matchedEditing =
@@ -336,7 +385,13 @@ const handleNovelUpdated = (updated: Novel) => {
   const relationChanged =
     matchedEditing &&
     (prev.series_id !== updated.series_id || prev.author_id !== updated.author_id)
-  if (drilldownActive || relationChanged) {
+  const tagsChanged = matchedEditing && !tagsEqual(prev.tags, updated.tags)
+  const tagFilterActive =
+    filters.value.tags.length > 0 ||
+    filters.value.exclude_tags.length > 0 ||
+    Boolean(filters.value.only_favourite_tags) ||
+    shouldBypassBlockedTags(filters.value) !== false
+  if (drilldownActive || relationChanged || (tagsChanged && tagFilterActive)) {
     void invalidateNovels()
   }
   void nextTick().then(measure)
@@ -379,7 +434,7 @@ const handleNovelDeleted = (payload: NovelDeletedPayload) => {
         @logo-click="handleLogoClick"
       />
       <ExclusionBar
-        v-if="hasActiveQuery && (hasExcluded || viewingExcluded)"
+        v-if="(hasActiveQuery || Boolean(filters.source)) && (hasExcluded || viewingExcluded)"
         :is-viewing-excluded="viewingExcluded"
         :interactive="!batchMode"
         @toggle-view-excluded="toggleViewExcluded"
@@ -407,13 +462,6 @@ const handleNovelDeleted = (payload: NovelDeletedPayload) => {
         :series-id="filters.series_id"
         :series-label="activeSeriesLabel"
         :default-export-format="defaultExportFormat"
-      />
-      <SourceShelfBar
-        v-if="activeSourceShelf && activeSourceShelf.shelf.intake_action !== 'none' && !batchMode"
-        :source="activeSourceShelf.source"
-        :display-name="activeSourceShelf.displayName"
-        :shelf="activeSourceShelf.shelf"
-        @upload="isUploadModalOpen = true"
       />
     </div>
 
@@ -461,6 +509,7 @@ const handleNovelDeleted = (payload: NovelDeletedPayload) => {
             :novel="displayNovels[vItem.index]!"
             :is-active="activeCardId === getCardKey(displayNovels[vItem.index]!)"
             :tag-preference-map="tagPreferenceMap"
+            :tag-preferences="tagPreferences"
             :like-tiers="likeTiers"
             :default-export-format="defaultExportFormat"
             :batch-mode="batchMode"
@@ -468,6 +517,9 @@ const handleNovelDeleted = (payload: NovelDeletedPayload) => {
             @toggle-active="handleToggleActive"
             @toggle-batch-select="toggleBatchCard"
             @search="(type: string, value: string | number) => void handleCardSearch(type, value)"
+            @exclude-tag="(tag: string) => void handleCardSearch('exclude_tag', tag)"
+            @set-tag-preference="(payload) => void handleSetTagPreference(payload)"
+            @find-similar-tag="handleFindSimilarTag"
             @toggle-favourite="(n) => void handleToggleFavourite(n)"
             @toggle-follow="(n) => void handleToggleFollow(n)"
             @download="handleDownloadNovel"
@@ -510,7 +562,7 @@ const handleNovelDeleted = (payload: NovelDeletedPayload) => {
       :batch-edit-open="batchEditOpen"
       :export-open="exportOpen"
       :editing-novel="editingNovel"
-      :upload-open="isUploadModalOpen"
+      :upload-open="false"
       :batch-scope="batchScope"
       :scope-label="scopeLabel"
       :merge-series="!isSeriesDrilldown"
@@ -519,13 +571,17 @@ const handleNovelDeleted = (payload: NovelDeletedPayload) => {
       @close-batch-edit="batchEditOpen = false"
       @close-export="exportOpen = false"
       @close-edit="editingNovel = null"
-      @close-upload="isUploadModalOpen = false"
       @batch-success="(payload) => void handleBatchOperationSuccess(payload)"
       @export-task-submitted="handleExportTaskSubmitted"
       @novel-updated="handleNovelUpdated"
       @novel-deleted="handleNovelDeleted"
-      @uploaded="handleUploaded"
       @error="toast.error"
+    />
+    <AliasSuggestModal
+      :is-open="aliasSuggestOpen"
+      :target-tag="aliasSuggestTargetTag"
+      @close="handleAliasSuggestClose"
+      @updated="handleAliasSuggestUpdated"
     />
   </div>
 </template>

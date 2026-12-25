@@ -1,9 +1,12 @@
 import type { GetNovelsParams, OrderBy, OrderDirection } from '../types'
+import type { ListTagsParams } from '../types/tags'
 
 export const queryKeys = {
   systemConfig: () => ['system', 'config'] as const,
   sources: () => ['sources'] as const,
   sourceCredentials: (source: string) => ['sources', source, 'credentials'] as const,
+  tagsAll: () => ['tags'] as const,
+  tagsList: (params: ListTagsParams = {}) => ['tags', 'list', params] as const,
   tagPreferences: () => ['tag-preferences'] as const,
   tagAliases: () => ['tag-aliases'] as const,
   searchHistory: () => ['search-history'] as const,

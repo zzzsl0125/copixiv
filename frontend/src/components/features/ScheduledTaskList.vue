@@ -67,7 +67,6 @@ const taskSourceScope = (taskName: string): string | null =>
               :source="taskSourceScope(task.task)!"
               variant="list"
               use-display-name
-              suffix="专用"
             />
             <span
               v-else

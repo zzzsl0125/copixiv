@@ -432,3 +432,127 @@ def test_attach_engine_runtime_does_not_leak_and_sync_explicit_engine():
     eng2.mark_needs_rebuild()
     sync_engine_if_needed(_DummySession(), engine=eng2)
     assert scheduled == [False]
+
+
+def test_exclude_tags_any_tags_and_count_blocked_combinations():
+    rows = [
+        _row(1, title="One", tags=["Fantasy", "R-18"]),
+        _row(2, title="Two", tags=["fantasy", "Isekai"]),
+        _row(3, title="Three", tags=["Romance", "r-18"]),
+        _row(4, title="Four", tags=["SciFi", "Blocked"]),
+        _row(5, title="Five", tags=["Fantasy", "Blocked", "DropMe"]),
+    ]
+    eng = _build_engine(rows, blocked_tags=["blocked"], exclude_default=True)
+
+    # exclude_tags matches case-insensitively and ignores unknown tags
+    assert eng.list_matching_keys(EngineQuery(exclude_tags=("r-18", "unknown")))[0] == [2]
+
+    # exclude_tags is independent of exclude_blocked_tags=False
+    assert eng.list_matching_keys(EngineQuery(exclude_tags=("dropme",), exclude_blocked_tags=False))[0] == [
+        1,
+        2,
+        3,
+        4,
+    ]
+
+    # exclude_tags still subtracts when count_blocked=True
+    q_cb_ex = EngineQuery(exclude_tags=("DROPME",), count_blocked=True)
+    assert eng.list_matching_keys(q_cb_ex)[0] == [4]
+    assert eng.count_novels(q_cb_ex, cap=100).count == 1
+
+    # any_tags unions matching tags case-insensitively
+    assert eng.list_matching_keys(EngineQuery(any_tags=("ISEKAI", "romance", "missing")))[0] == [2, 3]
+    assert eng.list_matching_keys(EngineQuery(any_tags=("missing_only",)))[0] == []
+    assert eng.has_match(EngineQuery(any_tags=("missing_only",))) is False
+
+    # tags + any_tags + exclude_tags combined
+    q_combo = EngineQuery(
+        tags=("FANTASY",),
+        any_tags=("r-18", "isekai"),
+        exclude_tags=("R-18",),
+    )
+    assert eng.list_matching_keys(q_combo)[0] == [2]
+    assert [r.id for r in eng.query_novel_rows(q_combo, order_by="id", descending=False, limit=10).rows] == [
+        2
+    ]
+
+    # tags + any_tags + count_blocked
+    q_cb_any = EngineQuery(any_tags=("scifi", "FANTASY"), count_blocked=True)
+    assert eng.list_matching_keys(q_cb_any)[0] == [4, 5]
+
+    # Contradictory tags + exclude_tags -> empty
+    assert eng.list_matching_keys(EngineQuery(tags=("fantasy",), exclude_tags=("FANTASY",)))[0] == []
+
+
+def test_unicode_case_insensitive_tag_and_blocked_matching():
+    rows = [
+        _row(1, title="T1", tags=["Café", "Ñoño"]),
+        _row(2, title="T2", tags=["CAFÉ", "Привет"]),
+        _row(3, title="T3", tags=["Übung", "ΜΟΣ"]),
+        _row(4, title="T4", tags=["Жизнь", "clean"]),
+    ]
+    eng = _build_engine(rows, blocked_tags=["ЖИЗНЬ"], exclude_default=True)
+
+    # Blocked Unicode tag matched case-insensitively on initial build
+    assert eng.list_matching_keys(EngineQuery())[0] == [1, 2, 3]
+    assert eng.list_matching_keys(EngineQuery(count_blocked=True))[0] == [4]
+
+    # tags / any_tags / exclude_tags Unicode case-insensitivity
+    assert eng.list_matching_keys(EngineQuery(tags=("café",)))[0] == [1, 2]
+    assert eng.list_matching_keys(EngineQuery(tags=("ñoño",)))[0] == [1]
+    assert eng.list_matching_keys(EngineQuery(tags=("ПРИВЕТ",)))[0] == [2]
+    assert eng.list_matching_keys(EngineQuery(tags=("übung", "μος")))[0] == [3]
+    assert eng.list_matching_keys(EngineQuery(any_tags=("ÑOÑO", "übung"), exclude_tags=("café",)))[0] == [3]
+
+    # Incremental delta upsert matches Unicode blocked tag & blocked_tags replacement
+    eng.apply_delta(
+        upsert_rows=[
+            _row(5, title="T5", tags=["жизнь"]),
+            _row(6, title="T6", tags=["Éclair"]),
+        ]
+    )
+    assert eng.list_matching_keys(EngineQuery(count_blocked=True))[0] == [4, 5]
+
+    eng.apply_delta(blocked_tags=["ÉCLAIR"])
+    assert eng.list_matching_keys(EngineQuery(count_blocked=True))[0] == [6]
+    assert eng.list_matching_keys(EngineQuery())[0] == [1, 2, 3, 4, 5]
+
+
+def test_tag_counts_after_mutations_deletes_and_rebuild():
+    eng = _build_engine(
+        [
+            _row(1, tags=["Alpha", "Shared"]),
+            _row(2, tags=["Beta", "Shared"]),
+            _row(
+                100, source="esj", source_key="10", series_id=10, tags=["SeriesTag", "Shared"], is_series=True
+            ),
+        ]
+    )
+
+    def _counts() -> dict[str, int]:
+        return {name: rc for _, name, rc in eng.tag_counts()}
+
+    assert _counts() == {"Alpha": 1, "Beta": 1, "SeriesTag": 1, "Shared": 3}
+
+    # Mutate tags on novel 1 & folded series 10
+    eng.apply_delta(
+        upsert_rows=[
+            _row(1, tags=["Gamma", "Shared"]),
+            _row(101, source="esj", source_key="10", series_id=10, tags=["Shared"], is_series=True),
+        ]
+    )
+    assert _counts() == {"Beta": 1, "Gamma": 1, "Shared": 3}
+
+    # Delete novel 2 and folded series 10
+    eng.apply_delta(delete_ids=[2], delete_series_ids=[10])
+    assert _counts() == {"Gamma": 1, "Shared": 1}
+
+    # Revive previously zero-count tag "Alpha"
+    eng.apply_delta(upsert_rows=[_row(3, tags=["Alpha", "Shared"])])
+    assert _counts() == {"Alpha": 1, "Gamma": 1, "Shared": 2}
+
+    # Full rebuild via staging matches
+    stg = eng.create_staging(capacity=2)
+    stg.push_batch([_row(1, tags=["Gamma", "Shared"]), _row(3, tags=["Alpha", "Shared"])])
+    eng.swap_from_staging(stg, [], True)
+    assert _counts() == {"Alpha": 1, "Gamma": 1, "Shared": 2}

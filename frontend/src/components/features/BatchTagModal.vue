@@ -90,8 +90,8 @@ async function handleConfirm() {
         v-model="parsedTags"
         label="标签"
         mode="live"
-        :placeholder="isAdd ? '输入要添加的标签，可用逗号、空格、/、# 分隔' : '输入要移除的标签，可用逗号、空格、/、# 分隔'"
-        :helper-text="`支持逗号、空格、/、#、换行等分隔多个标签，单次最多 ${BATCH_MAX_TAGS} 个。`"
+        :placeholder="isAdd ? '输入要添加的标签，可用逗号、/、#、| 分隔（保留标签内空格）' : '输入要移除的标签，可用逗号、/、#、| 分隔（保留标签内空格）'"
+        :helper-text="`支持逗号、/、#、|、顿号、换行分隔多个标签（支持含空格的多词标签），单次最多 ${BATCH_MAX_TAGS} 个。`"
         input-test-id="batch-tag-input"
       />
       <p v-if="validationError" class="text-xs text-red-600" data-testid="batch-tag-error">

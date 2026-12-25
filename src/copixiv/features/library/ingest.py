@@ -14,6 +14,7 @@ from copixiv.core import naming as formats
 from copixiv.core.exceptions import ValidationError
 from copixiv.core.models import SOURCE_LOCAL, UNKNOWN_AUTHOR
 from copixiv.core.sources import local_name_key
+from copixiv.core.text import MAX_TAG_LENGTH, parse_tags
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
 from copixiv.features.library.repo import LocalLibraryRepository
 from copixiv.features.sources.entity_resolver import EntityResolver
@@ -304,7 +305,8 @@ def ingest_uploads(
         preset_author_name = None
 
     raw_tags = list(tags) if tags is not None else []
-    resolved_tags = TagAliasResolver(session).resolve(raw_tags) if raw_tags else []
+    tag_resolver: TagAliasResolver | None = TagAliasResolver(session) if raw_tags else None
+    resolved_preset_tags = tag_resolver.resolve(raw_tags) if tag_resolver is not None else []
 
     lib_repo = LocalLibraryRepository(session)
     root = Path(storage.download_dir)
@@ -351,6 +353,13 @@ def ingest_uploads(
                 created_paths=created_paths,
             )
         else:
+            if parsed.tags:
+                if tag_resolver is None:
+                    tag_resolver = TagAliasResolver(session)
+                epub_tags = [t for t in parse_tags(list(parsed.tags)) if len(t) <= MAX_TAG_LENGTH]
+                row_tags = tag_resolver.resolve([*epub_tags, *resolved_preset_tags], sort=True)
+            else:
+                row_tags = resolved_preset_tags
             result, wrote_preset = _create_row(
                 lib_repo,
                 storage,
@@ -364,7 +373,7 @@ def ingest_uploads(
                 created_paths=created_paths,
                 parse_filename_metadata=parse_filename_metadata,
                 default_unknown_author=default_unknown_author,
-                tags=resolved_tags,
+                tags=row_tags,
             )
         preset_written = preset_written or wrote_preset
         results.append(result)

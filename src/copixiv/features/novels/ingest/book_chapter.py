@@ -27,6 +27,7 @@ from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.failures.repo import FailedNovelRepository
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository, StoredNovel
+from copixiv.features.novels.repo.write_repo import merge_upstream_tags
 from copixiv.features.sources.entity_resolver import EntityResolver
 from copixiv.features.system.service import resolve_failed_max_retries
 from copixiv.features.tags.resolver import TagAliasResolver
@@ -676,10 +677,16 @@ class BookChapterIngestor:
                     novel_row.path = str(saved_path)
 
             if chapter.tags:
-                resolved_tags = TagAliasResolver(session).resolve_set(parse_tags(chapter.tags))
-                current_tags = set(novel_row.tags or [])
-                if resolved_tags - current_tags:
-                    novel_row.tags = sorted(current_tags | resolved_tags)
+                tag_resolver = TagAliasResolver(session)
+                resolved_tags = tag_resolver.resolve_set(parse_tags(chapter.tags))
+                merged_tags = merge_upstream_tags(
+                    novel_row.tags,
+                    resolved_tags,
+                    novel_row.removed_tags,
+                    tag_resolver=tag_resolver,
+                )
+                if merged_tags is not None:
+                    novel_row.tags = merged_tags
 
             session.flush()
             engine_delta.record_novel_upserts(session, [novel_id])

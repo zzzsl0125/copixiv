@@ -48,11 +48,17 @@ from .mapping import (
 _ParsedConditions = tuple[
     list[str],
     list[str],
+    list[str] | None,
+    list[str],
     list[tuple[str, int]],
     list[tuple[str, str]],
     bool,
     bool,
 ]
+
+
+def _is_empty_any_tags(parsed: _ParsedConditions) -> bool:
+    return parsed[2] is not None and len(parsed[2]) == 0
 
 
 def _series_chapter_base_select(*columns: Any):
@@ -102,7 +108,7 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
         for q_type, _qvalue in spec.conditions:
             if q_type not in _VALID_CONDITION_FIELDS:
                 raise ValidationError(f"Invalid query field: {q_type}")
-        tags, keywords, field_filters = _categorize_conditions(spec.conditions)
+        tags, cond_exclude_tags, keywords, field_filters = _categorize_conditions(spec.conditions)
         int_filters: list[tuple[str, int]] = []
         str_filters: list[tuple[str, str]] = []
         only_fav = False
@@ -131,11 +137,32 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
         kw_segments: list[str] = []
         for kw in keywords:
             kw_segments.extend(normalize_search_segments(kw))
-        return list(tags), kw_segments, int_filters, str_filters, only_fav, only_sf
+        merged_exclude_tags = list(
+            dict.fromkeys(
+                t.strip()
+                for t in (*cond_exclude_tags, *(spec.exclude_tags or ()))
+                if isinstance(t, str) and t.strip()
+            )
+        )
+        cleaned_any_tags: list[str] | None = (
+            list(dict.fromkeys(t.strip() for t in spec.any_tags if isinstance(t, str) and t.strip()))
+            if spec.any_tags is not None
+            else None
+        )
+        return (
+            list(tags),
+            merged_exclude_tags,
+            cleaned_any_tags,
+            kw_segments,
+            int_filters,
+            str_filters,
+            only_fav,
+            only_sf,
+        )
 
     @staticmethod
     def _extract_explicit_series_id(parsed: _ParsedConditions) -> int | None:
-        _, _, int_filters, _, _, _ = parsed
+        _, _, _, _, int_filters, _, _, _ = parsed
         for qtype, val in int_filters:
             if qtype == "series_id":
                 return val
@@ -150,7 +177,9 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
         restrict_ids: list[int] | None = None,
     ) -> EngineQuery:
         effective_parsed = parsed if parsed is not None else self._parse_spec_conditions(spec)
-        tags, kw_segments, int_filters, str_filters, only_fav, only_sf = effective_parsed
+        tags, exclude_tags, any_tags, kw_segments, int_filters, str_filters, only_fav, only_sf = (
+            effective_parsed
+        )
 
         # Redirect explicit id/source_key searches for non-representative chapters to their folded series.
         has_series_filter = any(k == "series_id" for k, _ in int_filters)
@@ -196,6 +225,8 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
             count_blocked=count_blocked,
             restrict_ids=tuple(restrict_ids) if restrict_ids is not None else None,
             exclude_ids=tuple(spec.exclude_ids) if spec.exclude_ids else None,
+            exclude_tags=tuple(exclude_tags),
+            any_tags=tuple(any_tags) if any_tags is not None else (),
         )
 
     @staticmethod
@@ -338,7 +369,10 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
         restrict_ids: list[int] | None = None,
     ) -> tuple[Any, list[str]] | None:
         """Apply explicit-series PG chapter filters onto *base_stmt*; return ``None`` when trivially empty."""
-        tags, kw_segments, int_filters, str_filters, only_fav, only_sf = parsed
+        tags, exclude_tags, any_tags, kw_segments, int_filters, str_filters, only_fav, only_sf = parsed
+
+        if any_tags is not None and not any_tags:
+            return None
 
         setting_row = self.session.execute(
             select(models.Setting.value).where(models.Setting.key == EXCLUDE_BLOCKED_SETTING_KEY)
@@ -346,7 +380,7 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
         exclude_active = resolve_exclude_blocked(spec.exclude_blocked_tags, setting_row)
         blocked_lower = sorted(
             {
-                _ascii_lower(str(t))
+                str(t).lower()
                 for t in self.session.execute(
                     select(models.TagPreference.tag).where(
                         models.TagPreference.preference == models.TagPreferenceORM.blocked
@@ -409,7 +443,17 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
 
         for tag in tags:
             t_col = func.unnest(models.Novel.tags).column_valued("t")
-            stmt = stmt.where(exists(select(1).where(func.lower(t_col) == _ascii_lower(tag))))
+            stmt = stmt.where(exists(select(1).where(func.lower(t_col) == tag.lower())))
+
+        if any_tags:
+            any_lower = sorted({t.lower() for t in any_tags})
+            any_col = func.unnest(models.Novel.tags).column_valued("t")
+            stmt = stmt.where(exists(select(1).where(func.lower(any_col) == any_(cast(Any, any_lower)))))
+
+        if exclude_tags:
+            excl_lower = sorted({t.lower() for t in exclude_tags})
+            ex_col = func.unnest(models.Novel.tags).column_valued("t")
+            stmt = stmt.where(~exists(select(1).where(func.lower(ex_col) == any_(cast(Any, excl_lower)))))
 
         if blocked_lower:
             b_col = func.unnest(models.Novel.tags).column_valued("t")
@@ -466,7 +510,7 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
         parsed: _ParsedConditions,
     ) -> NovelCount:
         """Count matching chapters for *series_id* without hydrating ``NovelBase`` cards."""
-        _, kw_segments, _, _, _, _ = parsed
+        _, _, _, kw_segments, _, _, _, _ = parsed
         has_kw = any(kw_segments)
         base_stmt = (
             _series_chapter_base_select(
@@ -503,7 +547,7 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
         only_blocked: bool = False,
     ) -> bool:
         """Check whether at least one chapter matches *spec* without hydrating ``NovelBase`` cards."""
-        _, kw_segments, _, _, _, _ = parsed
+        _, _, _, kw_segments, _, _, _, _ = parsed
         has_kw = any(kw_segments)
         base_stmt = (
             _series_chapter_base_select(
@@ -641,6 +685,9 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
         self._validate_order_direction(spec.order_direction)
 
         parsed = self._parse_spec_conditions(spec)
+        if _is_empty_any_tags(parsed):
+            self._compile_engine_cursor(spec.cursor, spec.order_by or "id")
+            return {"novels": [], "cursor": None}
         explicit_sid = self._extract_explicit_series_id(parsed)
         if explicit_sid is not None:
             matched = self._query_series_chapters_pg(
@@ -677,6 +724,8 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
         """Count visible novels matching *spec* (bounded by ``COUNT_CAP``)."""
         self._validate_order_direction(spec.order_direction)
         parsed = self._parse_spec_conditions(spec)
+        if _is_empty_any_tags(parsed):
+            return NovelCount(0, truncated=False)
         explicit_sid = self._extract_explicit_series_id(parsed)
         if explicit_sid is not None:
             return self._count_series_chapters_pg(spec, explicit_sid, parsed)
@@ -687,6 +736,8 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
     def has_excluded_novels(self, spec: QuerySpec) -> bool:
         """Whether any novel matching *spec* carries blocked tags."""
         parsed = self._parse_spec_conditions(spec)
+        if _is_empty_any_tags(parsed):
+            return False
         explicit_sid = self._extract_explicit_series_id(parsed)
         if explicit_sid is not None:
             return self._has_series_chapter_pg(spec, explicit_sid, parsed, only_blocked=True)
@@ -696,6 +747,8 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
     def list_matching_keys(self, spec: QuerySpec) -> tuple[list[int], list[int]]:
         """Return visible ``(novel_ids, series_ids)`` matching *spec*, unpaginated."""
         parsed = self._parse_spec_conditions(spec)
+        if _is_empty_any_tags(parsed):
+            return [], []
         explicit_sid = self._extract_explicit_series_id(parsed)
         if explicit_sid is not None:
             return sorted(c.id for c in self._query_series_chapters_pg(spec, explicit_sid, parsed=parsed)), []
@@ -712,6 +765,8 @@ class SQLAlchemyNovelReadRepository(SQLAlchemyNovelLookupRepository):
         if not novel_ids and not series_ids:
             return [], []
         parsed = self._parse_spec_conditions(spec)
+        if _is_empty_any_tags(parsed):
+            return [], []
         explicit_sid = self._extract_explicit_series_id(parsed)
         if explicit_sid is not None:
             matched_novels = (

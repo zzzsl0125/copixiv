@@ -7,6 +7,7 @@ exist in DB). Enforces upload size caps before ingest, never writes to
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict
 from typing import Annotated, Literal
 
@@ -16,6 +17,7 @@ from pydantic import BaseModel
 from copixiv.core.exceptions import ValidationError
 from copixiv.core.models import SOURCE_LOCAL, UNKNOWN_AUTHOR
 from copixiv.core.models import author_id as _author_id
+from copixiv.core.text import MAX_TAG_LENGTH, validate_tags
 from copixiv.db.tx import run_write_transaction
 from copixiv.deps import (
     FileStorageDep,
@@ -76,6 +78,18 @@ MAX_UPLOAD_BYTES = 128 * 1024 * 1024
 UPLOAD_TOO_LARGE_ERROR = "文件过大（单个文件最多 128 MB）"
 MAX_BATCH_UPLOAD_BYTES = 512 * 1024 * 1024
 BATCH_TOO_LARGE_ERROR = "单批上传总大小过大（单批最多 512 MB）"
+MAX_UPLOAD_TAGS = 50
+_UPLOAD_TAG_SPLIT_RE = re.compile(r"[,，|/#、\\\r\n]+")
+
+
+def _parse_upload_tags(raw: str | None) -> list[str]:
+    """Split user-supplied upload preset tags without breaking multi-word spaces."""
+    if not raw:
+        return []
+    parts = [part.strip() for part in _UPLOAD_TAG_SPLIT_RE.split(raw) if part.strip()]
+    if not parts:
+        return []
+    return validate_tags(parts, max_count=MAX_UPLOAD_TAGS, max_length=MAX_TAG_LENGTH)
 
 
 async def read_capped_upload(upload: UploadFile) -> bytes:
@@ -105,6 +119,7 @@ async def upload_novels(
     # 空串（前端表单可能原样带上）由这一层的宽松转换当成"没给"（实测 200 +
     # 旧行为），不是我们写的规则，所以别在这里加校验去改它的形态。
     author_id: Annotated[int | None, Form()] = None,
+    tags: Annotated[str | None, Form()] = None,
 ) -> UploadResponse:
     """把本地 TXT / EPUB 收进库（「我的上传」）。
 
@@ -131,6 +146,7 @@ async def upload_novels(
         payloads.append((upload.filename or "未命名.txt", data))
 
     preset_author_id: int | None = _author_id(author_id) if author_id is not None else None
+    preset_tags = _parse_upload_tags(tags)
 
     runtime = source_service.get_runtime_config(SOURCE_LOCAL)
     parse_filename_metadata = bool(runtime.values.get("parse_filename_metadata", True))
@@ -146,6 +162,7 @@ async def upload_novels(
             preset_author_id=preset_author_id,
             parse_filename_metadata=parse_filename_metadata,
             default_unknown_author=default_unknown_author,
+            tags=preset_tags or None,
         ),
     )
 

@@ -5,7 +5,7 @@ use crate::filter::HotTrack;
 use crate::interner::StringInterner;
 use crate::model::{DocKey, NovelRecord};
 use crate::postings::{PostingHandle, PostingSlab};
-use crate::storage::{fxhash_ascii_lower, fxhash_bytes, EngineState};
+use crate::storage::{eq_tag_lower, fxhash_bytes, fxhash_lower, to_lower_string, EngineState};
 use crate::text_index::collect_str_char_bigrams;
 
 #[inline]
@@ -289,7 +289,7 @@ impl EngineState {
                 doc,
             );
             if self.tag_interner.len() > prev_len {
-                let lh = fxhash_ascii_lower(tag);
+                let lh = fxhash_lower(tag);
                 let entry = self.tag_lower_index.entry(lh).or_default();
                 if !entry.contains(&tid) {
                     entry.push(tid);
@@ -315,10 +315,14 @@ impl EngineState {
 
     #[inline]
     fn is_tag_blocked(&self, tag: &str) -> bool {
-        if tag.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.blocked_tag_names.contains(&tag.to_ascii_lowercase())
+        if tag.is_ascii() {
+            if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                self.blocked_tag_names.contains(&tag.to_ascii_lowercase())
+            } else {
+                self.blocked_tag_names.contains(tag)
+            }
         } else {
-            self.blocked_tag_names.contains(tag)
+            self.blocked_tag_names.contains(&tag.to_lowercase())
         }
     }
 
@@ -329,11 +333,17 @@ impl EngineState {
         }
         self.blocked_tag_names = std::mem::take(&mut self.blocked_tag_names)
             .into_iter()
-            .map(|name| name.to_ascii_lowercase())
+            .map(|name| to_lower_string(&name))
             .collect();
-        for (tid, handle) in self.tag_postings.iter().enumerate() {
-            if !handle.is_empty() && self.is_tag_blocked(self.tag_interner.get_str(tid as u32)) {
-                handle.union_into(&self.postings_slab, &mut self.blocked_bitmap);
+        for blocked in &self.blocked_tag_names {
+            let lh = fxhash_lower(blocked);
+            if let Some(tids) = self.tag_lower_index.get(&lh) {
+                for &tid in tids {
+                    let handle = self.tag_postings[tid as usize];
+                    if !handle.is_empty() && eq_tag_lower(self.tag_interner.get_str(tid), blocked) {
+                        handle.union_into(&self.postings_slab, &mut self.blocked_bitmap);
+                    }
+                }
             }
         }
     }
@@ -660,6 +670,19 @@ mod tests {
                 count_blocked: true,
                 ..Default::default()
             },
+            QueryFilter {
+                exclude_tags: vec!["ISEKAI".into()],
+                ..Default::default()
+            },
+            QueryFilter {
+                any_tags: vec!["MAGIC".into(), "fanfic".into()],
+                ..Default::default()
+            },
+            QueryFilter {
+                any_tags: vec!["magic".into(), "isekai".into()],
+                exclude_tags: vec!["old".into()],
+                ..Default::default()
+            },
         ];
 
         for f in &filters {
@@ -678,6 +701,20 @@ mod tests {
                 collect_id_pages(&reference, f, false, 2)
             );
         }
+
+        let mut mutated_tc: Vec<(String, i32)> = mutated
+            .tag_counts()
+            .into_iter()
+            .map(|(_, name, rc)| (name, rc))
+            .collect();
+        let mut ref_tc: Vec<(String, i32)> = reference
+            .tag_counts()
+            .into_iter()
+            .map(|(_, name, rc)| (name, rc))
+            .collect();
+        mutated_tc.sort();
+        ref_tc.sort();
+        assert_eq!(mutated_tc, ref_tc);
 
         assert_eq!(
             mutated.get_novel_rows_by_ids(probe_ids),
@@ -960,5 +997,297 @@ mod tests {
         assert!(engine.get_series_rows_by_ids(&[100]).is_empty());
         assert!(engine.get_novel_rows_by_ids(&[11]).is_empty());
         assert_eq!(engine.get_novel_rows_by_ids(&[201]).len(), 1);
+    }
+
+    #[test]
+    fn exclude_tags_and_any_tags_filtering_and_combinations() {
+        let mut b = StagingBuilder::new(8);
+        b.push_batch(vec![
+            novel(1, vec!["Fantasy", "R-18"]),
+            novel(2, vec!["fantasy", "Isekai"]),
+            novel(3, vec!["Romance", "r-18"]),
+            novel(4, vec!["SciFi", "BlockedTag"]),
+            novel(5, vec!["Fantasy", "BlockedTag", "Excluded"]),
+        ]);
+        let engine = NovelIndex::new();
+        engine.swap_state(b.finalize(vec!["blockedtag".into()], true));
+
+        // exclude_tags removes matching docs case-insensitively and ignores unknown tags.
+        let f_ex = QueryFilter {
+            exclude_tags: vec!["r-18".into(), "nonexistent".into()],
+            ..Default::default()
+        };
+        assert_eq!(engine.list_matching_keys(&f_ex).0, vec![2]);
+
+        // exclude_tags works independently of exclude_blocked_tags=Some(false).
+        let f_ex_unblocked = QueryFilter {
+            exclude_tags: vec!["EXCLUDED".into()],
+            exclude_blocked_tags: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            engine.list_matching_keys(&f_ex_unblocked).0,
+            vec![1, 2, 3, 4]
+        );
+
+        // exclude_tags also applies when count_blocked=true.
+        let f_count_blocked_ex = QueryFilter {
+            exclude_tags: vec!["excluded".into()],
+            count_blocked: true,
+            ..Default::default()
+        };
+        assert_eq!(engine.list_matching_keys(&f_count_blocked_ex).0, vec![4]);
+        assert_eq!(engine.count_novels(&f_count_blocked_ex, 100), (1, false));
+
+        // any_tags unions postings case-insensitively and intersects with mask.
+        let f_any = QueryFilter {
+            any_tags: vec!["ISEKAI".into(), "romance".into(), "missing".into()],
+            ..Default::default()
+        };
+        assert_eq!(engine.list_matching_keys(&f_any).0, vec![2, 3]);
+
+        // any_tags non-empty with zero matching live tags -> empty result.
+        let f_any_miss = QueryFilter {
+            any_tags: vec!["no_such_tag".into()],
+            ..Default::default()
+        };
+        assert!(engine.list_matching_keys(&f_any_miss).0.is_empty());
+        assert!(!engine.has_match(&f_any_miss));
+
+        // Combined tags + any_tags + exclude_tags.
+        let f_combo = QueryFilter {
+            tags: vec!["FANTASY".into()],
+            any_tags: vec!["r-18".into(), "isekai".into()],
+            exclude_tags: vec!["R-18".into()],
+            ..Default::default()
+        };
+        assert_eq!(engine.list_matching_keys(&f_combo).0, vec![2]);
+
+        // tags + exclude_tags referencing the same tag -> empty.
+        let f_contradict = QueryFilter {
+            tags: vec!["fantasy".into()],
+            exclude_tags: vec!["FANTASY".into()],
+            ..Default::default()
+        };
+        assert!(engine.list_matching_keys(&f_contradict).0.is_empty());
+
+        // After deleting the only doc with "Isekai", any_tags=["isekai"] yields empty.
+        engine.apply_delta(&[2], &[], vec![], None, None, &[]);
+        let f_any_dead = QueryFilter {
+            any_tags: vec!["isekai".into()],
+            ..Default::default()
+        };
+        assert!(engine.list_matching_keys(&f_any_dead).0.is_empty());
+    }
+
+    #[test]
+    fn unicode_case_insensitive_tags_and_blocked_tags() {
+        let long_ascii_upper = "A".repeat(150);
+        let long_ascii_lower = "a".repeat(150);
+
+        let mut b = StagingBuilder::new(8);
+        b.push_batch(vec![
+            novel(1, vec!["Café", "Ñoño"]),
+            novel(2, vec!["CAFÉ", "Привет"]),
+            novel(3, vec!["Übung", "ΜΟΣ"]),
+            novel(4, vec!["\u{212A}", &long_ascii_upper]),
+            novel(5, vec!["Жизнь", "clean"]),
+        ]);
+        let engine = NovelIndex::new();
+        engine.swap_state(b.finalize(vec!["ЖИЗНЬ".into()], true));
+
+        // Blocked tag "ЖИЗНЬ" blocks doc 5 ("Жизнь") on initial finalize.
+        assert_eq!(
+            engine.list_matching_keys(&QueryFilter::default()).0,
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            engine
+                .list_matching_keys(&QueryFilter {
+                    count_blocked: true,
+                    ..Default::default()
+                })
+                .0,
+            vec![5]
+        );
+
+        // tags matches Unicode case-insensitively across variants.
+        assert_eq!(
+            engine
+                .list_matching_keys(&QueryFilter {
+                    tags: vec!["café".into()],
+                    ..Default::default()
+                })
+                .0,
+            vec![1, 2]
+        );
+        assert_eq!(
+            engine
+                .list_matching_keys(&QueryFilter {
+                    tags: vec!["ñoño".into()],
+                    ..Default::default()
+                })
+                .0,
+            vec![1]
+        );
+        assert_eq!(
+            engine
+                .list_matching_keys(&QueryFilter {
+                    tags: vec!["ПРИВЕТ".into()],
+                    ..Default::default()
+                })
+                .0,
+            vec![2]
+        );
+        // Greek final sigma ("ΜΟΣ".to_lowercase() == "μος") and German umlaut.
+        assert_eq!(
+            engine
+                .list_matching_keys(&QueryFilter {
+                    tags: vec!["übung".into(), "μος".into()],
+                    ..Default::default()
+                })
+                .0,
+            vec![3]
+        );
+        // Kelvin sign '\u{212A}' lowercases to ASCII 'k'; long ASCII >128 bytes works too.
+        assert_eq!(
+            engine
+                .list_matching_keys(&QueryFilter {
+                    tags: vec!["K".into(), long_ascii_lower],
+                    ..Default::default()
+                })
+                .0,
+            vec![4]
+        );
+
+        // any_tags and exclude_tags match Unicode case-insensitively.
+        assert_eq!(
+            engine
+                .list_matching_keys(&QueryFilter {
+                    any_tags: vec!["ÑOÑO".into(), "übung".into()],
+                    exclude_tags: vec!["café".into()],
+                    ..Default::default()
+                })
+                .0,
+            vec![3]
+        );
+
+        // Incremental delta upsert with non-ASCII blocked tag matches blocked_tag_names.
+        engine.apply_delta(
+            &[],
+            &[],
+            vec![novel(6, vec!["жизнь"]), novel(7, vec!["Éclair"])],
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(
+            engine
+                .list_matching_keys(&QueryFilter {
+                    count_blocked: true,
+                    ..Default::default()
+                })
+                .0,
+            vec![5, 6]
+        );
+
+        // Replacing blocked_tags with Unicode uppercase recomputes blocked_bitmap accurately.
+        engine.apply_delta(&[], &[], vec![], Some(vec!["ÉCLAIR".into()]), None, &[]);
+        assert_eq!(
+            engine
+                .list_matching_keys(&QueryFilter {
+                    count_blocked: true,
+                    ..Default::default()
+                })
+                .0,
+            vec![7]
+        );
+        assert_eq!(
+            engine.list_matching_keys(&QueryFilter::default()).0,
+            vec![1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn tag_counts_accuracy_across_mutations_deletes_series_and_rebuild() {
+        let mut s1 = sourced_novel(100, "esj", Some(1), Some(50), vec!["magic", "series_only"]);
+        s1.is_series = true;
+        s1.chapter_count = 2;
+
+        let mut b = StagingBuilder::new(8);
+        b.push_batch(vec![
+            novel(1, vec!["alpha", "alpha", "shared"]),
+            novel(2, vec!["beta", "shared"]),
+            s1,
+        ]);
+        let engine = NovelIndex::new();
+        engine.swap_state(b.finalize(vec![], true));
+
+        let counts_map = |eng: &NovelIndex| -> FxHashMap<String, i32> {
+            eng.tag_counts()
+                .into_iter()
+                .map(|(_, name, rc)| (name, rc))
+                .collect()
+        };
+
+        let c0 = counts_map(&engine);
+        assert_eq!(c0.get("alpha"), Some(&1));
+        assert_eq!(c0.get("beta"), Some(&1));
+        assert_eq!(c0.get("shared"), Some(&2));
+        assert_eq!(c0.get("magic"), Some(&1));
+        assert_eq!(c0.get("series_only"), Some(&1));
+        assert_eq!(c0.len(), 5);
+
+        // Mutate novel 1 tags ("alpha" drops to 0) and update folded series 50 in-place.
+        let mut s1_upd = sourced_novel(101, "esj", Some(1), Some(50), vec!["magic", "shared"]);
+        s1_upd.is_series = true;
+        s1_upd.chapter_count = 3;
+        engine.apply_delta(
+            &[],
+            &[],
+            vec![novel(1, vec!["gamma", "shared"]), s1_upd],
+            None,
+            None,
+            &[],
+        );
+        let c1 = counts_map(&engine);
+        assert!(!c1.contains_key("alpha"));
+        assert!(!c1.contains_key("series_only"));
+        assert_eq!(c1.get("gamma"), Some(&1));
+        assert_eq!(c1.get("beta"), Some(&1));
+        assert_eq!(c1.get("shared"), Some(&3));
+        assert_eq!(c1.get("magic"), Some(&1));
+        assert_eq!(c1.len(), 4);
+
+        // Delete novel 2 and folded series 50, plus duplicate/missing IDs.
+        engine.apply_delta(&[2, 2, 999], &[50, 50], vec![], None, None, &[]);
+        let c2 = counts_map(&engine);
+        assert_eq!(c2.get("gamma"), Some(&1));
+        assert_eq!(c2.get("shared"), Some(&1));
+        assert_eq!(c2.len(), 2);
+
+        // Recycle freed doc slot and revive previously zero-count tag "alpha".
+        engine.apply_delta(
+            &[],
+            &[],
+            vec![novel(3, vec!["alpha", "shared"])],
+            None,
+            None,
+            &[],
+        );
+        let c3 = counts_map(&engine);
+        assert_eq!(c3.get("alpha"), Some(&1));
+        assert_eq!(c3.get("gamma"), Some(&1));
+        assert_eq!(c3.get("shared"), Some(&2));
+        assert_eq!(c3.len(), 3);
+
+        // Full staging rebuild yields identical counts.
+        let mut b2 = StagingBuilder::new(2);
+        b2.push_batch(vec![
+            novel(1, vec!["gamma", "shared"]),
+            novel(3, vec!["alpha", "shared"]),
+        ]);
+        engine.swap_state(b2.finalize(vec![], true));
+        assert_eq!(counts_map(&engine), c3);
     }
 }

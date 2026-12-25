@@ -25,6 +25,8 @@ class EngineQuery:
     count_blocked: bool = False
     restrict_ids: tuple[int, ...] | None = None
     exclude_ids: tuple[int, ...] | None = None
+    exclude_tags: tuple[str, ...] = ()
+    any_tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

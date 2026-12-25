@@ -685,3 +685,200 @@ async def test_ingest_allocates_ids_ascending_and_preserves_second_precision_cre
         assert rows["8100"].id < rows["8200"].id
         assert rows["8100"].create_time.astimezone(UTC) == datetime(2026, 12, 22, 5, 25, 36, tzinfo=UTC)
         assert rows["8200"].create_time.astimezone(UTC) == datetime(2026, 12, 24, 18, 12, 45, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_case_insensitive_batch_tags_removed_tags_tombstones_and_series_epub_tags(
+    committed_session_factory, tmp_path: Path
+):
+    from copixiv.core.draft import NovelDraft
+    from copixiv.core.sources import ExternalBookOutline, ExternalChapterEntry, ExternalSeries
+    from copixiv.features.novels.ingest.book_persist import _update_existing_metadata_rows
+    from copixiv.features.novels.ingest.book_types import _ExistingChapterRow
+    from copixiv.features.novels.repo import SQLAlchemyNovelRepository
+    from copixiv.features.novels.use_cases.get_series_file import build_series_download
+    from copixiv.features.novels.use_cases.series_actions import update_series_metadata
+    from copixiv.features.tags.resolver import TagAliasResolver
+    from copixiv.storage.epub import reader as epub_reader
+
+    now = datetime.now(UTC)
+    legacy_path = tmp_path / "legacy.txt"
+    ch1_path = tmp_path / "ch1.txt"
+    ch2_path = tmp_path / "ch2.txt"
+    legacy_path.write_text("单篇正文内容", encoding="utf-8")
+    ch1_path.write_text("第一章正文内容", encoding="utf-8")
+    ch2_path.write_text("第二章正文内容", encoding="utf-8")
+
+    uow = SqlUnitOfWork(committed_session_factory)
+    with uow.begin():
+        uow.session.add(models.Author(author_id=91, author_name="TagAuth", source="pixiv", source_key="91"))
+        uow.session.add(
+            models.Series(
+                series_id=92, series_name="TagSeries", author_id=91, source="pixiv", source_key="92"
+            )
+        )
+        uow.session.flush()
+        uow.session.add_all(
+            [
+                models.Novel(
+                    id=9101,
+                    title="LegacyCase",
+                    author_id=91,
+                    path=str(legacy_path),
+                    likes=100,
+                    views=200,
+                    char_count=10,
+                    create_time=now,
+                    tags=["R-18", "百合"],
+                    source="pixiv",
+                    source_key="9101",
+                ),
+                models.Novel(
+                    id=9102,
+                    title="SeriesCh1",
+                    author_id=91,
+                    series_id=92,
+                    series_index=1,
+                    path=str(ch1_path),
+                    likes=10,
+                    views=20,
+                    char_count=10,
+                    create_time=now,
+                    tags=["R-18", "日常"],
+                    source="pixiv",
+                    source_key="9102",
+                ),
+                models.Novel(
+                    id=9103,
+                    title="SeriesCh2",
+                    author_id=91,
+                    series_id=92,
+                    series_index=2,
+                    path=str(ch2_path),
+                    likes=10,
+                    views=20,
+                    char_count=10,
+                    create_time=now,
+                    tags=["科幻"],
+                    source="pixiv",
+                    source_key="9103",
+                ),
+            ]
+        )
+        SQLAlchemyTagRepository(uow.session).create_alias({"source": "yuri_alias", "target": "百合"})
+
+    # 1. Case-insensitive add_tags_to_novels never duplicates "R-18" + "r-18"
+    with uow.begin():
+        repo = SQLAlchemyNovelRepository(uow.session)
+        assert repo.add_tags_to_novels([9101], {"r-18"}) == 0
+        row = uow.session.get(models.Novel, 9101)
+        assert row is not None
+        assert row.tags == ["R-18", "百合"]
+
+        assert repo.add_tags_to_novels([9101], {"r-18", "奇幻"}) == 1
+        row = uow.session.get(models.Novel, 9101)
+        assert row is not None
+        assert row.tags == ["r-18", "奇幻", "百合"]
+
+        # Case-insensitive remove_tags_from_novels removes "r-18" and records tombstone
+        assert repo.remove_tags_from_novels([9101], {"R-18"}) == 1
+        row = uow.session.get(models.Novel, 9101)
+        assert row is not None
+        assert row.tags == ["奇幻", "百合"]
+        assert row.removed_tags == ["r-18"]
+
+    # 2. Single-novel metadata edit records removed tag in removed_tags
+    await update_novel_metadata(9101, {"tags": ["奇幻"]}, uow=uow)
+    with uow.begin(read_only=True):
+        row = uow.session.get(models.Novel, 9101)
+        assert row is not None
+        assert row.tags == ["奇幻"]
+        assert set(row.removed_tags) == {"r-18", "百合"}
+
+    # 3. Upstream sync paths do NOT resurrect tombstoned tags (including via alias), while adding new tags
+    with uow.begin():
+        repo = SQLAlchemyNovelRepository(uow.session)
+        draft = NovelDraft(
+            source="pixiv",
+            source_key="9101",
+            title="LegacyCase",
+            likes=200,
+            views=500,
+            char_count=10,
+            tags=["r-18", "yuri_alias", "新标签"],
+        )
+        repo.refresh_passive_metadata([draft])
+        row = uow.session.get(models.Novel, 9101)
+        assert row is not None
+        assert row.tags == ["奇幻", "新标签"]
+
+        repo.persist_downloaded_novels([draft])
+        assert row.tags == ["奇幻", "新标签"]
+
+        repo.apply_source_sync(draft)
+        assert row.tags == ["奇幻", "新标签"]
+
+    # 4. Manually re-adding a previously removed tag clears its tombstone
+    with uow.begin():
+        repo = SQLAlchemyNovelRepository(uow.session)
+        assert repo.add_tags_to_novels([9101], {"r-18"}) == 1
+        row = uow.session.get(models.Novel, 9101)
+        assert row is not None
+        assert "r-18" in row.tags
+        assert "r-18" not in row.removed_tags
+
+    # 5. Series metadata edit: keeping legacy "R-18" as "r-18" does not delete it; removing "日常" tombstones all chapters
+    await update_series_metadata(92, {"tags": ["r-18", "科幻"]}, uow=uow)
+    with uow.begin():
+        ch1 = uow.session.get(models.Novel, 9102)
+        ch2 = uow.session.get(models.Novel, 9103)
+        assert ch1 is not None
+        assert ch2 is not None
+        assert "日常" not in ch1.tags
+        assert "R-18" in ch1.tags or "r-18" in ch1.tags
+        assert "日常" in ch1.removed_tags
+        assert "日常" in ch2.removed_tags
+
+        # Book outline metadata update must NOT resurrect "日常" on either chapter
+        outline = ExternalBookOutline(
+            series=ExternalSeries(source_key="92", title="TagSeries"),
+            tags=("日常", "大纲新标签"),
+            like=50,
+            view=100,
+            chapter_entries=(),
+        )
+        _update_existing_metadata_rows(
+            session=uow.session,
+            tag_resolver=TagAliasResolver(uow.session),
+            outline=outline,
+            series_id=92,
+            metadata_updates=[
+                (
+                    ExternalChapterEntry(source_key="9102", title="SeriesCh1", series_index=1),
+                    _ExistingChapterRow(id=9102, source_key="9102", path=str(ch1_path), title="SeriesCh1"),
+                ),
+                (
+                    ExternalChapterEntry(source_key="9103", title="SeriesCh2", series_index=2),
+                    _ExistingChapterRow(id=9103, source_key="9103", path=str(ch2_path), title="SeriesCh2"),
+                ),
+            ],
+        )
+        assert "日常" not in ch1.tags
+        assert "大纲新标签" in ch1.tags
+        assert "日常" not in ch2.tags
+        assert "大纲新标签" in ch2.tags
+
+    # 6. Series EPUB export includes folded union tags as <dc:subject>
+    with uow.begin(read_only=True):
+        tmp_epub, _fname, _mtype = build_series_download(
+            92,
+            fmt="epub",
+            novel_repo=SQLAlchemyNovelRepository(uow.session),
+            download_root=str(tmp_path),
+        )
+    try:
+        parsed_epub = epub_reader.read_epub(tmp_epub.read_bytes())
+        assert "科幻" in parsed_epub.tags
+        assert "大纲新标签" in parsed_epub.tags
+    finally:
+        tmp_epub.unlink(missing_ok=True)

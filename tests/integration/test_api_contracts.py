@@ -401,3 +401,148 @@ def test_failed_novels_list_join_removed_endpoints_and_batch_contracts(
             client.post("/api/novels/batch-export", json={"novel_ids": [501, 1501, 501]}).json()["matched"]
             == 2
         )
+
+
+def test_novels_exclude_tags_favourite_tags_alias_resolution_and_upload_tags(
+    db_session_factory,
+    uow: SqlUnitOfWork,
+    tmp_path: Path,
+):
+    from sqlalchemy import select
+    from tests.factories import make_minimal_epub
+
+    from copixiv.features.tags.repo import SQLAlchemyTagRepository
+
+    with uow.begin():
+        seed_novels(
+            uow,
+            [
+                build_novel(
+                    id=7101,
+                    title="YuriScifi",
+                    author_id=7,
+                    author_name="Auth7",
+                    tags=["百合", "科幻"],
+                    download_dir=str(tmp_path),
+                ),
+                build_novel(
+                    id=7102,
+                    title="YuriDaily",
+                    author_id=7,
+                    author_name="Auth7",
+                    tags=["百合", "日常"],
+                    download_dir=str(tmp_path),
+                ),
+                build_novel(
+                    id=7103,
+                    title="OnlyFantasy",
+                    author_id=7,
+                    author_name="Auth7",
+                    tags=["奇幻"],
+                    download_dir=str(tmp_path),
+                ),
+            ],
+        )
+        tag_repo = SQLAlchemyTagRepository(uow.session)
+        tag_repo.create_alias({"source": "old_yuri", "target": "百合"})
+        tag_repo.create_alias({"source": "old_scifi", "target": "科幻"})
+
+    with TestClient(make_test_app(db_session_factory, tmp_path), base_url="http://localhost") as client:
+        # 1. Alias resolution on tags & exclude_tags across all 4 query endpoints
+        r_list = client.get(
+            "/api/novels",
+            params={"tags": ["old_yuri"], "exclude_tags": ["old_scifi"], "order_by": "id"},
+        )
+        assert r_list.status_code == 200
+        assert [n["id"] for n in r_list.json()["novels"]] == [7102]
+        assert (
+            client.get(
+                "/api/novels/count",
+                params={"tags": ["old_yuri"], "exclude_tags": ["old_scifi"]},
+            ).json()["total"]
+            == 1
+        )
+        assert client.get(
+            "/api/novels/ids",
+            params={"tags": ["old_yuri"], "exclude_tags": ["old_scifi"]},
+        ).json() == {"novel_ids": [7102], "series_ids": [], "total": 1}
+        assert client.post(
+            "/api/novels/match-ids",
+            json={
+                "novel_ids": [7101, 7102, 7103],
+                "tags": ["old_yuri"],
+                "exclude_tags": ["old_scifi"],
+            },
+        ).json() == {"matching_novel_ids": [7102], "matching_series_ids": []}
+
+        # Canonical tag ("百合") recorded in search_history, not raw alias "old_yuri"
+        with uow.begin(read_only=True):
+            hist = uow.session.execute(select(models.SearchHistory.type, models.SearchHistory.value)).all()
+            assert ("tags", "百合") in hist
+            assert ("tags", "old_yuri") not in hist
+
+        # 2. only_favourite_tags=true with ZERO favourite tags returns 0 across all 4 endpoints
+        assert client.get("/api/novels", params={"only_favourite_tags": "true"}).json()["novels"] == []
+        assert client.get("/api/novels/count", params={"only_favourite_tags": "true"}).json()["total"] == 0
+        assert client.get("/api/novels/ids", params={"only_favourite_tags": "true"}).json() == {
+            "novel_ids": [],
+            "series_ids": [],
+            "total": 0,
+        }
+        assert client.post(
+            "/api/novels/match-ids",
+            json={"novel_ids": [7101, 7102, 7103], "only_favourite_tags": True},
+        ).json() == {"matching_novel_ids": [], "matching_series_ids": []}
+
+        # 3. With favourite tags configured, only_favourite_tags matches union and honors exclude_tags
+        assert (
+            client.post("/api/tag-preferences", json={"tag": "日常", "preference": "favourite"}).status_code
+            == 200
+        )
+        assert (
+            client.post("/api/tag-preferences", json={"tag": "奇幻", "preference": "favourite"}).status_code
+            == 200
+        )
+        fav_list = client.get(
+            "/api/novels",
+            params={"only_favourite_tags": "true", "order_by": "id", "order_direction": "ASC"},
+        ).json()
+        assert [n["id"] for n in fav_list["novels"]] == [7102, 7103]
+        assert (
+            client.get(
+                "/api/novels/count",
+                params={"only_favourite_tags": "true", "exclude_tags": ["奇幻"]},
+            ).json()["total"]
+            == 1
+        )
+
+        # 4. POST /api/library/uploads accepts multipart tags + extracts EPUB <dc:subject> + resolves aliases
+        opf = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            b'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            b"<dc:title>UploadTagged</dc:title>"
+            b"<dc:creator>UpAuth</dc:creator>"
+            b"<dc:subject>old_scifi</dc:subject>"
+            b"</metadata>"
+            b'<manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+            b'<spine><itemref idref="c1"/></spine>'
+            b"</package>"
+        )
+        epub_bytes = make_minimal_epub(
+            opf_xml=opf,
+            chapters={"OEBPS/ch1.xhtml": "<html><body><p>本地上传标签测试正文</p></body></html>".encode()},
+        )
+        upload_resp = client.post(
+            "/api/library/uploads",
+            files=[("files", ("upload_tagged.epub", epub_bytes, "application/epub+zip"))],
+            data={"tags": "sci-fi sf, old_yuri，校园"},
+        )
+        assert upload_resp.status_code == 200
+        up_data = upload_resp.json()
+        assert up_data["created"] == 1
+        uploaded_id = up_data["results"][0]["novel_id"]
+        with uow.begin(read_only=True):
+            uploaded_row = uow.session.get(models.Novel, uploaded_id)
+            assert uploaded_row is not None
+            assert uploaded_row.tags == ["sci-fi sf", "校园", "百合", "科幻"]

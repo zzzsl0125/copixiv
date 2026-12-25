@@ -85,6 +85,7 @@ function makeSeriesCard(seriesId: number, repId = seriesId * 100): Novel {
 function makeFilters(overrides: Partial<NovelFilters> = {}): NovelFilters {
   return reactive<NovelFilters>({
     tags: [],
+    exclude_tags: [],
     q: '',
     min_like: 0,
     min_text: 0,
@@ -220,6 +221,7 @@ describe('useBatchMode (typed novel/series selection & selected collection view)
 
     const filters = ref<NovelFilters>({
       tags: [],
+      exclude_tags: [],
       q: '',
       order_by: 'like',
       order_direction: 'DESC',
@@ -406,6 +408,89 @@ describe('useBatchMode (typed novel/series selection & selected collection view)
     batch.exit()
     await nextTick()
     expect(shell.isInCollectionView.value).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('intersects clearSelectionInScope by scope when only source is set with min_like=0 and min_text=0', async () => {
+    const filters = makeFilters({ source: 'esj', min_like: 0, min_text: 0 })
+    const { result: batch, wrapper } = await mountWithQuery(() => useBatchMode(filters))
+
+    batch.enter()
+    batch.toggleCard(nk(1))
+    batch.toggleCard(nk(2))
+    batch.toggleCard(sk(10))
+    await nextTick()
+
+    expect(batch.hasFilter.value).toBe(true)
+
+    apiMocks.matchNovelIds.mockResolvedValueOnce({
+      matching_novel_ids: [1],
+      matching_series_ids: [10],
+    })
+
+    const res = await batch.clearSelectionInScope()
+    expect(apiMocks.matchNovelIds).toHaveBeenCalledWith(
+      expect.objectContaining({
+        source: 'esj',
+        min_like: 0,
+        min_text: 0,
+        novel_ids: [1, 2],
+        series_ids: [10],
+      }),
+    )
+    expect(res).toEqual({ removed: 2, remaining: 1 })
+    expect(batch.selectedNovelIds.value).toEqual(new Set([2]))
+    expect(batch.selectedSeriesIds.value.size).toBe(0)
+
+    wrapper.unmount()
+  })
+
+  it('forwards exclude_tags, only_favourite_tags, and personal shelf exclude_blocked=false in batch APIs', async () => {
+    const filters = makeFilters({
+      view: 'favourites',
+      tags: ['百合'],
+      exclude_tags: ['NTR'],
+      only_favourite_tags: true,
+    })
+    const { result: batch, wrapper } = await mountWithQuery(() => useBatchMode(filters))
+
+    batch.enter()
+    await nextTick()
+    await flushPromises(5)
+
+    expect(apiMocks.countNovels).toHaveBeenCalledWith(
+      expect.objectContaining({
+        view: 'favourites',
+        tags: ['百合'],
+        exclude_tags: ['NTR'],
+        only_favourite_tags: true,
+        exclude_blocked: false,
+      }),
+      expect.any(AbortSignal),
+    )
+
+    await batch.selectAllMatched()
+    expect(apiMocks.getNovelIds).toHaveBeenCalledWith(
+      expect.objectContaining({
+        view: 'favourites',
+        tags: ['百合'],
+        exclude_tags: ['NTR'],
+        only_favourite_tags: true,
+        exclude_blocked: false,
+      }),
+    )
+
+    await batch.clearSelectionInScope()
+    expect(apiMocks.matchNovelIds).toHaveBeenCalledWith(
+      expect.objectContaining({
+        view: 'favourites',
+        tags: ['百合'],
+        exclude_tags: ['NTR'],
+        only_favourite_tags: true,
+        exclude_blocked: false,
+      }),
+    )
 
     wrapper.unmount()
   })

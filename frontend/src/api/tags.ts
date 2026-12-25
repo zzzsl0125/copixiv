@@ -1,6 +1,31 @@
 import { apiClient, unwrap, unwrapVoid } from './client'
 import type { components } from '../types/api.generated'
-import type { TagAlias, TagAliasSuggestList, TagPreference } from '../types'
+import type {
+  ListTagsParams,
+  SuggestTagAliasesOptions,
+  TagAlias,
+  TagAliasSuggestList,
+  TagListResponse,
+  TagPreference,
+  TagPreferenceKind,
+} from '../types/tags'
+
+export const tagsApi = {
+  async listTags(params: ListTagsParams = {}, signal?: AbortSignal): Promise<TagListResponse> {
+    const res = await apiClient.GET('/api/tags', {
+      params: {
+        query: {
+          q: params.q || undefined,
+          limit: params.limit,
+          offset: params.offset,
+          sort: params.sort,
+        },
+      },
+      signal,
+    })
+    return unwrap(res, '加载标签列表失败')
+  },
+}
 
 export const tagPreferenceApi = {
   async getTagPreferences(signal?: AbortSignal): Promise<TagPreference[]> {
@@ -11,12 +36,23 @@ export const tagPreferenceApi = {
   async setTagPreference(
     tag: string,
     preference: components['schemas']['TagPreferenceCreate']['preference'],
-    sortIndex = 0,
+    sortIndex?: number,
   ): Promise<TagPreference> {
-    const res = await apiClient.POST('/api/tag-preferences', {
-      body: { tag, preference, sort_index: sortIndex },
-    })
+    const body: components['schemas']['TagPreferenceCreate'] =
+      sortIndex !== undefined ? { tag, preference, sort_index: sortIndex } : { tag, preference }
+    const res = await apiClient.POST('/api/tag-preferences', { body })
     return unwrap(res, '添加标签偏好失败')
+  },
+
+  async updateTagPreference(
+    prefId: number,
+    preference: TagPreferenceKind,
+  ): Promise<TagPreference> {
+    const res = await apiClient.PATCH('/api/tag-preferences/{pref_id}', {
+      params: { path: { pref_id: prefId } },
+      body: { preference },
+    })
+    return unwrap(res, '更新标签偏好失败')
   },
 
   async deleteTagPreference(prefId: number): Promise<void> {
@@ -42,17 +78,26 @@ export const tagAliasApi = {
     limit = 5,
     offset = 0,
     targetTag?: string,
-    signal?: AbortSignal,
+    signalOrOptions?: AbortSignal | SuggestTagAliasesOptions,
   ): Promise<TagAliasSuggestList> {
+    const opts: SuggestTagAliasesOptions =
+      signalOrOptions && 'aborted' in signalOrOptions
+        ? { signal: signalOrOptions }
+        : (signalOrOptions ?? {})
+
     const res = await apiClient.GET('/api/tag-aliases/suggest', {
       params: {
         query: {
           limit,
           offset,
           target_tag: targetTag || undefined,
+          ...(opts.afterTag ? { after_tag: opts.afterTag } : {}),
+          ...(opts.excludeTargets && opts.excludeTargets.length > 0
+            ? { exclude_targets: opts.excludeTargets }
+            : {}),
         },
       },
-      signal,
+      signal: opts.signal,
     })
     return unwrap(res, '获取别名建议失败')
   },

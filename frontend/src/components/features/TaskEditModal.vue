@@ -93,7 +93,7 @@ const groupedMethods = computed<MethodGroup[]>(() => {
   for (const [src, methods] of bySource.entries()) {
     groups.push({
       key: src,
-      label: `${formatSourceScope(src)} 专用`,
+      label: formatSourceScope(src),
       methods,
     })
   }
@@ -297,7 +297,7 @@ const handleSave = () => {
           "
           class="inline-flex items-center px-2 py-0.5 rounded border font-medium shrink-0"
         >
-          {{ selectedMethod.source ? `${formatSourceScope(selectedMethod.source)} 专用` : '通用' }}
+          {{ selectedMethod.source ? formatSourceScope(selectedMethod.source) : '通用' }}
         </span>
         <span
           v-else-if="methodsLoaded"

@@ -1,13 +1,10 @@
 import type { components } from './types/api.generated'
-import {
-  isOrderBy,
-  isOrderDirection,
-  type NovelFilters,
-  type OrderBy,
-  type OrderDirection,
-  type ViewFilter,
+import type {
+  NovelFilters,
+  OrderBy,
+  OrderDirection,
+  ViewFilter,
 } from './types/novels'
-import type { SourceShelfDef } from './types/sources'
 
 export const DEFAULT_MIN_LIKE = 500
 export const DEFAULT_MIN_TEXT = 3000
@@ -63,63 +60,62 @@ export const SECTIONS = {
 
 export type SectionId = keyof typeof SECTIONS
 
-/** Convert a backend `SourceShelfDef` into a validated structured `SectionDef`. */
-export function shelfToSectionDef(shelf: SourceShelfDef): SectionDef {
-  return {
-    source: shelf.source,
-    min_like: shelf.min_like,
-    min_text: shelf.min_text,
-    order_by: isOrderBy(shelf.order_by) ? shelf.order_by : 'create_time',
-    order_direction: isOrderDirection(shelf.order_direction) ? shelf.order_direction : 'DESC',
-  }
-}
-
 export type NarrowingFilterFields = Pick<
   NovelFilters,
-  'series_id' | 'author_id' | 'tags' | 'source_key' | 'q' | 'has_epub'
+  | 'series_id'
+  | 'author_id'
+  | 'tags'
+  | 'exclude_tags'
+  | 'only_favourite_tags'
+  | 'source_key'
+  | 'q'
+  | 'has_epub'
 >
 
 export type StructuredFilterFields = Pick<NovelFilters, 'view' | 'source'> & NarrowingFilterFields
 
-/** True when any narrowing filter condition (beyond view/source shelf) is active. */
+/** True when any narrowing filter condition (beyond view/source) is active. */
 export function hasNarrowingFilters(filters: NarrowingFilterFields): boolean {
   return Boolean(
     filters.series_id != null ||
       filters.author_id != null ||
       filters.tags.length > 0 ||
+      filters.exclude_tags.length > 0 ||
+      filters.only_favourite_tags ||
       filters.source_key ||
       filters.q.trim() ||
       filters.has_epub != null,
   )
 }
 
-/** True when any structured search/filter condition (besides browse thresholds) is active. */
+/** True when any structured search/filter condition (besides browse thresholds and source) is active. */
 export function hasActiveStructuredQuery(filters: StructuredFilterFields): boolean {
-  return Boolean((filters.view && filters.view !== 'all') || filters.source || hasNarrowingFilters(filters))
+  return Boolean((filters.view && filters.view !== 'all') || hasNarrowingFilters(filters))
 }
 
-/** True when the current filter state is a pure personal view or pure source shelf. */
+/** True when the current filter state is a pure personal view (regardless of orthogonal source filter). */
 export function isPureShelfFilters(filters: StructuredFilterFields): boolean {
   if (hasNarrowingFilters(filters)) return false
-  const hasPersonalView = filters.view === 'favourites' || filters.view === 'special_follow'
-  const hasSource = Boolean(filters.source)
-  return (hasPersonalView && !hasSource) || (!hasPersonalView && hasSource)
+  return filters.view === 'favourites' || filters.view === 'special_follow'
 }
 
 /** Resolve which static sidebar section matches the current structured filters. */
 export function activeSectionFor(filters: StructuredFilterFields): SectionId | null {
   if (hasNarrowingFilters(filters)) return null
   const view = filters.view && filters.view !== 'all' ? filters.view : undefined
-  if (!view && !filters.source) return 'novels'
-  if (view === 'favourites' && !filters.source) return 'favourites'
-  if (view === 'special_follow' && !filters.source) return 'special_follow'
+  if (!view) return 'novels'
+  if (view === 'favourites') return 'favourites'
+  if (view === 'special_follow') return 'special_follow'
   return null
 }
 
 /**
- * Pure personal/source shelves bypass blocked-tag exclusion (`exclude_blocked=false`);
- * browse and search views return `undefined` so the backend applies its system setting.
+ * Personal shelves (`favourites` / `special_follow`) always bypass blocked-tag exclusion
+ * (`exclude_blocked=false`), even when narrowing filters (such as tags or q) are active,
+ * matching the settings help text ("个人书架不受影响").
+ * Browse, source-filtered browse, and non-shelf search views return `undefined` so the backend
+ * applies its system setting.
  */
 export function shouldBypassBlockedTags(filters: StructuredFilterFields): false | undefined {
-  return isPureShelfFilters(filters) ? false : undefined
+  return filters.view === 'favourites' || filters.view === 'special_follow' ? false : undefined
 }

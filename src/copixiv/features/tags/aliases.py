@@ -83,6 +83,7 @@ class TagAliasSuggestResponse(BaseModel):
 class TagAliasSuggestListResponse(BaseModel):
     items: list[TagAliasSuggestResponse]
     next_cursor: int | None = None
+    next_after_tag: str | None = None
 
 
 router = APIRouter()
@@ -100,15 +101,25 @@ def suggest_tag_aliases(
     limit: Annotated[int, Query(ge=1, le=50)] = 5,
     offset: Annotated[int, Query(ge=0)] = 0,
     target_tag: Annotated[str | None, Query()] = None,
+    after_tag: Annotated[str | None, Query()] = None,
+    exclude_targets: Annotated[list[str], Query()] = [],  # noqa: B006
 ):
     """相似标签建议。
 
-    ``offset`` 是游标（不是行偏移）：把上一次响应里的 ``next_cursor`` 原样
-    传回来续扫即可（``None`` 表示已扫描结束）。``target_tag=`` 模式只指名一个
-    target，没有「页」可续，因此忽略 ``offset`` 且 ``next_cursor`` 恒为 ``None``。
+    支持两种分页游标：推荐使用基于标签名的 ``after_tag``（配合响应里的
+    ``next_after_tag`` 与 ``exclude_targets``）；同时保留旧版 ``offset``
+    与 ``next_cursor`` 向后兼容。``target_tag=`` 模式只指名一个 target，
+    忽略分页参数且游标恒为 ``None``。
     """
     with uow.begin(read_only=True):
-        return _suggest_tag_aliases(uow.session, limit=limit, offset=offset, target_tag=target_tag)
+        return _suggest_tag_aliases(
+            uow.session,
+            limit=limit,
+            offset=offset,
+            target_tag=target_tag,
+            after_tag=after_tag,
+            exclude_targets=exclude_targets,
+        )
 
 
 @router.post("/batch", response_model=list[TagAliasResponse])

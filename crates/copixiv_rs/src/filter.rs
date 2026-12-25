@@ -135,6 +135,8 @@ impl StrFilterField {
 #[derive(Default, Clone, Debug)]
 pub struct QueryFilter {
     pub tags: Vec<String>,
+    pub exclude_tags: Vec<String>,
+    pub any_tags: Vec<String>,
     pub keyword_segments: Vec<String>,
     pub int_filters: Vec<(IntFilterField, i64)>,
     pub str_filters: Vec<(StrFilterField, String)>,

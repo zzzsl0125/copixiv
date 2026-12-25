@@ -43,6 +43,8 @@ def _to_rust_filter(ext, q: EngineQuery) -> copixiv_rs.QueryFilter:
         count_blocked=q.count_blocked,
         restrict_ids=list(q.restrict_ids) if q.restrict_ids is not None else None,
         exclude_ids=list(q.exclude_ids) if q.exclude_ids is not None else None,
+        exclude_tags=list(q.exclude_tags),
+        any_tags=list(q.any_tags),
     )
 
 

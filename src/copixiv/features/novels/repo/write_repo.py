@@ -8,16 +8,19 @@ whitelists. All cross-source matching is strictly keyed by
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import and_, any_, func, or_, select, tuple_, update
+from sqlalchemy import BigInteger, Text, and_, any_, bindparam, func, or_, select, tuple_, update
 from sqlalchemy import delete as _delete
+from sqlalchemy import text as sa_text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session
 
 from copixiv.core.draft import NovelDraft
 from copixiv.core.exceptions import NotFoundError
+from copixiv.core.text import normalize_tag
 from copixiv.core.time import parse_pixiv_time
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
@@ -61,6 +64,37 @@ def _set_if_changed(obj: models.Novel, changes: dict[str, Any], field: str, valu
         changes[field] = value
 
 
+def merge_upstream_tags(
+    existing_tags: Sequence[str] | None,
+    incoming_tags: Iterable[str] | None,
+    removed_tags: Sequence[str] | None = None,
+    *,
+    tag_resolver: TagAliasResolver | None = None,
+) -> list[str] | None:
+    """Merge upstream *incoming_tags* into *existing_tags*, honoring *removed_tags* tombstones.
+
+    Returns the new sorted tag list if at least one new tag should be added,
+    or ``None`` when no tags change.
+    """
+    if not incoming_tags:
+        return None
+    current_list = [t for t in (existing_tags or ()) if t]
+    current_lower = {normalize_tag(t) for t in current_list if normalize_tag(t)}
+    tombstones: set[str] = {normalize_tag(r) for r in (removed_tags or ()) if normalize_tag(r)}
+    if tombstones and tag_resolver is not None:
+        tombstones |= {normalize_tag(t) for t in tag_resolver.resolve_set(tombstones) if normalize_tag(t)}
+
+    added: dict[str, str] = {}
+    for raw in incoming_tags:
+        norm = normalize_tag(raw)
+        if not norm or norm in tombstones or norm in current_lower or norm in added:
+            continue
+        added[norm] = raw
+    if not added:
+        return None
+    return sorted(set(current_list) | set(added.values()))
+
+
 class SQLAlchemyNovelWriteRepository:
     """Write repository for novel upserts, deletes, and tag/metadata mutations."""
 
@@ -73,7 +107,8 @@ class SQLAlchemyNovelWriteRepository:
             return 0
 
         resolved_parents = self._resolve_parents(drafts)
-        tags_list = self._resolve_tag_aliases(drafts)
+        tag_resolver = TagAliasResolver(self.session)
+        tags_list = [tag_resolver.resolve_set(draft.tags or []) for draft in drafts]
         _, existing_by_key = self._fetch_existing_novels(drafts)
 
         updated_count = 0
@@ -87,8 +122,13 @@ class SQLAlchemyNovelWriteRepository:
 
             author_id, series_id = resolved_parents[idx]
             incoming_tags = tags_list[idx]
-            current_tags = set(existing.tags or [])
-            tags_changed = bool(incoming_tags - current_tags)
+            merged_tags = merge_upstream_tags(
+                existing.tags,
+                incoming_tags,
+                existing.removed_tags,
+                tag_resolver=tag_resolver,
+            )
+            tags_changed = merged_tags is not None
 
             changes: dict[str, Any] = {}
             _set_if_changed(existing, changes, "title", draft.title)
@@ -112,8 +152,8 @@ class SQLAlchemyNovelWriteRepository:
                 continue
             for key, value in changes.items():
                 setattr(existing, key, value)
-            if tags_changed:
-                existing.tags = sorted(current_tags | incoming_tags)
+            if merged_tags is not None:
+                existing.tags = merged_tags
             updated_count += 1
 
         if updated_count:
@@ -139,7 +179,8 @@ class SQLAlchemyNovelWriteRepository:
             return 0
 
         resolved_parents = self._resolve_parents(drafts)
-        tags_list = self._resolve_tag_aliases(drafts)
+        tag_resolver = TagAliasResolver(self.session)
+        tags_list = [tag_resolver.resolve_set(draft.tags or []) for draft in drafts]
         existing_by_id, existing_by_key = self._fetch_existing_novels(drafts)
 
         new_ids: list[int] = []
@@ -194,9 +235,14 @@ class SQLAlchemyNovelWriteRepository:
                 for key, value in changes.items():
                     setattr(existing, key, value)
 
-                current_tags = set(existing.tags or [])
-                if incoming_tags - current_tags:
-                    existing.tags = sorted(current_tags | incoming_tags)
+                merged_tags = merge_upstream_tags(
+                    existing.tags,
+                    incoming_tags,
+                    existing.removed_tags,
+                    tag_resolver=tag_resolver,
+                )
+                if merged_tags is not None:
+                    existing.tags = merged_tags
                 continue
 
             if not skey:
@@ -248,7 +294,8 @@ class SQLAlchemyNovelWriteRepository:
     def apply_source_sync(self, draft: NovelDraft, *, update_series_index: bool = False) -> None:
         """Apply a single-row upstream metadata sync without touching ``has_epub``/``file_missing``."""
         resolved_parents = self._resolve_parents([draft])
-        tags_list = self._resolve_tag_aliases([draft])
+        tag_resolver = TagAliasResolver(self.session)
+        tags_list = [tag_resolver.resolve_set(draft.tags or [])]
         existing_by_id, existing_by_key = self._fetch_existing_novels([draft])
 
         source = _require_source(draft.source)
@@ -285,9 +332,14 @@ class SQLAlchemyNovelWriteRepository:
 
         for key, value in changes.items():
             setattr(existing, key, value)
-        current_tags = set(existing.tags or [])
-        if incoming_tags - current_tags:
-            existing.tags = sorted(current_tags | incoming_tags)
+        merged_tags = merge_upstream_tags(
+            existing.tags,
+            incoming_tags,
+            existing.removed_tags,
+            tag_resolver=tag_resolver,
+        )
+        if merged_tags is not None:
+            existing.tags = merged_tags
         self.session.flush()
 
     def _resolve_parents(self, drafts: Sequence[NovelDraft]) -> list[tuple[int | None, int | None]]:
@@ -573,28 +625,61 @@ class SQLAlchemyNovelWriteRepository:
         paths = [row.path for row in rows if row.path]
         return len(deleted_ids), paths
 
+    def _expire_cached_novel_tags(self, novel_ids: Sequence[int]) -> None:
+        for nid in novel_ids:
+            cached = self.session.identity_map.get((models.Novel, (int(nid),), None))
+            if cached is not None:
+                self.session.expire(cached, ["tags", "removed_tags"])
+
     def add_tags_to_novels(self, novel_ids: list[int], tags: set[str]) -> int:
-        """Add *tags* to every listed novel."""
+        """Case-insensitively add *tags* to every listed novel and clear matching tombstones."""
         if not novel_ids or not tags:
             return 0
-        tag_names = sorted(set(tags))
-        expr: Any = models.Novel.tags
-        for t in tag_names:
-            expr = func.array_append(func.array_remove(expr, t), t)
-        changed = list(
-            self.session.execute(
-                update(models.Novel)
-                .where(
-                    models.Novel.id == any_(cast(Any, novel_ids)),
-                    ~models.Novel.tags.contains(tag_names),
+        unique_ids = sorted({int(nid) for nid in novel_ids})
+        norm_tags = sorted({normalize_tag(t) for t in tags if t and normalize_tag(t)})
+        if not norm_tags:
+            return 0
+
+        stmt = sa_text(
+            """
+            UPDATE novel
+            SET
+                tags = COALESCE((
+                    SELECT array_agg(val ORDER BY val)
+                    FROM (
+                        SELECT DISTINCT ON (lower(x)) x AS val
+                        FROM unnest(array_cat(novel.tags, :tag_names)) AS x
+                        ORDER BY lower(x), (x = ANY(:tag_names)) DESC, (x = lower(x)) DESC, x
+                    ) sub
+                ), '{}'::text[]),
+                removed_tags = COALESCE((
+                    SELECT array_agg(r ORDER BY r)
+                    FROM unnest(novel.removed_tags) AS r
+                    WHERE lower(r) <> ALL(:tag_names)
+                ), '{}'::text[])
+            WHERE novel.id = ANY(:novel_ids)
+              AND (
+                EXISTS (
+                    SELECT 1 FROM unnest(:tag_names) AS tl
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM unnest(novel.tags) AS et
+                        WHERE lower(et) = tl
+                    )
                 )
-                .values(tags=expr)
-                .returning(models.Novel.id)
-            )
-            .scalars()
-            .all()
+                OR EXISTS (
+                    SELECT 1 FROM unnest(novel.removed_tags) AS rt
+                    WHERE lower(rt) = ANY(:tag_names)
+                )
+              )
+            RETURNING novel.id
+            """
+        ).bindparams(
+            bindparam("novel_ids", value=unique_ids, type_=ARRAY(BigInteger)),
+            bindparam("tag_names", value=norm_tags, type_=ARRAY(Text)),
         )
+        changed = [int(nid) for nid in self.session.execute(stmt).scalars().all()]
         if changed:
+            self._expire_cached_novel_tags(changed)
             engine_delta.record_novel_upserts(self.session, changed)
         return len(changed)
 
@@ -667,28 +752,87 @@ class SQLAlchemyNovelWriteRepository:
                 engine_delta.record_series_dirty(self.session, dirty_sids)
         return len(changed)
 
-    def remove_tags_from_novels(self, novel_ids: list[int], tags: set[str]) -> int:
-        """Remove *tags* from every listed novel."""
+    def remove_tags_from_novels(
+        self,
+        novel_ids: list[int],
+        tags: set[str],
+        *,
+        tombstone_all: bool = False,
+    ) -> int:
+        """Case-insensitively remove *tags* from every listed novel and record tombstones."""
         if not novel_ids or not tags:
             return 0
-        tag_names = sorted(set(tags))
-        expr: Any = models.Novel.tags
-        for t in tag_names:
-            expr = func.array_remove(expr, t)
-        changed = list(
-            self.session.execute(
-                update(models.Novel)
-                .where(
-                    models.Novel.id == any_(cast(Any, novel_ids)),
-                    models.Novel.tags.overlap(tag_names),
-                )
-                .values(tags=expr)
-                .returning(models.Novel.id)
-            )
-            .scalars()
-            .all()
+        unique_ids = sorted({int(nid) for nid in novel_ids})
+        norm_tags = sorted({normalize_tag(t) for t in tags if t and normalize_tag(t)})
+        if not norm_tags:
+            return 0
+
+        stmt = sa_text(
+            """
+            UPDATE novel
+            SET
+                tags = COALESCE((
+                    SELECT array_agg(val ORDER BY val)
+                    FROM (
+                        SELECT DISTINCT ON (lower(et)) et AS val
+                        FROM unnest(novel.tags) AS et
+                        WHERE lower(et) <> ALL(:tag_lowers)
+                        ORDER BY lower(et), (et = lower(et)) DESC, et
+                    ) sub
+                ), '{}'::text[]),
+                removed_tags = COALESCE((
+                    SELECT array_agg(rt ORDER BY rt)
+                    FROM (
+                        SELECT DISTINCT lower(r) AS rt
+                        FROM unnest(novel.removed_tags) AS r
+                        UNION
+                        SELECT DISTINCT lower(et) AS rt
+                        FROM unnest(novel.tags) AS et
+                        WHERE lower(et) = ANY(:tag_lowers)
+                    ) sub
+                ), '{}'::text[])
+            WHERE novel.id = ANY(:novel_ids)
+              AND EXISTS (
+                  SELECT 1 FROM unnest(novel.tags) AS et
+                  WHERE lower(et) = ANY(:tag_lowers)
+              )
+            RETURNING novel.id
+            """
+        ).bindparams(
+            bindparam("novel_ids", value=unique_ids, type_=ARRAY(BigInteger)),
+            bindparam("tag_lowers", value=norm_tags, type_=ARRAY(Text)),
         )
+        changed = [int(nid) for nid in self.session.execute(stmt).scalars().all()]
+        if tombstone_all:
+            tomb_stmt = sa_text(
+                """
+                UPDATE novel
+                SET removed_tags = COALESCE((
+                    SELECT array_agg(rt ORDER BY rt)
+                    FROM (
+                        SELECT DISTINCT lower(r) AS rt
+                        FROM unnest(array_cat(novel.removed_tags, :tag_lowers)) AS r
+                    ) sub
+                ), '{}'::text[])
+                WHERE novel.id = ANY(:novel_ids)
+                  AND EXISTS (
+                      SELECT 1 FROM unnest(:tag_lowers) AS tl
+                      WHERE NOT EXISTS (
+                          SELECT 1 FROM unnest(novel.removed_tags) AS rt
+                          WHERE lower(rt) = tl
+                      )
+                  )
+                RETURNING novel.id
+                """
+            ).bindparams(
+                bindparam("novel_ids", value=unique_ids, type_=ARRAY(BigInteger)),
+                bindparam("tag_lowers", value=norm_tags, type_=ARRAY(Text)),
+            )
+            tomb_changed = [int(nid) for nid in self.session.execute(tomb_stmt).scalars().all()]
+            if tomb_changed:
+                self._expire_cached_novel_tags(tomb_changed)
         if changed:
+            self._expire_cached_novel_tags(changed)
             engine_delta.record_novel_upserts(self.session, changed)
         return len(changed)
 

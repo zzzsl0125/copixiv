@@ -131,6 +131,8 @@ class NovelFilterParams(BaseModel):
     series_id: int | None = None
     author_id: int | None = None
     tags: list[str] = Field(default_factory=list)
+    exclude_tags: list[str] = Field(default_factory=list)
+    only_favourite_tags: bool = False
     source_key: str | None = None
     q: str | None = None
     min_like: int | None = None

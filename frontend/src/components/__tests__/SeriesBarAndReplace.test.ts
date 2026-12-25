@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Novel } from '../../types'
+import type { Novel, TagPreference } from '../../types'
 
 const mocks = vi.hoisted(() => ({
   downloadUrl: vi.fn(),
@@ -233,5 +233,87 @@ describe('SeriesBar & EditNovelModal body replace', () => {
       isSeries: true,
       seriesId: 77,
     })
+  })
+
+  it('NovelCard sorts favourite tags by sort_index, normal tags in original order, and blocked tags last', () => {
+    const prefs: TagPreference[] = [
+      { id: 1, tag: 'NTR', preference: 'blocked', sort_index: 0, reference_count: 2 },
+      { id: 2, tag: '奇幻', preference: 'favourite', sort_index: 2, reference_count: 10 },
+      { id: 3, tag: '百合', preference: 'favourite', sort_index: 0, reference_count: 20 },
+      { id: 4, tag: '短篇', preference: 'favourite', sort_index: 1, reference_count: 15 },
+    ]
+    const wrapper = mount(NovelCard, {
+      props: {
+        novel: makeNovel({
+          tags: ['普通B', 'NTR', '奇幻', '普通A', '百合', '短篇'],
+        }),
+        isActive: false,
+        tagPreferences: prefs,
+      },
+    })
+
+    const tagEls = wrapper.findAll('[data-testid="novel-card-tag"]')
+    expect(tagEls.map((el) => el.text())).toEqual(['百合', '短篇', '奇幻', '普通B', '普通A', 'NTR'])
+    expect(tagEls[0]!.classes()).toContain('bg-blue-100')
+    expect(tagEls[5]!.classes()).toContain('line-through')
+    expect(tagEls[5]!.classes()).toContain('text-red-400')
+    wrapper.unmount()
+  })
+
+  it('NovelCard supports left-click filter and right-click / Shift+click tag quick-action menu', async () => {
+    const prefs: TagPreference[] = [
+      { id: 1, tag: '百合', preference: 'favourite', sort_index: 0, reference_count: 20 },
+      { id: 2, tag: 'NTR', preference: 'blocked', sort_index: 0, reference_count: 2 },
+    ]
+    const wrapper = mount(NovelCard, {
+      props: {
+        novel: makeNovel({ tags: ['百合', '日常', 'NTR'] }),
+        isActive: false,
+        tagPreferences: prefs,
+      },
+      global: {
+        stubs: { teleport: true },
+      },
+    })
+
+    const tags = wrapper.findAll('[data-testid="novel-card-tag"]')
+    // Left-click filters immediately without opening menu
+    await tags[0]!.trigger('click')
+    expect(wrapper.emitted('search')).toEqual([['tag', '百合']])
+    expect(wrapper.find('[data-testid="tag-context-menu"]').exists()).toBe(false)
+
+    // Right-click on favourite tag shows 「取消喜爱标签」 and 「设为厌恶标签」
+    await tags[0]!.trigger('contextmenu', { clientX: 120, clientY: 160 })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="tag-context-menu"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="tag-menu-toggle-favourite"]').text()).toBe('取消喜爱标签')
+    expect(wrapper.get('[data-testid="tag-menu-toggle-blocked"]').text()).toBe('设为厌恶标签')
+
+    await wrapper.get('[data-testid="tag-menu-toggle-favourite"]').trigger('click')
+    expect(wrapper.emitted('set-tag-preference')?.[0]).toEqual([{ tag: '百合', preference: null }])
+    expect(wrapper.find('[data-testid="tag-context-menu"]').exists()).toBe(false)
+
+    // Shift+click on normal tag opens menu and supports temporary exclude & find similar alias
+    await tags[1]!.trigger('click', { shiftKey: true, clientX: 80, clientY: 90 })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="tag-context-menu"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="tag-menu-toggle-favourite"]').text()).toBe('设为喜爱标签')
+    await wrapper.get('[data-testid="tag-menu-exclude"]').trigger('click')
+    expect(wrapper.emitted('exclude-tag')).toEqual([['日常']])
+
+    await tags[1]!.trigger('contextmenu', { clientX: 80, clientY: 90 })
+    await flushPromises()
+    await wrapper.get('[data-testid="tag-menu-find-similar"]').trigger('click')
+    expect(wrapper.emitted('find-similar-tag')).toEqual([['日常']])
+
+    // Right-click on blocked tag shows 「取消厌恶标签」, Escape closes menu
+    await tags[2]!.trigger('contextmenu', { clientX: 80, clientY: 90 })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="tag-menu-toggle-blocked"]').text()).toBe('取消厌恶标签')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="tag-context-menu"]').exists()).toBe(false)
+
+    wrapper.unmount()
   })
 })

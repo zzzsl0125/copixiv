@@ -5,7 +5,7 @@ import { Search, Menu, X } from '@lucide/vue'
 import AppLogo from '../ui/AppLogo.vue'
 import SearchHistoryPopup from './SearchHistoryPopup.vue'
 import { getApiErrorMessage, queryKeys, searchHistoryApi } from '../../api'
-import { useSources, useToast, type FilterChipField } from '../../composables'
+import { useToast, type FilterChipField } from '../../composables'
 import { hasNarrowingFilters } from '../../config'
 import type { NovelFilters, SearchHistory } from '../../types'
 
@@ -29,6 +29,7 @@ interface ChipItem {
   field: FilterChipField
   value?: string
   label: string
+  variant?: 'default' | 'exclude' | 'favourite'
 }
 
 const VIEW_LABELS: Record<string, string> = {
@@ -38,7 +39,6 @@ const VIEW_LABELS: Record<string, string> = {
 
 const toast = useToast()
 const queryClient = useQueryClient()
-const { getSourceMeta } = useSources()
 const localQuery = ref(props.filters.q)
 const inputRef = ref<HTMLInputElement | null>(null)
 
@@ -47,10 +47,6 @@ watch(
   (nextQ) => {
     localQuery.value = nextQ
   },
-)
-
-const sourceDisplayName = computed(() =>
-  props.filters.source ? getSourceMeta(props.filters.source).displayName : '',
 )
 
 const inlineChips = computed<ChipItem[]>(() => {
@@ -62,13 +58,6 @@ const inlineChips = computed<ChipItem[]>(() => {
       key: `view:${f.view}`,
       field: 'view',
       label: VIEW_LABELS[f.view] ?? f.view,
-    })
-  }
-  if (hasNarrowing && f.source) {
-    out.push({
-      key: `source:${f.source}`,
-      field: 'source',
-      label: `书源：${sourceDisplayName.value}`,
     })
   }
   if (f.series_id != null) {
@@ -85,12 +74,29 @@ const inlineChips = computed<ChipItem[]>(() => {
       label: `作者：${props.authorLabel || `#${f.author_id}`}`,
     })
   }
+  if (f.only_favourite_tags) {
+    out.push({
+      key: 'only_favourite_tags',
+      field: 'only_favourite_tags',
+      label: '仅喜爱标签',
+      variant: 'favourite',
+    })
+  }
   for (const tag of f.tags) {
     out.push({
       key: `tag:${tag}`,
       field: 'tag',
       value: tag,
       label: `标签：${tag}`,
+    })
+  }
+  for (const tag of f.exclude_tags) {
+    out.push({
+      key: `exclude_tag:${tag}`,
+      field: 'exclude_tag',
+      value: tag,
+      label: `排除：${tag}`,
+      variant: 'exclude',
     })
   }
   if (f.source_key) {
@@ -110,13 +116,24 @@ const inlineChips = computed<ChipItem[]>(() => {
   return out
 })
 
+const chipClass = (variant?: ChipItem['variant']) => {
+  if (variant === 'exclude') return 'bg-rose-50 text-rose-700 border border-rose-200'
+  if (variant === 'favourite') return 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+  return 'bg-blue-50 text-blue-700 border border-blue-200'
+}
+
+const chipRemoveBtnClass = (variant?: ChipItem['variant']) => {
+  if (variant === 'exclude') return 'hover:bg-rose-200/70 text-rose-600'
+  if (variant === 'favourite') return 'hover:bg-indigo-200/70 text-indigo-600'
+  return 'hover:bg-blue-200/70 text-blue-600'
+}
+
 const hasClearable = computed(() => inlineChips.value.length > 0 || localQuery.value.trim().length > 0)
 
 const placeholderText = computed(() => {
   if (inlineChips.value.length > 0) return '继续输入关键词筛选…'
   if (props.filters.view === 'favourites') return '在「我的收藏」中搜索标题 / 作者 / 标签…'
   if (props.filters.view === 'special_follow') return '在「特别关注」中搜索标题 / 作者 / 标签…'
-  if (props.filters.source) return `在「${sourceDisplayName.value}」中搜索标题 / 作者 / 标签…`
   return '搜索标题 / 作者 / 系列 / 标签 / 作品链接或 ID…'
 })
 
@@ -234,12 +251,14 @@ onBeforeUnmount(() => {
                   v-for="chip in inlineChips"
                   :key="chip.key"
                   :data-testid="`search-chip-${chip.field}`"
-                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-blue-50 text-blue-700 border border-blue-200 max-w-full"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium max-w-full"
+                  :class="chipClass(chip.variant)"
                 >
                   <span class="max-w-[200px] truncate">{{ chip.label }}</span>
                   <button
                     type="button"
-                    class="p-0.5 rounded-full hover:bg-blue-200/70 text-blue-600 cursor-pointer shrink-0"
+                    class="p-0.5 rounded-full cursor-pointer shrink-0"
+                    :class="chipRemoveBtnClass(chip.variant)"
                     :aria-label="`移除筛选：${chip.label}`"
                     @click.stop="emit('remove-chip', chip.field, chip.value)"
                   >

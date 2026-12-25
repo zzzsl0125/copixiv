@@ -383,7 +383,7 @@ async function handleDelete() {
         label="标签"
         mode="chips"
         :disabled="!canEdit('tags')"
-        placeholder="输入标签后回车添加（可用逗号、空格、/、# 等分隔多个）"
+        placeholder="输入标签后回车添加（可用逗号、/、# 等分隔多个，支持含空格标签）"
         input-test-id="edit-tag-input"
         tags-test-id="edit-tags"
         tag-remove-test-id-prefix="edit-tag-remove-"

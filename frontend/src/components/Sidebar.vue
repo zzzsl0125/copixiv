@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useQuery } from '@tanstack/vue-query'
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  ArrowUpDown,
   CalendarClock,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Compass,
   FileText,
@@ -18,13 +22,12 @@ import {
   Star,
   Tags,
 } from '@lucide/vue'
-import { hasNarrowingFilters, type SectionId } from '../config'
+import { queryKeys, tagPreferenceApi } from '../api'
+import type { SectionId } from '../config'
 import type { NovelFilters, OrderBy } from '../types'
-import type { SourceShelfDef } from '../types/sources'
 import { useNovelQueryState, useNovelShellState, useSystem } from '../composables'
 import { useSources } from '../composables/useSources'
 import { buildLikeFilterOptions, buildTextFilterOptions } from '../lib/filterTiers'
-import { getShelfIcon } from './icons/sourceIcons'
 import SegmentedControl, { type SegmentedOption } from './ui/SegmentedControl.vue'
 import SidebarNavGroup from './ui/SidebarNavGroup.vue'
 import SteppedFilterBar from './ui/SteppedFilterBar.vue'
@@ -39,21 +42,54 @@ const emit = defineEmits<{
 
 const route = useRoute()
 const router = useRouter()
-const { filters, activeSection, navigateToSection, navigateToShelf, updateFilters } =
-  useNovelQueryState()
+const {
+  filters,
+  activeSection,
+  navigateToSection,
+  updateFilters,
+  resetSidebarFilters,
+  toggleTagFilter,
+  toggleOnlyFavouriteTags,
+  hasCustomSidebarFilters,
+} = useNovelQueryState()
 const { isBatchMode, isInCollectionView, enterBatchMode, toggleBatchMode } = useNovelShellState()
-const { shelves } = useSources()
+const { enabledSources } = useSources()
 const { likeTiers, textTiers } = useSystem()
 
 const browseExpanded = ref(true)
-const shelvesExpanded = ref(true)
-const configExpanded = ref(false)
-const otherExpanded = ref(false)
+const configExpanded = ref(true)
+const otherExpanded = ref(true)
 
 const isNovelsRoute = computed(() => route.path === '/')
-const isPureShelf = computed(
-  () => !filters.value.view && !hasNarrowingFilters(filters.value),
+
+const FAV_TAGS_COLLAPSED_LIMIT = 12
+const favTagsExpanded = ref(false)
+
+const tagPrefsQuery = useQuery({
+  queryKey: queryKeys.tagPreferences(),
+  queryFn: ({ signal }) => tagPreferenceApi.getTagPreferences(signal),
+  staleTime: 60_000,
+  enabled: isNovelsRoute,
+})
+
+const favouriteTags = computed(() =>
+  (tagPrefsQuery.data.value ?? [])
+    .filter((p) => p.preference === 'favourite')
+    .slice()
+    .sort((a, b) => a.sort_index - b.sort_index || a.id - b.id),
 )
+
+const visibleFavouriteTags = computed(() =>
+  favTagsExpanded.value
+    ? favouriteTags.value
+    : favouriteTags.value.slice(0, FAV_TAGS_COLLAPSED_LIMIT),
+)
+
+const activeTagLowerSet = computed(
+  () => new Set(filters.value.tags.map((t) => t.toLowerCase())),
+)
+
+const isFavTagActive = (tag: string) => activeTagLowerSet.value.has(tag.toLowerCase())
 
 const isBrowseRouteActive = computed(
   () =>
@@ -61,12 +97,6 @@ const isBrowseRouteActive = computed(
     (activeSection.value === 'novels' ||
       activeSection.value === 'favourites' ||
       activeSection.value === 'special_follow'),
-)
-const isShelfRouteActive = computed(
-  () =>
-    isNovelsRoute.value &&
-    isPureShelf.value &&
-    shelves.value.some((entry) => filters.value.source === entry.shelf.source),
 )
 const CONFIG_PATHS = new Set(['/sources', '/tasks', '/tag-management', '/settings'])
 const isConfigRouteActive = computed(() => CONFIG_PATHS.has(route.path))
@@ -87,19 +117,27 @@ const sortOptions = computed<readonly SegmentedOption<OrderBy>[]>(() => [
     testId: 'sort-by-random',
   },
 ])
+const sourceOptions = computed<readonly SegmentedOption<string>[]>(() => [
+  { value: '', label: '全部', testId: 'filter-source-all', title: '全部书源' },
+  ...enabledSources.value.map((item) => ({
+    value: item.source,
+    label: item.manifest.shelf?.label || item.manifest.badge_label || item.manifest.display_name,
+    testId: `filter-source-${item.source}`,
+    title: item.manifest.display_name,
+  })),
+])
 
 const handleSectionClick = (section: SectionId) => {
   void navigateToSection(section)
   emit('close')
 }
 
-const handleDynamicShelfClick = (shelf: SourceShelfDef) => {
-  void navigateToShelf(shelf)
-  emit('close')
-}
-
 const updateFilter = <K extends keyof NovelFilters>(key: K, value: NovelFilters[K]) => {
   void updateFilters({ [key]: value })
+}
+
+const handleSourceChange = (val: string) => {
+  updateFilter('source', val || undefined)
 }
 
 const handleSortFieldClick = (field: 'like' | 'create_time' | 'random') => {
@@ -193,31 +231,7 @@ const navIconClass = 'mr-3 h-4.5 w-4.5 text-gray-400 group-hover:text-gray-500 s
           </button>
         </SidebarNavGroup>
 
-        <!-- 书架（默认展开） -->
-        <SidebarNavGroup
-          v-if="shelves.length > 0"
-          v-model="shelvesExpanded"
-          title="书架"
-          toggle-test-id="nav-group-shelves-toggle"
-          :has-active-child="isShelfRouteActive"
-        >
-          <button
-            v-for="entry in shelves"
-            :key="entry.source"
-            type="button"
-            :class="[
-              navItemClass(isNovelsRoute && isPureShelf && filters.source === entry.shelf.source),
-              'w-full',
-            ]"
-            :data-testid="`nav-shelf-${entry.source}`"
-            @click="handleDynamicShelfClick(entry.shelf)"
-          >
-            <component :is="getShelfIcon(entry.shelf.icon, entry.source)" :class="navIconClass" />
-            {{ entry.shelf.label || entry.displayName }}
-          </button>
-        </SidebarNavGroup>
-
-        <!-- 配置（默认折叠） -->
+        <!-- 配置（默认展开） -->
         <SidebarNavGroup
           v-model="configExpanded"
           title="配置"
@@ -256,7 +270,7 @@ const navIconClass = 'mr-3 h-4.5 w-4.5 text-gray-400 group-hover:text-gray-500 s
           </router-link>
         </SidebarNavGroup>
 
-        <!-- 其他（默认折叠） -->
+        <!-- 其他（默认展开） -->
         <SidebarNavGroup
           v-model="otherExpanded"
           title="其他"
@@ -297,11 +311,14 @@ const navIconClass = 'mr-3 h-4.5 w-4.5 text-gray-400 group-hover:text-gray-500 s
       <template v-if="isNovelsRoute">
         <div class="my-4 border-t border-gray-200"></div>
 
-        <!-- 排序 -->
-        <div class="mb-5 space-y-2.5">
-          <div class="flex items-center justify-between gap-2">
-            <h3 class="text-xs font-semibold text-gray-500 uppercase tracking-wider">排序</h3>
-            <div class="flex items-center gap-1.5">
+        <div class="space-y-4">
+          <!-- 排序方式 -->
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <span class="inline-flex items-center gap-1.5 font-medium text-gray-700">
+                <ArrowUpDown class="w-3.5 h-3.5 text-gray-400" />
+                <span>排序方式</span>
+              </span>
               <button
                 type="button"
                 data-testid="sort-direction-toggle"
@@ -314,30 +331,17 @@ const navIconClass = 'mr-3 h-4.5 w-4.5 text-gray-400 group-hover:text-gray-500 s
                 <ArrowDown v-else class="w-3 h-3" />
                 <span>{{ filters.order_direction === 'ASC' ? '升序' : '降序' }}</span>
               </button>
-              <button
-                type="button"
-                data-testid="filter-reset-btn"
-                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-gray-200 bg-white text-xs font-medium text-gray-600 hover:bg-gray-100 hover:text-gray-900 cursor-pointer transition-colors"
-                title="恢复随机发现默认排序与筛选"
-                @click="handleSectionClick('novels')"
-              >
-                <RotateCcw class="w-3 h-3" />
-                <span>重置</span>
-              </button>
             </div>
+
+            <SegmentedControl
+              :model-value="filters.order_by"
+              :options="sortOptions"
+              aria-label="排序方式"
+              @select="handleSortFieldClick($event as 'like' | 'create_time' | 'random')"
+            />
           </div>
 
-          <SegmentedControl
-            :model-value="filters.order_by"
-            :options="sortOptions"
-            aria-label="排序方式"
-            @select="handleSortFieldClick($event as 'like' | 'create_time' | 'random')"
-          />
-        </div>
-
-        <!-- 筛选（最低点赞优先于最低字数） -->
-        <h3 class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2.5">筛选</h3>
-        <div class="space-y-4">
+          <!-- 最低点赞 -->
           <SteppedFilterBar
             label="最低点赞"
             test-id="filter-min-like"
@@ -350,6 +354,7 @@ const navIconClass = 'mr-3 h-4.5 w-4.5 text-gray-400 group-hover:text-gray-500 s
             </template>
           </SteppedFilterBar>
 
+          <!-- 最低字数 -->
           <SteppedFilterBar
             label="最低字数"
             test-id="filter-min-text"
@@ -361,7 +366,94 @@ const navIconClass = 'mr-3 h-4.5 w-4.5 text-gray-400 group-hover:text-gray-500 s
               <FileText class="w-3.5 h-3.5 text-gray-400" />
             </template>
           </SteppedFilterBar>
+
+          <!-- 书源 -->
+          <div v-if="sourceOptions.length > 2" class="space-y-1.5">
+            <div class="flex items-center text-xs">
+              <span class="inline-flex items-center gap-1.5 font-medium text-gray-700">
+                <Library class="w-3.5 h-3.5 text-gray-400" />
+                <span>书源</span>
+              </span>
+            </div>
+
+            <SegmentedControl
+              :model-value="filters.source ?? ''"
+              :options="sourceOptions"
+              aria-label="书源筛选"
+              test-id="filter-source"
+              @update:model-value="handleSourceChange"
+            />
+          </div>
+
+          <!-- 喜爱标签 -->
+          <div v-if="favouriteTags.length > 0" class="space-y-1.5" data-testid="sidebar-fav-tags-section">
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <span class="inline-flex items-center gap-1.5 font-medium text-gray-700">
+                <Tags class="w-3.5 h-3.5 text-gray-400" />
+                <span>喜爱标签</span>
+              </span>
+              <button
+                type="button"
+                data-testid="filter-only-fav-tags"
+                :aria-pressed="Boolean(filters.only_favourite_tags)"
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-medium cursor-pointer transition-colors"
+                :class="
+                  filters.only_favourite_tags
+                    ? 'bg-blue-500 text-white border-blue-500 hover:bg-blue-600'
+                    : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100 hover:text-gray-900'
+                "
+                title="仅显示包含至少一个喜爱标签的小说"
+                @click="void toggleOnlyFavouriteTags()"
+              >
+                <span>仅看喜爱</span>
+              </button>
+            </div>
+
+            <div class="flex flex-wrap gap-1.5" data-testid="sidebar-fav-tags">
+              <button
+                v-for="pref in visibleFavouriteTags"
+                :key="pref.id"
+                type="button"
+                :data-testid="`sidebar-fav-tag-${pref.tag}`"
+                :aria-pressed="isFavTagActive(pref.tag)"
+                class="inline-flex items-center px-2 py-0.5 rounded-md border text-xs font-medium cursor-pointer transition-colors max-w-full truncate"
+                :class="
+                  isFavTagActive(pref.tag)
+                    ? 'bg-blue-500 text-white border-blue-500 hover:bg-blue-600'
+                    : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                "
+                :title="isFavTagActive(pref.tag) ? `取消标签筛选：${pref.tag}` : `按标签筛选：${pref.tag}`"
+                @click="void toggleTagFilter(pref.tag)"
+              >
+                <span class="truncate">{{ pref.tag }}</span>
+              </button>
+            </div>
+
+            <button
+              v-if="favouriteTags.length > FAV_TAGS_COLLAPSED_LIMIT"
+              type="button"
+              data-testid="sidebar-fav-tags-toggle"
+              class="inline-flex items-center gap-1 text-xs text-gray-500 hover:text-gray-800 cursor-pointer transition-colors"
+              @click="favTagsExpanded = !favTagsExpanded"
+            >
+              <ChevronUp v-if="favTagsExpanded" class="w-3.5 h-3.5" />
+              <ChevronDown v-else class="w-3.5 h-3.5" />
+              <span>{{ favTagsExpanded ? '收起' : `展开全部 (${favouriteTags.length})` }}</span>
+            </button>
+          </div>
         </div>
+
+        <button
+          type="button"
+          data-testid="filter-reset-btn"
+          :disabled="!hasCustomSidebarFilters"
+          class="mt-4 w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md border border-gray-200 bg-white text-xs font-medium text-gray-600 hover:bg-gray-100 hover:text-gray-900 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+          title="恢复当前视图的默认排序与筛选"
+          @click="void resetSidebarFilters()"
+        >
+          <RotateCcw class="w-3.5 h-3.5" />
+          <span>重置排序与筛选</span>
+        </button>
       </template>
     </div>
   </div>

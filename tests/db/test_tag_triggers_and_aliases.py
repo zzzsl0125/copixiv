@@ -285,7 +285,11 @@ def test_tag_preference_alias_resolution_migration_and_missing_cursor(uow: SqlUn
     with uow.begin():
         tag_repo = SQLAlchemyTagRepository(uow.session)
         # Missing cursor returns empty page instead of resetting to 0
-        assert tag_repo.suggest_aliases(limit=5, offset=999999) == {"items": [], "next_cursor": None}
+        assert tag_repo.suggest_aliases(limit=5, offset=999999) == {
+            "items": [],
+            "next_cursor": None,
+            "next_after_tag": None,
+        }
 
         # Create preference on old_a before aliasing old_a -> mid_tgt
         tag_repo.create_preference({"tag": "old_a", "preference": "blocked"})
@@ -299,7 +303,183 @@ def test_tag_preference_alias_resolution_migration_and_missing_cursor(uow: SqlUn
 
         # Creating preference on pref_src, then renaming alias group mid_tgt -> final_tgt (with conflict)
         tag_repo.create_preference({"tag": "final_tgt", "preference": "favourite"})
-        replace_alias_group(uow.session, "mid_tgt", "final_tgt", ["old_a", "old_b"])
+        renamed = replace_alias_group(uow.session, "mid_tgt", "final_tgt", ["old_a", "old_b"])
+        # Old target is automatically added as source pointing to new target
+        assert {a["source"] for a in renamed} == {"old_a", "old_b", "mid_tgt"}
+        assert all(a["target"] == "final_tgt" for a in renamed)
         # Conflicting mid_tgt preference was merged cleanly into existing final_tgt
         assert [p.tag for p in tag_repo.get_preferences()] == ["final_tgt"]
         assert uow.session.get(models.Novel, 201).tags == ["final_tgt"]
+
+
+def test_tag_alias_resolver_normalizes_legacy_rows_and_provides_one_and_list(uow: SqlUnitOfWork):
+    from copixiv.features.tags.resolver import TagAliasResolver
+
+    with uow.begin():
+        # Insert legacy mixed-case & fullwidth alias rows directly
+        uow.session.add_all(
+            [
+                models.TagAlias(source="LegacySrc", target="LegacyTgt"),
+                models.TagAlias(source="Ｒ－１８", target="Adult"),
+            ]
+        )
+        uow.session.flush()
+
+        resolver = TagAliasResolver(uow.session)
+        assert resolver.alias_map == {"legacysrc": "legacytgt", "r-18": "adult"}
+        assert resolver.resolve_one("LEGACYSRC") == "legacytgt"
+        assert resolver.resolve_one("Ｒ－１８") == "adult"
+        assert resolver.resolve_one("  \u3000 ") == ""
+        assert resolver.resolve_set(["LEGACYSRC", "  ", "\u3000", "Plain", "r-18"]) == {
+            "legacytgt",
+            "plain",
+            "adult",
+        }
+        assert resolver.resolve_list(["Plain", "LEGACYSRC", "legacytgt", "", "PLAIN", "Ｒ－１８"]) == [
+            "plain",
+            "legacytgt",
+            "adult",
+        ]
+
+
+def test_replace_alias_group_not_found_merge_and_blocked_preference_priority(uow: SqlUnitOfWork):
+    from copixiv.core.exceptions import NotFoundError
+    from copixiv.features.tags.repo import create_and_apply_aliases_batch, replace_alias_group
+
+    with uow.begin():
+        seed_novels(
+            uow,
+            [
+                build_novel(id=301, title="N1", author_id=1, author_name="A", tags=["g1_src", "g1_tgt"]),
+                build_novel(id=302, title="N2", author_id=1, author_name="A", tags=["g2_src", "g2_tgt"]),
+            ],
+        )
+
+    with uow.begin():
+        tag_repo = SQLAlchemyTagRepository(uow.session)
+        # Renaming a non-existent alias group raises NotFoundError
+        with pytest.raises(NotFoundError, match="not found"):
+            replace_alias_group(uow.session, "nonexistent", "new_tgt", ["x"])
+
+        create_and_apply_aliases_batch(uow.session, ["g1_src"], "g1_tgt")
+        create_and_apply_aliases_batch(uow.session, ["g2_src"], "g2_tgt")
+
+        # Merge g1_tgt into existing g2_tgt: returns COMPLETE alias list for g2_tgt including g1_tgt
+        merged = replace_alias_group(uow.session, "g1_tgt", "g2_tgt", ["g1_src"])
+        assert {row["source"] for row in merged} == {"g2_src", "g1_src", "g1_tgt"}
+        assert all(row["target"] == "g2_tgt" for row in merged)
+        assert uow.session.get(models.Novel, 301).tags == ["g2_tgt"]
+
+        # Deterministic preference migration: blocked beats favourite even with higher sort_index/id
+        tag_repo.create_preference({"tag": "fav_src", "preference": "favourite", "sort_index": 0})
+        tag_repo.create_preference({"tag": "blk_src", "preference": "blocked", "sort_index": 10})
+        create_and_apply_aliases_batch(uow.session, ["fav_src", "blk_src"], "merged_pref_tgt")
+        prefs = {p.tag: p.preference for p in tag_repo.get_preferences()}
+        assert prefs["merged_pref_tgt"] == "blocked"
+        assert "fav_src" not in prefs
+        assert "blk_src" not in prefs
+
+
+def test_tags_browse_preference_patch_and_suggest_http_api(db_session_factory, tmp_path):
+    from fastapi.testclient import TestClient
+    from tests.factories import make_test_app
+
+    uow = SqlUnitOfWork(db_session_factory)
+    with uow.begin():
+        seed_novels(
+            uow,
+            [
+                build_novel(
+                    id=401,
+                    title="N1",
+                    author_id=1,
+                    author_name="A",
+                    tags=["SciFi", "r-18", "原创", "原創"],
+                ),
+                build_novel(
+                    id=402,
+                    title="N2",
+                    author_id=1,
+                    author_name="A",
+                    tags=["scifi", "scifi_space", "my_scifi", "原创"],
+                ),
+            ],
+        )
+        tag_repo = SQLAlchemyTagRepository(uow.session)
+        tag_repo.create_alias({"source": "sf_old", "target": "scifi"})
+
+    with TestClient(make_test_app(db_session_factory, tmp_path), base_url="http://localhost") as client:
+        # Create preference and verify reference_count is populated from Rust tag_counts()
+        created = client.post("/api/tag-preferences", json={"tag": "r-18", "preference": "favourite"})
+        assert created.status_code == 200
+        pref = created.json()
+        assert pref["tag"] == "r-18"
+        assert pref["preference"] == "favourite"
+        assert pref["reference_count"] == 1
+
+        # GET /api/tag-preferences includes reference_count
+        prefs = client.get("/api/tag-preferences").json()
+        assert len(prefs) == 1
+        assert prefs[0]["reference_count"] == 1
+
+        # PATCH /api/tag-preferences/{pref_id} toggles in-place and updates Rust blocked filter
+        patched = client.patch(f"/api/tag-preferences/{pref['id']}", json={"preference": "blocked"})
+        assert patched.status_code == 200
+        assert patched.json()["tag"] == "r-18"
+        assert patched.json()["preference"] == "blocked"
+        assert patched.json()["reference_count"] == 1
+        assert client.patch("/api/tag-preferences/999999", json={"preference": "blocked"}).status_code == 404
+
+        # Verify blocked_tags_dirty synced into Rust query engine: novel 401 is now excluded by default
+        novels_after_block = client.get("/api/novels").json()["novels"]
+        assert [n["id"] for n in novels_after_block] == [402]
+
+        # Toggle back to favourite -> novel 401 returns immediately
+        unblocked = client.patch(f"/api/tag-preferences/{pref['id']}", json={"preference": "favourite"})
+        assert unblocked.status_code == 200
+        novels_after_unblock = client.get("/api/novels").json()["novels"]
+        assert sorted(n["id"] for n in novels_after_unblock) == [401, 402]
+
+        # GET /api/tags: case-insensitive aggregation ("SciFi" + "scifi" -> "scifi" count=2) + annotations
+        all_tags = client.get("/api/tags", params={"sort": "count"}).json()
+        by_name = {item["name"]: item for item in all_tags["items"]}
+        assert all_tags["total"] == len(all_tags["items"])
+        assert by_name["scifi"] == {
+            "name": "scifi",
+            "reference_count": 2,
+            "preference": None,
+            "alias_count": 1,
+        }
+        assert by_name["r-18"]["preference"] == "favourite"
+        assert by_name["r-18"]["reference_count"] == 1
+
+        # Search ranking: exact > prefix > substring, plus NFKC query support
+        search_res = client.get("/api/tags", params={"q": "ＳＣＩＦＩ"}).json()
+        assert [item["name"] for item in search_res["items"]] == ["scifi", "scifi_space", "my_scifi"]
+        assert search_res["total"] == 3
+
+        # Pagination + sort=name
+        paged = client.get("/api/tags", params={"sort": "name", "limit": 2, "offset": 1}).json()
+        assert len(paged["items"]) == 2
+        assert paged["total"] == all_tags["total"]
+
+        # GET /api/tag-aliases/suggest supports Trad/Simp Tier 3, after_tag, and exclude_targets
+        sug_trad = client.get("/api/tag-aliases/suggest", params={"target_tag": "原创"}).json()
+        assert len(sug_trad["items"]) == 1
+        assert sug_trad["items"][0]["candidates"][0]["name"] == "原創"
+        assert sug_trad["next_after_tag"] is None
+
+        sug_page1 = client.get(
+            "/api/tag-aliases/suggest",
+            params={"limit": 1, "exclude_targets": ["scifi_space"]},
+        ).json()
+        assert len(sug_page1["items"]) == 1
+        assert sug_page1["items"][0]["target"]["name"] != "scifi_space"
+        assert sug_page1["next_after_tag"] == sug_page1["items"][0]["target"]["name"]
+
+        sug_page2 = client.get(
+            "/api/tag-aliases/suggest",
+            params={"limit": 5, "after_tag": sug_page1["next_after_tag"], "exclude_targets": ["scifi_space"]},
+        ).json()
+        assert all(i["target"]["name"] != sug_page1["items"][0]["target"]["name"] for i in sug_page2["items"])
+        assert all(i["target"]["name"] != "scifi_space" for i in sug_page2["items"])

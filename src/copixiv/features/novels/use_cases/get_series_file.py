@@ -64,12 +64,14 @@ def build_series_download(
     else:
         actual_fmt = fmt
 
+    series_tags = sorted({tag for ch in chapters for tag in (ch.tags or ()) if tag})
     spec = SeriesBookSpec(
         series_id=series_id,
         title=book_title,
         author_name=author_name,
         source=source,
         chapters=chapter_sources,
+        tags=series_tags,
     )
 
     fd, tmp_name = tempfile.mkstemp(

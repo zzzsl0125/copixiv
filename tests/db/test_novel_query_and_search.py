@@ -153,3 +153,121 @@ def test_mixed_positive_negative_id_cursor_pagination(uow: SqlUnitOfWork):
 
         # Strict positive id DESC order across Pixiv and local rows, zero drops/dupes
         assert collected == [5000, 4000, 3000, 2000, 1000]
+
+
+def test_exclude_tags_and_any_tags_rust_and_series_pg_parity(uow: SqlUnitOfWork):
+    _seed_search_corpus(uow)
+    now = datetime.now(UTC)
+    with uow.begin():
+        uow.session.add(
+            models.Series(series_id=77, series_name="TagSeries", author_id=1, source="pixiv", source_key="77")
+        )
+        uow.session.flush()
+        uow.session.add_all(
+            [
+                models.Novel(
+                    id=6001,
+                    title="Ch1",
+                    author_id=1,
+                    series_id=77,
+                    series_index=1,
+                    likes=10,
+                    views=20,
+                    char_count=100,
+                    create_time=now,
+                    tags=["百合", "R-18"],
+                    source="pixiv",
+                    source_key="6001",
+                ),
+                models.Novel(
+                    id=6002,
+                    title="Ch2",
+                    author_id=1,
+                    series_id=77,
+                    series_index=2,
+                    likes=10,
+                    views=20,
+                    char_count=100,
+                    create_time=now,
+                    tags=["百合", "日常"],
+                    source="pixiv",
+                    source_key="6002",
+                ),
+                models.Novel(
+                    id=6003,
+                    title="Ch3",
+                    author_id=1,
+                    series_id=77,
+                    series_index=3,
+                    likes=10,
+                    views=20,
+                    char_count=100,
+                    create_time=now,
+                    tags=["科幻"],
+                    source="pixiv",
+                    source_key="6003",
+                ),
+            ]
+        )
+
+    with uow.begin(read_only=True):
+        repo = SQLAlchemyNovelRepository(uow.session)
+
+        # Rust path: exclude_tags (case-insensitive) + tags
+        res_excl = repo.get_novels(
+            QuerySpec(
+                conditions=[("tags", "百合")],
+                exclude_tags=["R-18"],
+                order_by="id",
+                order_direction="ASC",
+            )
+        )
+        assert [n.id for n in res_excl["novels"]] == [2000, 4000, 6002]
+
+        # Rust path: exclude_tags applies even with only_blocked=True / exclude_blocked_tags=False
+        res_blk_excl = repo.get_novels(
+            QuerySpec(conditions=[("tags", "百合")], exclude_tags=["ntr"]),
+            only_blocked=True,
+        )
+        assert res_blk_excl["novels"] == []
+
+        # Rust path: any_tags union match
+        res_any = repo.get_novels(QuerySpec(any_tags=["日常", "科幻"], order_by="id", order_direction="ASC"))
+        assert [n.id for n in res_any["novels"]] == [1000, 6002, 6003]
+
+        # Rust path: empty any_tags=[] must return 0 across all read methods
+        empty_spec = QuerySpec(any_tags=[])
+        assert repo.get_novels(empty_spec) == {"novels": [], "cursor": None}
+        assert repo.count_novels(empty_spec).value == 0
+        assert repo.has_excluded_novels(empty_spec) is False
+        assert repo.list_matching_keys(empty_spec) == ([], [])
+        assert repo.filter_keys_in_scope([5000, 6001], [], empty_spec) == ([], [])
+
+        # PG explicit series_id drilldown path: exclude_tags + any_tags parity
+        series_excl = repo.get_novels(
+            QuerySpec(
+                conditions=[("series_id", "77")],
+                exclude_tags=["r-18"],
+                order_by="id",
+                order_direction="ASC",
+            )
+        )
+        assert [n.id for n in series_excl["novels"]] == [6002, 6003]
+        assert (
+            repo.count_novels(QuerySpec(conditions=[("series_id", "77")], exclude_tags=["r-18"])).value == 2
+        )
+
+        series_any = repo.get_novels(
+            QuerySpec(
+                conditions=[("series_id", "77")],
+                any_tags=["R-18", "科幻"],
+                order_by="id",
+                order_direction="ASC",
+            )
+        )
+        assert [n.id for n in series_any["novels"]] == [6001, 6003]
+
+        series_empty_any = QuerySpec(conditions=[("series_id", "77")], any_tags=[])
+        assert repo.get_novels(series_empty_any) == {"novels": [], "cursor": None}
+        assert repo.count_novels(series_empty_any).value == 0
+        assert repo.list_matching_keys(series_empty_any) == ([], [])

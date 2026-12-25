@@ -60,6 +60,8 @@ export function useBatchMode(
     series_id: filters.value.series_id,
     author_id: filters.value.author_id,
     tags: filters.value.tags.length > 0 ? filters.value.tags : undefined,
+    exclude_tags: filters.value.exclude_tags.length > 0 ? filters.value.exclude_tags : undefined,
+    only_favourite_tags: filters.value.only_favourite_tags ? true : undefined,
     source_key: filters.value.source_key,
     q: filters.value.q.trim() || undefined,
     has_epub: filters.value.has_epub,
@@ -82,6 +84,7 @@ export function useBatchMode(
   const hasFilter = computed(
     () =>
       hasActiveStructuredQuery(filters.value) ||
+      Boolean(filters.value.source) ||
       Boolean(filters.value.min_like) ||
       Boolean(filters.value.min_text),
   )

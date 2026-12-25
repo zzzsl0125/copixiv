@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from sqlalchemy import delete as _delete
 from sqlalchemy import func, select
@@ -11,7 +11,7 @@ from sqlalchemy import text as sa_text
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
-from copixiv.core.exceptions import ValidationError
+from copixiv.core.exceptions import NotFoundError, ValidationError
 from copixiv.core.text import normalize_tag
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
@@ -45,17 +45,21 @@ class SQLAlchemyTagRepository:
         )
         return list(self.session.execute(stmt).scalars().all())
 
+    def get_tag_count_map(self) -> dict[str, int]:
+        """Return ``{normalize_tag(name): sum_rc}`` from Rust engine, or ``{}`` when unavailable."""
+        return get_normalized_tag_counts(self.session, query_engine=self._query_engine)
+
     def create_preference(self, pref_data: dict) -> Any:
         data = dict(pref_data)
         raw_tag = normalize_tag(str(data["tag"]))
         if not raw_tag:
             raise ValidationError("标签名称不能为空")
-        alias_map = {normalize_tag(src): tgt for src, tgt in self.get_alias_map().items()}
+        alias_map = {normalize_tag(src): normalize_tag(tgt) for src, tgt in self.get_alias_map().items()}
         canonical_tag = alias_map.get(raw_tag, raw_tag)
         data["tag"] = canonical_tag
         existing_id = self.session.execute(
             select(models.TagPreference.id)
-            .where(func.lower(models.TagPreference.tag) == canonical_tag.lower())
+            .where(func.lower(models.TagPreference.tag) == canonical_tag)
             .limit(1)
         ).scalar_one_or_none()
         if existing_id is not None:
@@ -69,6 +73,15 @@ class SQLAlchemyTagRepository:
             )
         pref = models.TagPreference(**data)
         self.session.add(pref)
+        self.session.flush()
+        return pref
+
+    def update_preference(self, pref_id: int, preference: str) -> Any | None:
+        """Update a preference's type in-place (preserving tag and firing ORM delta)."""
+        pref = self.session.get(models.TagPreference, pref_id)
+        if pref is None:
+            return None
+        pref.preference = preference
         self.session.flush()
         return pref
 
@@ -170,14 +183,34 @@ class SQLAlchemyTagRepository:
         return int(deleted or 0)
 
     # ------------------------------------------------------------------
-    # Suggestions & retroactive application
+    # Browse, suggestions & retroactive application
     # ------------------------------------------------------------------
+
+    def list_tags(
+        self,
+        *,
+        q: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        sort: Literal["count", "name"] = "count",
+    ) -> dict:
+        """List live tags with reference counts, preferences, and alias counts."""
+        return list_tags(
+            self.session,
+            q=q,
+            limit=limit,
+            offset=offset,
+            sort=sort,
+            query_engine=self._query_engine,
+        )
 
     def suggest_aliases(
         self,
         limit: int = 5,
         offset: int = 0,
         target_tag: str | None = None,
+        after_tag: str | None = None,
+        exclude_targets: Iterable[str] = (),
     ) -> dict:
         """Suggest alias mappings on-demand from Rust ``tag_counts()`` + DB aliases."""
         return suggest_tag_aliases(
@@ -185,6 +218,8 @@ class SQLAlchemyTagRepository:
             limit=limit,
             offset=offset,
             target_tag=target_tag,
+            after_tag=after_tag,
+            exclude_targets=exclude_targets,
             query_engine=self._query_engine,
         )
 
@@ -194,19 +229,147 @@ class SQLAlchemyTagRepository:
 
 
 # ---------------------------------------------------------------------------
-# Tag alias suggestions (on-demand Python over Rust tag_counts)
+# Live tag counts, browse/autocomplete & suggestions
 # ---------------------------------------------------------------------------
+
+
+def _get_ready_engine(
+    session: Session,
+    query_engine: RustNovelQueryEngine | None = None,
+) -> RustNovelQueryEngine | None:
+    eng = query_engine if query_engine is not None else session.info.get(engine_delta.SESSION_ENGINE_KEY)
+    if eng is None or not eng.ready():
+        return None
+    engine_delta.sync_engine_if_needed(session, eng)
+    return eng
 
 
 def _require_engine(
     session: Session,
     query_engine: RustNovelQueryEngine | None = None,
 ) -> RustNovelQueryEngine:
-    eng = query_engine if query_engine is not None else session.info.get(engine_delta.SESSION_ENGINE_KEY)
-    if eng is None or not eng.ready():
+    eng = _get_ready_engine(session, query_engine)
+    if eng is None:
         raise RuntimeError("Rust query_engine is not attached or not ready on this session")
-    engine_delta.sync_engine_if_needed(session, eng)
     return eng
+
+
+def get_normalized_tag_counts(
+    session: Session,
+    *,
+    query_engine: RustNovelQueryEngine | None = None,
+) -> dict[str, int]:
+    """Return ``{normalize_tag(name): sum_rc}`` from Rust engine, or ``{}`` when unavailable."""
+    eng = _get_ready_engine(session, query_engine)
+    if eng is None:
+        return {}
+    counts: dict[str, int] = {}
+    for _tid, name, rc in eng.tag_counts():
+        if rc <= 0 or not name:
+            continue
+        norm = normalize_tag(name)
+        if norm:
+            counts[norm] = counts.get(norm, 0) + int(rc)
+    return counts
+
+
+def _display_name_rank(name: str, norm: str, rc: int) -> tuple[int, int, str]:
+    if name == norm:
+        case_rank = 0
+    elif name == name.lower():
+        case_rank = 1
+    else:
+        case_rank = 2
+    return (case_rank, -rc, name)
+
+
+def list_tags(
+    session: Session,
+    *,
+    q: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    sort: Literal["count", "name"] = "count",
+    query_engine: RustNovelQueryEngine | None = None,
+) -> dict:
+    """Browse or autocomplete live tags with preferences and alias counts."""
+    eng = _get_ready_engine(session, query_engine)
+    if eng is None:
+        return {"items": [], "total": 0}
+
+    # Aggregate legacy mixed-case / fullwidth tags case-insensitively,
+    # preferring the lowercase / normalized display name.
+    aggregated_rc: dict[str, int] = {}
+    best_display: dict[str, tuple[tuple[int, int, str], str]] = {}
+    for _tid, raw_name, rc in eng.tag_counts():
+        if rc <= 0 or not raw_name:
+            continue
+        norm = normalize_tag(raw_name)
+        if not norm:
+            continue
+        int_rc = int(rc)
+        aggregated_rc[norm] = aggregated_rc.get(norm, 0) + int_rc
+        cand_rank = _display_name_rank(raw_name, norm, int_rc)
+        prev = best_display.get(norm)
+        if prev is None or cand_rank < prev[0]:
+            best_display[norm] = (cand_rank, raw_name)
+
+    if not aggregated_rc:
+        return {"items": [], "total": 0}
+
+    pref_rows = session.execute(
+        select(models.TagPreference.tag, models.TagPreference.preference).order_by(models.TagPreference.id)
+    ).all()
+    pref_map: dict[str, str] = {}
+    for pref_tag, pref_val in pref_rows:
+        norm_tag = normalize_tag(str(pref_tag))
+        if not norm_tag:
+            continue
+        if norm_tag not in pref_map or pref_val == models.TagPreferenceORM.blocked:
+            pref_map[norm_tag] = str(pref_val)
+
+    alias_rows = session.execute(
+        select(models.TagAlias.target, func.count(models.TagAlias.id)).group_by(models.TagAlias.target)
+    ).all()
+    alias_counts: dict[str, int] = {}
+    for target_name, cnt in alias_rows:
+        norm_tgt = normalize_tag(str(target_name))
+        if norm_tgt:
+            alias_counts[norm_tgt] = alias_counts.get(norm_tgt, 0) + int(cnt)
+
+    norm_q = normalize_tag(q) if q else ""
+    entries: list[tuple[str, str, int]] = []
+    for norm, total_rc in aggregated_rc.items():
+        if norm_q and norm_q not in norm:
+            continue
+        entries.append((norm, best_display[norm][1], total_rc))
+
+    if norm_q:
+        entries.sort(
+            key=lambda e: (
+                0 if e[0] == norm_q else (1 if e[0].startswith(norm_q) else 2),
+                -e[2],
+                e[0],
+                e[1],
+            )
+        )
+    elif sort == "name":
+        entries.sort(key=lambda e: (e[0], e[1]))
+    else:
+        entries.sort(key=lambda e: (-e[2], e[0], e[1]))
+
+    total = len(entries)
+    page = entries[offset : offset + limit]
+    items = [
+        {
+            "name": display_name,
+            "reference_count": total_rc,
+            "preference": pref_map.get(norm),
+            "alias_count": alias_counts.get(norm, 0),
+        }
+        for norm, display_name, total_rc in page
+    ]
+    return {"items": items, "total": total}
 
 
 def _fetch_aliased_tag_names(session: Session) -> set[str]:
@@ -224,6 +387,8 @@ def suggest_tag_aliases(
     limit: int = 5,
     offset: int = 0,
     target_tag: str | None = None,
+    after_tag: str | None = None,
+    exclude_targets: Iterable[str] = (),
     query_engine: RustNovelQueryEngine | None = None,
 ) -> dict:
     """Suggest tag alias groupings on-demand from Rust ``tag_counts()`` + DB ``tag_alias``."""
@@ -236,6 +401,8 @@ def suggest_tag_aliases(
         limit=limit,
         offset=int(offset or 0),
         target_tag=target_tag,
+        after_tag=after_tag,
+        exclude_targets=exclude_targets,
     )
 
 
@@ -267,6 +434,15 @@ def _migrate_tag_preferences(session: Session, sources: Sequence[str], target: s
     ).scalar_one_or_none()
 
     target_claimed = existing_target is not None
+    if not target_claimed:
+        # Prefer blocked over favourite deterministically, then sort_index, then id.
+        src_prefs.sort(
+            key=lambda p: (
+                0 if p.preference == models.TagPreferenceORM.blocked else 1,
+                p.sort_index,
+                p.id,
+            )
+        )
     for pref in src_prefs:
         if target_claimed:
             session.delete(pref)
@@ -352,7 +528,11 @@ def replace_alias_group(
     tag_repo = SQLAlchemyTagRepository(session)
     norm_old_target = normalize_tag(old_target)
     norm_target = normalize_tag(target)
-    unique_sources = list(dict.fromkeys(normalize_tag(s) for s in sources))
+    unique_sources = list(dict.fromkeys(ns for s in sources if (ns := normalize_tag(s))))
+    if not norm_old_target or not norm_target:
+        raise ValidationError("标签名称不能为空")
+    if not unique_sources:
+        raise ValidationError("原标签列表不能为空")
     if norm_target in unique_sources:
         raise ValidationError("原标签不能和目标标签相同")
 
@@ -378,22 +558,27 @@ def replace_alias_group(
         return result
 
     existing_old = tag_repo.get_aliases_by_target(norm_old_target)
-    if existing_old:
-        tag_repo.delete_aliases_by_ids(row["id"] for row in existing_old)
+    if not existing_old:
+        raise NotFoundError(f"Tag alias group '{norm_old_target}' not found")
+    tag_repo.delete_aliases_by_ids(row["id"] for row in existing_old)
 
     existing_target = tag_repo.get_aliases_by_target(norm_target)
     existing_target_by_source = {normalize_tag(row["source"]): row for row in existing_target}
 
-    result = []
     created_sources = []
     for source in unique_sources:
-        if source in existing_target_by_source:
-            result.append(
-                {"id": existing_target_by_source[source]["id"], "source": source, "target": norm_target}
-            )
-        else:
-            result.append(tag_repo.create_alias({"source": source, "target": norm_target}))
+        if source not in existing_target_by_source:
+            tag_repo.create_alias({"source": source, "target": norm_target})
             created_sources.append(source)
 
+    # Preserve norm_old_target -> norm_target so future upstream crawls never resurrect old_target.
+    if norm_old_target not in unique_sources and norm_old_target not in existing_target_by_source:
+        existing_old_as_source = session.execute(
+            select(models.TagAlias.id).where(func.lower(models.TagAlias.source) == norm_old_target).limit(1)
+        ).scalar_one_or_none()
+        if existing_old_as_source is None:
+            tag_repo.create_alias({"source": norm_old_target, "target": norm_target})
+            created_sources.append(norm_old_target)
+
     _apply_aliases_batch_retroactively(session, [*created_sources, norm_old_target], norm_target)
-    return result
+    return tag_repo.get_aliases_by_target(norm_target)

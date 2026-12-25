@@ -31,6 +31,9 @@ function buildFilterQuery(params: GetNovelsParams) {
     series_id: params.series_id,
     author_id: params.author_id,
     tags: params.tags && params.tags.length > 0 ? params.tags : undefined,
+    exclude_tags:
+      params.exclude_tags && params.exclude_tags.length > 0 ? params.exclude_tags : undefined,
+    only_favourite_tags: params.only_favourite_tags || undefined,
     source_key: params.source_key || undefined,
     q: params.q || undefined,
     min_like: params.min_like,
@@ -303,6 +306,8 @@ export const novelApi = {
         series_id: params.series_id ?? null,
         author_id: params.author_id ?? null,
         tags: params.tags ?? [],
+        exclude_tags: params.exclude_tags ?? [],
+        only_favourite_tags: params.only_favourite_tags ?? false,
         source_key: params.source_key ?? null,
         q: params.q ?? null,
         min_like: params.min_like ?? null,

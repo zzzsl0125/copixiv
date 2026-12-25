@@ -15,16 +15,13 @@ vi.mock('../../api', async (importOriginal) => {
       deleteSearchHistoryItem: vi.fn().mockResolvedValue(undefined),
       clearSearchHistory: vi.fn().mockResolvedValue(undefined),
     },
-    sourceApi: {
-      ...actual.sourceApi,
-      list: vi.fn().mockResolvedValue([]),
-    },
   }
 })
 
 function makeFilters(overrides: Partial<NovelFilters> = {}): NovelFilters {
   return {
     tags: [],
+    exclude_tags: [],
     q: '',
     order_by: 'random',
     order_direction: 'DESC',
@@ -113,6 +110,82 @@ describe('NovelHeader unified tokenized search bar', () => {
 
     await wrapper.get('[data-testid="search-clear-all"]').trigger('click')
     expect(wrapper.emitted('clear-all')).toEqual([[]])
+    wrapper.unmount()
+  })
+
+  it('never renders search-chip-source and keeps normal placeholder when source is active alone or combined', () => {
+    // Pure source filter keeps default placeholder and renders no chips
+    const sourceOnly = mountHeader({
+      filters: makeFilters({ source: 'esj' }),
+    })
+    expect(sourceOnly.find('[data-testid="search-chip-source"]').exists()).toBe(false)
+    expect(sourceOnly.findAll('[data-testid^="search-chip-"]')).toHaveLength(0)
+    expect(sourceOnly.get('input[aria-label="搜索小说"]').attributes('placeholder')).toBe(
+      '搜索标题 / 作者 / 系列 / 标签 / 作品链接或 ID…',
+    )
+    expect(sourceOnly.find('[data-testid="search-clear-all"]').exists()).toBe(false)
+    sourceOnly.unmount()
+
+    // Personal view + source keeps the personal view placeholder and renders no chips
+    const viewAndSource = mountHeader({
+      filters: makeFilters({ view: 'favourites', source: 'esj' }),
+    })
+    expect(viewAndSource.find('[data-testid="search-chip-source"]').exists()).toBe(false)
+    expect(viewAndSource.findAll('[data-testid^="search-chip-"]')).toHaveLength(0)
+    expect(viewAndSource.get('input[aria-label="搜索小说"]').attributes('placeholder')).toBe(
+      '在「我的收藏」中搜索标题 / 作者 / 标签…',
+    )
+    viewAndSource.unmount()
+
+    // Source combined with narrowing filters (tags + q) renders only narrowing chips, never source chip
+    const combined = mountHeader({
+      filters: makeFilters({
+        source: 'esj',
+        tags: ['百合'],
+        q: '星空',
+      }),
+    })
+    expect(combined.find('[data-testid="search-chip-source"]').exists()).toBe(false)
+    expect(combined.findAll('[data-testid^="search-chip-"]').map((c) => c.text())).toEqual([
+      '标签：百合',
+    ])
+    expect(combined.get('input[aria-label="搜索小说"]').attributes('placeholder')).toBe(
+      '继续输入关键词筛选…',
+    )
+    combined.unmount()
+  })
+
+  it('renders exclude_tags and only_favourite_tags chips with distinct styles and removes them cleanly', async () => {
+    const wrapper = mountHeader({
+      filters: makeFilters({
+        only_favourite_tags: true,
+        tags: ['百合'],
+        exclude_tags: ['NTR', 'BE'],
+      }),
+    })
+
+    const favChip = wrapper.get('[data-testid="search-chip-only_favourite_tags"]')
+    expect(favChip.text()).toBe('仅喜爱标签')
+    expect(favChip.classes()).toContain('bg-indigo-50')
+
+    const excludeChips = wrapper.findAll('[data-testid="search-chip-exclude_tag"]')
+    expect(excludeChips.map((c) => c.text())).toEqual(['排除：NTR', '排除：BE'])
+    expect(excludeChips[0]!.classes()).toContain('bg-rose-50')
+
+    // Backspace removes the last chip (exclude_tag: BE)
+    const input = wrapper.get('input[aria-label="搜索小说"]')
+    await input.trigger('keydown', { key: 'Backspace' })
+    await nextTick()
+    expect(wrapper.emitted('remove-chip')?.[0]).toEqual(['exclude_tag', 'BE'])
+
+    // Clicking remove button on only_favourite_tags chip emits remove-chip cleanly
+    await favChip.get('button').trigger('click')
+    expect(wrapper.emitted('remove-chip')?.[1]).toEqual(['only_favourite_tags', undefined])
+
+    // Clicking remove button on exclude_tag chip emits remove-chip with tag value
+    await excludeChips[0]!.get('button').trigger('click')
+    expect(wrapper.emitted('remove-chip')?.[2]).toEqual(['exclude_tag', 'NTR'])
+
     wrapper.unmount()
   })
 })

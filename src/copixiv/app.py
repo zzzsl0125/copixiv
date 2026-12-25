@@ -39,6 +39,7 @@ def mount_routers(app: FastAPI) -> None:
     from copixiv.features.sources import api as sources
     from copixiv.features.system import api as system
     from copixiv.features.tags import aliases as tag_aliases
+    from copixiv.features.tags import api as tags_api
     from copixiv.features.tags import preferences as tag_preferences
     from copixiv.tasks import api as tasks
 
@@ -63,6 +64,11 @@ def mount_routers(app: FastAPI) -> None:
         system.router,
         prefix="/api/system",
         tags=["system"],
+    )
+    app.include_router(
+        tags_api.router,
+        prefix="/api/tags",
+        tags=["tags"],
     )
     app.include_router(
         tag_preferences.router,

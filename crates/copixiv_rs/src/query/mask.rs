@@ -42,6 +42,27 @@ impl CandidateMask {
         }
     }
 
+    pub fn subtract_posting(
+        &mut self,
+        handle: PostingHandle,
+        slab: &PostingSlab,
+        alive: &RoaringBitmap,
+    ) {
+        if handle.is_empty() {
+            return;
+        }
+        match self {
+            CandidateMask::AllAlive => {
+                let mut bm = alive.clone();
+                handle.subtract_from(slab, &mut bm);
+                *self = CandidateMask::Bitmap(bm);
+            }
+            CandidateMask::Bitmap(cur) => {
+                handle.subtract_from(slab, cur);
+            }
+        }
+    }
+
     #[inline]
     pub fn contains(&self, doc: u32) -> bool {
         match self {

@@ -101,6 +101,7 @@ class SeriesBookSpec:
     author_name: str | None
     source: str
     chapters: Sequence[SeriesChapterSource]
+    tags: Sequence[str] = ()
 
 
 def _xml_text(text: str) -> str:
@@ -189,11 +190,20 @@ def _missing_image_note(img_id: str) -> str:
 class _Epub3StreamWriter:
     """Streams EPUB3 chapters and images directly to a ZIP archive with OCF headers."""
 
-    def __init__(self, tmp_path: Path, *, identifier: str, title: str, author_name: str) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        identifier: str,
+        title: str,
+        author_name: str,
+        tags: Sequence[str] = (),
+    ) -> None:
         self._tmp_path = tmp_path
         self._identifier = identifier
         self._title = title
         self._author_name = author_name
+        self._tags = tuple(dict.fromkeys(t.strip() for t in tags if t and t.strip()))
         self._zf: zipfile.ZipFile | None = None
         self._has_cover = False
         self._chapters: list[tuple[str, str, str]] = []  # (item_id, href, toc_label)
@@ -284,6 +294,7 @@ class _Epub3StreamWriter:
                 'media-type="image/jpeg" />'
             )
 
+        subject_meta = "".join(f"    <dc:subject>{_xml_text(tag)}</dc:subject>\n" for tag in self._tags)
         opf = (
             '<?xml version="1.0" encoding="utf-8"?>\n'
             '<package xmlns="http://www.idpf.org/2007/opf" '
@@ -293,6 +304,7 @@ class _Epub3StreamWriter:
             f"    <dc:title>{_xml_text(self._title)}</dc:title>\n"
             f"    <dc:creator>{_xml_text(self._author_name)}</dc:creator>\n"
             "    <dc:language>zh</dc:language>\n"
+            f"{subject_meta}"
             f'    <meta property="dcterms:modified">{modified}</meta>\n'
             f"{cover_meta}"
             "  </metadata>\n"
@@ -444,6 +456,7 @@ class EpubBuilder:
                     identifier=f"copixiv-{novel_id}",
                     title=title,
                     author_name=author_name,
+                    tags=novel.tags or (),
                 ) as writer,
             ):
                 if cover_bytes is not None:
@@ -678,6 +691,7 @@ def write_series_epub(
             identifier=f"copixiv-series-{spec.series_id}",
             title=book_title,
             author_name=author_name,
+            tags=spec.tags,
         ) as writer,
     ):
         for chapter, txt_file, body in _iter_readable_chapters(

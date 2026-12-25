@@ -18,6 +18,7 @@ from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.failures.repo import FailedNovelRepository
 from copixiv.features.novels.repo import SQLAlchemyNovelRepository
+from copixiv.features.novels.repo.write_repo import merge_upstream_tags
 from copixiv.features.sources.entity_resolver import EntityResolver, lock_local_uploads
 from copixiv.features.tags.resolver import TagAliasResolver
 
@@ -584,9 +585,14 @@ def _update_existing_metadata_rows(
             orm_row.views = int(outline.view)
             row_changed = True
         if incoming_tags:
-            current_tags = set(orm_row.tags or [])
-            if incoming_tags - current_tags:
-                orm_row.tags = sorted(current_tags | incoming_tags)
+            merged_tags = merge_upstream_tags(
+                orm_row.tags,
+                incoming_tags,
+                orm_row.removed_tags,
+                tag_resolver=tag_resolver,
+            )
+            if merged_tags is not None:
+                orm_row.tags = merged_tags
                 row_changed = True
         if row_changed:
             changed_ids.append(int(orm_row.id))

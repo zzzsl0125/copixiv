@@ -44,7 +44,8 @@ describe('BatchTagModal & BatchDownloadModal', () => {
     vi.useRealTimers()
   })
 
-  it('BatchTagModal splits unified separators and enforces BATCH_MAX_TAGS = 20', async () => {
+  it('BatchTagModal splits unified separators while preserving spaces in multi-word tags and enforces BATCH_MAX_TAGS = 20', async () => {
+    apiMocks.batchOperation.mockResolvedValue({ matched: 1, affected: 1 })
     const wrapper = mount(BatchTagModal, {
       props: {
         isOpen: true,
@@ -58,12 +59,14 @@ describe('BatchTagModal & BatchDownloadModal', () => {
     })
 
     const input = wrapper.get('[data-testid="batch-tag-input"]')
-    await input.setValue('a, b，c/d#e、f')
+    await input.setValue('sci-fi sf, b，c/d#e、f')
     await nextTick()
     expect(wrapper.find('[data-testid="batch-tag-error"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('sci-fi sf')
+    expect(wrapper.text()).toContain('共 6 个')
 
-    // 21 tags should show validation error and disable confirm
-    const twentyOne = Array.from({ length: 21 }, (_, i) => `t${i + 1}`).join(' ')
+    // 21 tags separated by commas should show validation error and disable confirm
+    const twentyOne = Array.from({ length: 21 }, (_, i) => `t${i + 1}`).join(', ')
     await input.setValue(twentyOne)
     await nextTick()
 

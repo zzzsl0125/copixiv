@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Query
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from copixiv.core.exceptions import ValidationError
 from copixiv.core.search import QuerySpec, SearchConditions
+from copixiv.db import models
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.deps import (
     SessionFactoryDep,
@@ -33,6 +36,7 @@ from copixiv.features.novels.schemas import (
     SortIdsResponse,
 )
 from copixiv.features.search_history import record_search_history
+from copixiv.features.tags.resolver import TagAliasResolver
 from copixiv.sources.registry import SourceRegistry
 
 router = APIRouter()
@@ -44,6 +48,7 @@ def build_query_conditions(
     params: NovelFilterParams,
     *,
     source_registry: SourceRegistry | None = None,
+    tag_resolver: TagAliasResolver | None = None,
 ) -> tuple[SearchConditions, SearchConditions]:
     """Compile structured query parameters into ``(all_conditions, recordable_conditions)``.
 
@@ -73,11 +78,14 @@ def build_query_conditions(
         conditions.append(("author_id", val))
         recordable.append(("author_id", val))
 
-    for raw_tag in params.tags:
-        tag = raw_tag.strip()
-        if tag:
-            conditions.append(("tags", tag))
-            recordable.append(("tags", tag))
+    resolved_tags = (
+        tag_resolver.resolve_list(params.tags)
+        if tag_resolver is not None
+        else list(dict.fromkeys(t.strip() for t in params.tags if t.strip()))
+    )
+    for tag in resolved_tags:
+        conditions.append(("tags", tag))
+        recordable.append(("tags", tag))
 
     clean_source_key = params.source_key.strip() if params.source_key else ""
     if clean_source_key:
@@ -110,6 +118,61 @@ def build_query_conditions(
     return conditions, recordable
 
 
+def _resolve_filter_spec(
+    session: Session,
+    params: NovelFilterParams,
+    *,
+    source_registry: SourceRegistry | None,
+    order_by: str | None = None,
+    order_direction: str | None = None,
+    cursor: dict | None = None,
+    per_page: int | None = None,
+) -> tuple[QuerySpec, SearchConditions]:
+    tag_resolver = TagAliasResolver(session) if (params.tags or params.exclude_tags) else None
+    conditions, recordable = build_query_conditions(
+        params,
+        source_registry=source_registry,
+        tag_resolver=tag_resolver,
+    )
+
+    exclude_tags: list[str] = (
+        tag_resolver.resolve_list(params.exclude_tags)
+        if (params.exclude_tags and tag_resolver is not None)
+        else []
+    )
+
+    any_tags: list[str] | None = None
+    if params.only_favourite_tags:
+        fav_rows = (
+            session.execute(
+                select(models.TagPreference.tag).where(
+                    models.TagPreference.preference == models.TagPreferenceORM.favourite
+                )
+            )
+            .scalars()
+            .all()
+        )
+        any_tags = [str(t).strip() for t in fav_rows if t and str(t).strip()]
+
+    spec_kwargs: dict[str, Any] = {
+        "conditions": conditions,
+        "min_like": params.min_like,
+        "min_text": params.min_text,
+        "exclude_tags": exclude_tags,
+        "any_tags": any_tags,
+        "exclude_blocked_tags": params.exclude_blocked,
+    }
+    if order_by is not None:
+        spec_kwargs["order_by"] = order_by
+    if order_direction is not None:
+        spec_kwargs["order_direction"] = order_direction
+    if cursor is not None:
+        spec_kwargs["cursor"] = cursor
+    if per_page is not None:
+        spec_kwargs["per_page"] = per_page
+    return QuerySpec(**spec_kwargs), recordable
+
+
 def parse_json_param(value: str | None, name: str) -> dict | None:
     """Parse a JSON string query/cursor parameter into a dict."""
     if not value:
@@ -132,20 +195,18 @@ def get_novels(
     source_registry: SourceRegistryDep,
     params: Annotated[NovelListParams, Query()],
 ):
-    conditions, recordable = build_query_conditions(params, source_registry=source_registry)
     cursor_dict = parse_json_param(params.cursor, "cursor")
 
-    spec = QuerySpec(
-        conditions=conditions,
-        order_by=params.order_by,
-        order_direction=params.order_direction,
-        cursor=cursor_dict,
-        per_page=params.per_page,
-        min_like=params.min_like,
-        min_text=params.min_text,
-        exclude_blocked_tags=params.exclude_blocked,
-    )
     with uow.begin(read_only=True):
+        spec, recordable = _resolve_filter_spec(
+            uow.session,
+            params,
+            source_registry=source_registry,
+            order_by=params.order_by,
+            order_direction=params.order_direction,
+            cursor=cursor_dict,
+            per_page=params.per_page,
+        )
         repo = SQLAlchemyNovelRepository(uow.session)
         results = repo.get_novels(spec, only_blocked=params.only_blocked)
         repo.hydrate_links(
@@ -154,7 +215,8 @@ def get_novels(
             source_registry=source_registry,
         )
 
-        if conditions and cursor_dict is None and not params.only_blocked:
+        has_active_filter = bool(spec.conditions or spec.exclude_tags or spec.any_tags is not None)
+        if has_active_filter and cursor_dict is None and not params.only_blocked:
             results["has_excluded"] = repo.has_excluded_novels(spec)
 
     if recordable and cursor_dict is None and not params.only_blocked and background_tasks:
@@ -174,14 +236,8 @@ def count_novels(
     params: Annotated[NovelFilterParams, Query()],
 ):
     """Bounded count of visible cards matching structured filters."""
-    conditions, _ = build_query_conditions(params, source_registry=source_registry)
-    spec = QuerySpec(
-        conditions=conditions,
-        min_like=params.min_like,
-        min_text=params.min_text,
-        exclude_blocked_tags=params.exclude_blocked,
-    )
     with uow.begin(read_only=True):
+        spec, _ = _resolve_filter_spec(uow.session, params, source_registry=source_registry)
         total = SQLAlchemyNovelRepository(uow.session).count_novels(spec)
     return NovelCountResponse(
         total=total.value,
@@ -196,14 +252,8 @@ def get_matching_novel_ids(
     params: Annotated[NovelFilterParams, Query()],
 ):
     """All visible typed ``{novel_ids, series_ids}`` matching the current filters."""
-    conditions, _ = build_query_conditions(params, source_registry=source_registry)
-    spec = QuerySpec(
-        conditions=conditions,
-        min_like=params.min_like,
-        min_text=params.min_text,
-        exclude_blocked_tags=params.exclude_blocked,
-    )
     with uow.begin(read_only=True):
+        spec, _ = _resolve_filter_spec(uow.session, params, source_registry=source_registry)
         novel_ids, series_ids = SQLAlchemyNovelRepository(uow.session).list_matching_keys(spec)
     return NovelIdsResponse(
         novel_ids=novel_ids,
@@ -266,14 +316,8 @@ def match_novel_ids(
     source_registry: SourceRegistryDep,
 ):
     """Intersect a typed selection with the current structured filter scope."""
-    conditions, _ = build_query_conditions(body, source_registry=source_registry)
-    scope_spec = QuerySpec(
-        conditions=conditions,
-        min_like=body.min_like,
-        min_text=body.min_text,
-        exclude_blocked_tags=body.exclude_blocked,
-    )
     with uow.begin(read_only=True):
+        scope_spec, _ = _resolve_filter_spec(uow.session, body, source_registry=source_registry)
         matched_novels, matched_series = SQLAlchemyNovelRepository(uow.session).filter_keys_in_scope(
             body.novel_ids,
             body.series_ids,

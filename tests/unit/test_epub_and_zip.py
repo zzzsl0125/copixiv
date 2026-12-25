@@ -327,3 +327,49 @@ def test_render_illust_img_html_escapes_xml_special_chars_in_img_id():
     assert img is not None
     assert img.attrib["src"] == f"images/{img_id}.jpg"
     assert img.attrib["alt"] == f"Image {img_id}"
+
+
+def test_epub_dc_subject_tags_single_and_series_roundtrip(tmp_path: Path):
+    from copixiv.storage.epub.builder import SeriesBookSpec, SeriesChapterSource, write_series_epub
+
+    draft = build_novel(
+        id=8009,
+        title="标签导出测试",
+        author_id=10,
+        author_name="作者",
+        tags=["百合", "sci-fi & fantasy", "r-18"],
+        content="正文第一段",
+        download_dir=str(tmp_path),
+    )
+    txt_path = Path(draft.path)
+    txt_path.parent.mkdir(parents=True, exist_ok=True)
+    txt_path.write_text(draft.content or "", encoding="utf-8")
+
+    res = EpubBuilder().create_epub(draft, allow_missing_images=True)
+    assert res.ok
+    assert res.written
+    assert res.output_path is not None
+
+    with zipfile.ZipFile(res.output_path) as zf:
+        opf_root = ET.fromstring(zf.read("EPUB/content.opf"))
+        subjects = [el.text for el in opf_root.iter("{http://purl.org/dc/elements/1.1/}subject")]
+    assert subjects == ["百合", "sci-fi & fantasy", "r-18"]
+
+    parsed_single = reader.read_epub(res.output_path.read_bytes())
+    assert parsed_single.tags == ("百合", "sci-fi & fantasy", "r-18")
+
+    # Series merged EPUB also emits <dc:subject> tags and round-trips through reader
+    ch1 = tmp_path / "ch1.txt"
+    ch1.write_text("第一章正文", encoding="utf-8")
+    series_epub = tmp_path / "series.epub"
+    spec = SeriesBookSpec(
+        series_id=42,
+        title="系列合集",
+        author_name="作者",
+        source="pixiv",
+        chapters=[SeriesChapterSource(novel_id=1, title="第一章", series_index=1, text_path=ch1)],
+        tags=["系列标签", "sci-fi & fantasy"],
+    )
+    assert write_series_epub(spec, series_epub, download_root=tmp_path) == 1
+    parsed_series = reader.read_epub(series_epub.read_bytes())
+    assert parsed_series.tags == ("系列标签", "sci-fi & fantasy")

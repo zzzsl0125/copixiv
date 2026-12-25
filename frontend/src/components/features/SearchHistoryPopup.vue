@@ -16,6 +16,7 @@ const emit = defineEmits<{
 const SEARCH_TYPE_LABELS: Record<string, string> = {
   keyword: '关键词',
   tags: '标签',
+  exclude_tags: '排除标签',
   author_id: '作者 ID',
   series_id: '系列 ID',
   source: '书源',

@@ -4,6 +4,7 @@ import { CollapsibleContent, CollapsibleRoot, CollapsibleTrigger } from 'reka-ui
 import { AlertCircle, CheckCircle2, FileUp as FileUpIcon, X } from '@lucide/vue'
 import BaseModal from '../ui/BaseModal.vue'
 import EntityCombobox from './EntityCombobox.vue'
+import TagChipInput from './TagChipInput.vue'
 import { getApiErrorMessage, libraryApi } from '../../api'
 import { useToast } from '../../composables'
 import { UPLOAD_STATUS_LABEL, formatFileSize } from '../../types'
@@ -33,6 +34,10 @@ const presetOpen = ref(false)
 const presetAuthorId = ref<number | null>(null)
 const presetAuthorName = ref<string | null>(null)
 
+const presetTagsOpen = ref(false)
+const presetTags = ref<string[]>([])
+const presetTagsInputRef = ref<InstanceType<typeof TagChipInput> | null>(null)
+
 const presetToggleLabel = computed(() => {
   if (presetOpen.value) return '− 预设作者'
   if (presetAuthorId.value != null) {
@@ -41,6 +46,17 @@ const presetToggleLabel = computed(() => {
       : `预设作者：#${presetAuthorId.value}`
   }
   return '+ 预设作者'
+})
+
+const presetTagsToggleLabel = computed(() => {
+  if (presetTagsOpen.value) return '− 预设标签'
+  if (presetTags.value.length > 0) {
+    const preview = presetTags.value.slice(0, 3).join('、')
+    return presetTags.value.length > 3
+      ? `预设标签：${preview} 等 ${presetTags.value.length} 个`
+      : `预设标签：${preview}`
+  }
+  return '+ 预设标签'
 })
 
 const summary = computed(() => ({
@@ -63,6 +79,9 @@ const reset = (options: { keepPreset?: boolean } = {}) => {
     presetOpen.value = false
     presetAuthorId.value = null
     presetAuthorName.value = null
+    presetTagsOpen.value = false
+    presetTags.value = []
+    presetTagsInputRef.value?.reset()
   }
 }
 
@@ -95,17 +114,20 @@ const removeFile = (index: number) => {
 
 const handleUpload = async () => {
   if (uploading.value || files.value.length === 0) return
+  presetTagsInputRef.value?.flush()
   const pending = [...files.value]
   uploading.value = true
   progress.value = 0
   batchTotal.value = pending.length
   try {
+    const tagsToSend = presetTags.value.length > 0 ? [...presetTags.value] : undefined
     const res = await libraryApi.uploadFiles(
       pending,
       (percent) => {
         progress.value = percent
       },
       presetAuthorId.value,
+      tagsToSend,
     )
     const batch = res.results || []
     results.value = [...results.value, ...batch]
@@ -130,7 +152,11 @@ const handleUpload = async () => {
       )
     }
     if (counts.failed > 0) toast.warning(`${counts.failed} 个文件上传失败，详见结果列表`)
-    if (counts.created > 0 || attached > 0 || (presetAuthorId.value !== null && counts.duplicate > 0)) {
+    if (
+      counts.created > 0 ||
+      attached > 0 ||
+      ((presetAuthorId.value !== null || presetTags.value.length > 0) && counts.duplicate > 0)
+    ) {
       emit('uploaded', counts)
     }
     if (counts.created === 0 && counts.duplicate === 0 && counts.failed === 0) {
@@ -192,28 +218,60 @@ const uploadMore = () => {
         </span>
       </div>
 
-      <CollapsibleRoot v-model:open="presetOpen" :unmount-on-hide="true">
-        <CollapsibleTrigger
-          type="button"
-          class="text-xs text-blue-600 hover:text-blue-800 cursor-pointer"
-          data-testid="upload-preset-toggle"
-        >
-          {{ presetToggleLabel }}
-        </CollapsibleTrigger>
+      <div class="space-y-2">
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <CollapsibleRoot v-model:open="presetOpen" :unmount-on-hide="true" class="contents">
+            <CollapsibleTrigger
+              type="button"
+              class="text-xs text-blue-600 hover:text-blue-800 cursor-pointer"
+              data-testid="upload-preset-toggle"
+            >
+              {{ presetToggleLabel }}
+            </CollapsibleTrigger>
+          </CollapsibleRoot>
 
-        <CollapsibleContent class="mt-2">
-          <EntityCombobox
-            v-model="presetAuthorId"
-            kind="author"
-            label="预设作者"
-            :initial-name="presetAuthorName"
-            placeholder="搜索名称、ID 或外部键…"
-            empty-note="留空 = 按文件名解析作者"
-            input-test-id="upload-preset-author-input"
-            @selected-name="presetAuthorName = $event"
-          />
-        </CollapsibleContent>
-      </CollapsibleRoot>
+          <CollapsibleRoot v-model:open="presetTagsOpen" :unmount-on-hide="true" class="contents">
+            <CollapsibleTrigger
+              type="button"
+              class="text-xs text-blue-600 hover:text-blue-800 cursor-pointer"
+              data-testid="upload-preset-tags-toggle"
+            >
+              {{ presetTagsToggleLabel }}
+            </CollapsibleTrigger>
+          </CollapsibleRoot>
+        </div>
+
+        <CollapsibleRoot v-model:open="presetOpen" :unmount-on-hide="true">
+          <CollapsibleContent class="pt-1">
+            <EntityCombobox
+              v-model="presetAuthorId"
+              kind="author"
+              label="预设作者"
+              :initial-name="presetAuthorName"
+              placeholder="搜索名称、ID 或外部键…"
+              empty-note="留空 = 按文件名解析作者"
+              input-test-id="upload-preset-author-input"
+              @selected-name="presetAuthorName = $event"
+            />
+          </CollapsibleContent>
+        </CollapsibleRoot>
+
+        <CollapsibleRoot v-model:open="presetTagsOpen" :unmount-on-hide="true">
+          <CollapsibleContent class="pt-1">
+            <TagChipInput
+              ref="presetTagsInputRef"
+              v-model="presetTags"
+              label="预设标签"
+              mode="chips"
+              :disabled="uploading"
+              placeholder="输入标签后回车添加（逗号、/、# 等分隔多个）"
+              input-test-id="upload-preset-tags-input"
+              tags-test-id="upload-preset-tags"
+              tag-remove-test-id-prefix="upload-preset-tag-remove-"
+            />
+          </CollapsibleContent>
+        </CollapsibleRoot>
+      </div>
 
       <div v-if="uploading" data-testid="upload-progress">
         <div class="flex justify-between text-xs text-gray-600 mb-1">

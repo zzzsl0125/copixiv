@@ -259,13 +259,17 @@ def _oracle_filter(
             continue
 
         skip = False
+        row_tags_lower = {t.lower() for t in row["tags"]}
+        cond_exclude_tags: list[str] = []
         for k, v in spec.conditions:
             if not isinstance(v, str) or not v.strip():
                 continue
             if k == "tags":
-                if _ascii_lower(v) not in {_ascii_lower(t) for t in row["tags"]}:
+                if v.lower() not in row_tags_lower:
                     skip = True
                     break
+            elif k == "exclude_tags":
+                cond_exclude_tags.append(v)
             elif k == "keyword":
                 joined = _ascii_lower(
                     " ".join(
@@ -305,7 +309,18 @@ def _oracle_filter(
         if skip:
             continue
 
-        has_blocked = bool({_ascii_lower(t) for t in row["tags"]} & {_ascii_lower(t) for t in blocked})
+        all_exclude = [
+            t.strip().lower() for t in (*cond_exclude_tags, *(spec.exclude_tags or ())) if t.strip()
+        ]
+        if all_exclude and any(t in row_tags_lower for t in all_exclude):
+            continue
+
+        if spec.any_tags is not None:
+            cleaned_any = [t.strip().lower() for t in spec.any_tags if t.strip()]
+            if not cleaned_any or not any(t in row_tags_lower for t in cleaned_any):
+                continue
+
+        has_blocked = bool(row_tags_lower & {t.lower() for t in blocked})
         if count_blocked:
             if not (exclude_active and has_blocked):
                 continue
@@ -461,6 +476,10 @@ def test_parity_across_filters_sorts_and_nulls(db_session_factory):
         QuerySpec(conditions=[("source", "local")], order_by="id"),
         QuerySpec(min_like=300, min_text=2000, exclude_blocked_tags=False),
         QuerySpec(exclude_ids=[102]),
+        QuerySpec(exclude_tags=["scifi"], exclude_blocked_tags=False),
+        QuerySpec(any_tags=["fantasy", "local_tag"]),
+        QuerySpec(any_tags=[]),
+        QuerySpec(conditions=[("tags", "原神")], exclude_tags=["fantasy"], exclude_blocked_tags=False),
     ]
     # Default config: Pixiv has fold_series=False, so chapters 101 & 102 stay unfolded.
     _assert_db_oracle_parity(db_session_factory, engine, specs)
@@ -500,6 +519,27 @@ def test_parity_across_filters_sorts_and_nulls(db_session_factory):
         assert [n.id for n in drill_vis["novels"]] == [101]
         assert repo.count_novels(QuerySpec(conditions=[("series_id", "1")])).value == 1
         assert repo.has_excluded_novels(QuerySpec(conditions=[("series_id", "1")])) is True
+
+        # PG series_id drilldown supports exclude_tags and any_tags with full parity
+        drill_excl = repo.get_novels(
+            QuerySpec(
+                conditions=[("series_id", "1")],
+                exclude_tags=["scifi"],
+                exclude_blocked_tags=False,
+                order_by="id",
+            )
+        )
+        assert [n.id for n in drill_excl["novels"]] == [101]
+        drill_any = repo.get_novels(
+            QuerySpec(
+                conditions=[("series_id", "1")],
+                any_tags=["scifi"],
+                exclude_blocked_tags=False,
+                order_by="id",
+            )
+        )
+        assert [n.id for n in drill_any["novels"]] == [102]
+        assert repo.count_novels(QuerySpec(conditions=[("series_id", "1")], any_tags=[])).value == 0
 
         # Non-representative chapter id:101 redirects to folded series rep 102
         redirect = repo.get_novels(QuerySpec(conditions=[("id", "101")], exclude_blocked_tags=False))

@@ -14,8 +14,9 @@ from typing import Any
 from copixiv.core.exceptions import NotFoundError, ValidationError
 from copixiv.core.models import author_id as _author_id
 from copixiv.core.models import series_id as _series_id
-from copixiv.core.text import MAX_TAG_LENGTH, parse_tags, validate_tags
+from copixiv.core.text import MAX_TAG_LENGTH, normalize_tag, parse_tags, validate_tags
 from copixiv.core.time import parse_pixiv_time
+from copixiv.db import models
 from copixiv.db.tx import read_transaction, run_write_transaction
 from copixiv.db.uow import SqlUnitOfWork
 from copixiv.features.authors.repo import SQLAlchemyAuthorRepository
@@ -82,11 +83,26 @@ async def update_novel_metadata(
 
     def _commit(tx: SqlUnitOfWork) -> StoredNovel:
         novel_repo = SQLAlchemyNovelRepository(tx.session)
-        current = novel_repo.get_by_id(novel_id)
-        if current is None:
+        current_row = tx.session.get(models.Novel, novel_id)
+        if current_row is None:
             raise NotFoundError(f"Novel {novel_id} not found")
 
-        novel_repo.update_metadata(novel_id, values)
+        commit_values = dict(values)
+        if "tags" in commit_values:
+            resolver = TagAliasResolver(tx.session)
+            old_norm = resolver.resolve_set(
+                [normalize_tag(t) for t in (current_row.tags or []) if normalize_tag(t)]
+            )
+            new_norm = resolver.resolve_set(
+                [normalize_tag(t) for t in (commit_values["tags"] or []) if normalize_tag(t)]
+            )
+            existing_removed = resolver.resolve_set(
+                [normalize_tag(t) for t in (current_row.removed_tags or []) if normalize_tag(t)]
+            )
+            removed_now = old_norm - new_norm
+            commit_values["removed_tags"] = sorted((existing_removed - new_norm) | removed_now)
+
+        novel_repo.update_metadata(novel_id, commit_values)
 
         updated = novel_repo.get_by_id(novel_id)
         if updated is None:

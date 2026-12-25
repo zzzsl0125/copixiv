@@ -20,12 +20,55 @@ pub fn fxhash_bytes(bytes: &[u8]) -> u64 {
 }
 
 #[inline]
-pub fn fxhash_ascii_lower(s: &str) -> u64 {
-    let mut h = FxHasher::default();
-    for &b in s.as_bytes() {
-        h.write_u8(b.to_ascii_lowercase());
+pub fn to_lower_string(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_lowercase()
     }
-    h.finish()
+}
+
+#[inline]
+pub fn fxhash_lower(s: &str) -> u64 {
+    if s.is_ascii() {
+        if s.len() <= 128 {
+            let mut buf = [0u8; 128];
+            for (dst, &src) in buf[..s.len()].iter_mut().zip(s.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            fxhash_bytes(&buf[..s.len()])
+        } else {
+            let lowered = s.to_ascii_lowercase();
+            fxhash_bytes(lowered.as_bytes())
+        }
+    } else {
+        let lowered = s.to_lowercase();
+        fxhash_bytes(lowered.as_bytes())
+    }
+}
+
+/// Case-insensitive comparison where `target_lower` is already Unicode-lowercased.
+#[inline]
+pub fn eq_tag_lower(stored: &str, target_lower: &str) -> bool {
+    if stored.is_ascii() {
+        stored.eq_ignore_ascii_case(target_lower)
+    } else {
+        stored.to_lowercase() == target_lower
+    }
+}
+
+/// Full Unicode case-insensitive equality with a zero-allocation ASCII fast path.
+#[inline]
+pub fn eq_tag_ci(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else if b.is_ascii() {
+        a.to_lowercase().eq_ignore_ascii_case(b)
+    } else if a.is_ascii() {
+        b.to_lowercase().eq_ignore_ascii_case(a)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
 }
 
 /// Compact in-memory storage state for all indexed novels and series cards.
@@ -62,7 +105,7 @@ pub struct EngineState {
     pub sf_bitmap: RoaringBitmap,
     pub series_card_bitmap: RoaringBitmap,
 
-    // Block / default settings (stored ASCII-lowercased)
+    // Block / default settings (stored Unicode-lowercased)
     pub blocked_tag_names: FxHashSet<String>,
     pub blocked_bitmap: RoaringBitmap,
     pub exclude_blocked_default: bool,

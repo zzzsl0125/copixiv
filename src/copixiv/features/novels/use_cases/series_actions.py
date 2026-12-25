@@ -9,6 +9,7 @@ from sqlalchemy import update
 from copixiv.core.exceptions import NotFoundError, ValidationError
 from copixiv.core.models import author_id as _author_id
 from copixiv.core.sources import SourceCapability
+from copixiv.core.text import normalize_tag
 from copixiv.db import delta as engine_delta
 from copixiv.db import models
 from copixiv.db.tx import read_transaction, run_write_transaction, run_write_transaction_sync
@@ -108,14 +109,14 @@ async def update_series_metadata(
             series_repo.update_series_name(series_id, clean_title)
 
         if norm_tags is not None:
-            cur_union = {t for ch in cur_chapters for t in ch.tags}
-            next_set = set(norm_tags)
-            to_add = next_set - cur_union
-            to_remove = cur_union - next_set
+            cur_union_norm = {normalize_tag(t) for ch in cur_chapters for t in ch.tags if normalize_tag(t)}
+            next_norm_map = {normalize_tag(t): t for t in norm_tags if normalize_tag(t)}
+            to_add = {tag for norm, tag in next_norm_map.items() if norm not in cur_union_norm}
+            to_remove = cur_union_norm - set(next_norm_map)
             if to_add:
                 novel_repo.add_tags_to_novels(chapter_ids, to_add)
             if to_remove:
-                novel_repo.remove_tags_from_novels(chapter_ids, to_remove)
+                novel_repo.remove_tags_from_novels(chapter_ids, to_remove, tombstone_all=True)
 
         engine_delta.record_series_dirty(tx.session, [series_id])
         card = novel_repo.get_folded_series_card(series_id)

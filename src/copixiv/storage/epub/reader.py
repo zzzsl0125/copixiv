@@ -102,6 +102,7 @@ class EpubContent:
     body: str
     title: str | None = None
     author_name: str | None = None
+    tags: tuple[str, ...] = ()
 
 
 def _parse_xml(raw: bytes) -> ET.Element:
@@ -170,6 +171,7 @@ def read_epub(data: bytes) -> EpubContent:
         body=body,
         title=package.title,
         author_name=package.author_name,
+        tags=package.tags,
     )
 
 
@@ -178,6 +180,7 @@ class _Package:
     spine: tuple[str, ...]
     title: str | None
     author_name: str | None
+    tags: tuple[str, ...] = ()
 
 
 def _opf_path(container_xml: bytes) -> str:
@@ -271,6 +274,19 @@ def _first_dc(opf_root: ET.Element, name: str, *, prefer_role: str | None = None
     return candidates[0][0]
 
 
+def _all_dc(opf_root: ET.Element, name: str) -> tuple[str, ...]:
+    """收集所有非空的 ``dc:<name>`` 值（保序去重）。"""
+    values: dict[str, None] = {}
+    for element in opf_root.iter(f"{{{_DC_NS}}}{name}"):
+        text = (element.text or "").strip()
+        if not text:
+            continue
+        cleaned = _clean_metadata(text)
+        if cleaned:
+            values.setdefault(cleaned)
+    return tuple(values)
+
+
 def _role_of(element: ET.Element) -> str:
     for key, value in element.attrib.items():
         if key.rsplit("}", 1)[-1] == "role":
@@ -311,6 +327,7 @@ def _read_package(archive: zipfile.ZipFile) -> _Package:
         spine=_spine_paths(opf_root, manifest),
         title=_first_dc(opf_root, "title"),
         author_name=_first_dc(opf_root, "creator", prefer_role="aut"),
+        tags=_all_dc(opf_root, "subject"),
     )
 
 

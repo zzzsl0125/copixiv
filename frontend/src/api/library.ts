@@ -11,10 +11,15 @@ export const libraryApi = {
     files: File[],
     onUploadProgress?: (percent: number) => void,
     authorId?: number | null,
+    tags?: string[],
   ): Promise<UploadResponse> {
     const form = new FormData()
     for (const file of files) form.append('files', file)
     if (authorId != null) form.append('author_id', String(authorId))
+    if (tags && tags.length > 0) {
+      const cleaned = tags.map((t) => t.trim()).filter(Boolean)
+      if (cleaned.length > 0) form.append('tags', cleaned.join(','))
+    }
 
     return uploadWithProgress<UploadResponse>('/library/uploads', form, {
       onUploadProgress,
