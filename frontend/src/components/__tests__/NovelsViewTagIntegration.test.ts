@@ -252,4 +252,31 @@ describe('Novels view tag integration & state sync', () => {
     expect(mocks.getNovels.mock.calls.length).toBeGreaterThan(initialCalls)
     wrapper.unmount()
   })
+
+  it('toggles only_favourite_tags from NovelHeader button and forwards it to getNovels', async () => {
+    const favPrefs: TagPreference[] = [
+      { id: 10, tag: '百合', preference: 'favourite', sort_index: 0, reference_count: 5 },
+    ]
+    mocks.getNovels.mockResolvedValue({
+      novels: [makeNovel(1, { tags: ['百合'] })],
+      cursor: null,
+      has_excluded: false,
+    })
+
+    const { wrapper, router } = await mountNovels('/', favPrefs)
+    const btn = wrapper.get('[data-testid="filter-only-fav-tags"]')
+    expect(btn.attributes('aria-pressed')).toBe('false')
+
+    await btn.trigger('click')
+    await flushPromises()
+
+    expect(router.currentRoute.value.query).toEqual({ only_favourite_tags: 'true' })
+    expect(btn.attributes('aria-pressed')).toBe('true')
+    expect(mocks.getNovels).toHaveBeenLastCalledWith(
+      expect.objectContaining({ only_favourite_tags: true }),
+      expect.any(AbortSignal),
+    )
+
+    wrapper.unmount()
+  })
 })

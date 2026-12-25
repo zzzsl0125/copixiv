@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
-import { Search, Menu, X } from '@lucide/vue'
+import { Search, Menu, X, Tags } from '@lucide/vue'
 import AppLogo from '../ui/AppLogo.vue'
 import SearchHistoryPopup from './SearchHistoryPopup.vue'
 import { getApiErrorMessage, queryKeys, searchHistoryApi } from '../../api'
@@ -13,12 +13,14 @@ const props = defineProps<{
   filters: NovelFilters
   authorLabel?: string | null
   seriesLabel?: string | null
+  hasFavouriteTags?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'search', q?: string): void
   (e: 'select-history', item: SearchHistory): void
   (e: 'remove-chip', field: FilterChipField, value?: string): void
+  (e: 'toggle-only-favourite-tags'): void
   (e: 'clear-all'): void
   (e: 'toggle-sidebar'): void
   (e: 'logo-click'): void
@@ -238,7 +240,7 @@ onBeforeUnmount(() => {
           <AppLogo class="flex-shrink-0" @click="$emit('logo-click')" />
         </div>
 
-        <div class="flex flex-row gap-4 items-center justify-end flex-grow min-w-0">
+        <div class="flex flex-row gap-2 sm:gap-3 items-center justify-end flex-grow min-w-0">
           <div ref="searchContainer" class="relative w-full max-w-2xl min-w-0">
             <div
               class="flex items-center gap-1.5 px-2.5 py-1.5 min-h-[38px] border border-gray-300 rounded-md bg-white focus-within:ring-1 focus-within:ring-blue-500 focus-within:border-blue-500 cursor-text"
@@ -297,6 +299,24 @@ onBeforeUnmount(() => {
               @clear-all="handleClearAllHistory"
             />
           </div>
+          <button
+            v-if="hasFavouriteTags || filters.only_favourite_tags"
+            type="button"
+            data-testid="filter-only-fav-tags"
+            :aria-pressed="Boolean(filters.only_favourite_tags)"
+            aria-label="仅看喜爱标签"
+            title="仅显示包含至少一个喜爱标签的小说"
+            class="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 min-h-[38px] rounded-md border text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            :class="
+              filters.only_favourite_tags
+                ? 'border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                : 'border-gray-300 bg-white text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+            "
+            @click="emit('toggle-only-favourite-tags')"
+          >
+            <Tags class="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span class="hidden sm:inline">仅看喜爱</span>
+          </button>
         </div>
       </div>
     </div>

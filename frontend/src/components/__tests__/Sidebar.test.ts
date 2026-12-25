@@ -2,12 +2,11 @@ import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import type { SourceItem, SourceShelfDef, TagPreference } from '../../types'
+import type { SourceItem, SourceShelfDef } from '../../types'
 
 const mocks = vi.hoisted(() => ({
   listSources: vi.fn<() => Promise<SourceItem[]>>(),
   getSystemConfig: vi.fn(),
-  getTagPreferences: vi.fn<() => Promise<TagPreference[]>>(),
 }))
 
 vi.mock('../../api', async (importOriginal) => {
@@ -21,10 +20,6 @@ vi.mock('../../api', async (importOriginal) => {
     systemApi: {
       ...actual.systemApi,
       getConfig: mocks.getSystemConfig,
-    },
-    tagPreferenceApi: {
-      ...actual.tagPreferenceApi,
-      getTagPreferences: mocks.getTagPreferences,
     },
   }
 })
@@ -81,7 +76,6 @@ function makeSource(
 async function mountSidebar(
   initialUrl = '/',
   sources: SourceItem[] = [],
-  tagPreferences: TagPreference[] = [],
 ) {
   mocks.listSources.mockResolvedValue(sources)
   mocks.getSystemConfig.mockResolvedValue({
@@ -90,7 +84,6 @@ async function mountSidebar(
     default_order_by: 'random',
     default_page_size: 30,
   })
-  mocks.getTagPreferences.mockResolvedValue(tagPreferences)
 
   const router = createRouter({
     history: createMemoryHistory(),
@@ -384,62 +377,13 @@ describe('Sidebar', () => {
     wrapper.unmount()
   })
 
-  it('hides 「喜爱标签」 section when user has no favourite tags (empty or only blocked)', async () => {
-    const { wrapper: emptyWrapper } = await mountSidebar('/', THREE_SOURCES, [])
-    expect(emptyWrapper.find('[data-testid="sidebar-fav-tags-section"]').exists()).toBe(false)
-    emptyWrapper.unmount()
+  it('does not render 「喜爱标签」 section and preserves only_favourite_tags on sidebar reset', async () => {
+    const { wrapper, router } = await mountSidebar('/?only_favourite_tags=true', THREE_SOURCES)
 
-    const { wrapper: blockedOnlyWrapper } = await mountSidebar('/', THREE_SOURCES, [
-      { id: 1, tag: 'NTR', preference: 'blocked', sort_index: 0, reference_count: 2 },
-    ])
-    expect(blockedOnlyWrapper.find('[data-testid="sidebar-fav-tags-section"]').exists()).toBe(false)
-    blockedOnlyWrapper.unmount()
-  })
-
-  it('renders 「喜爱标签」 sorted by sort_index, toggles 「仅看喜爱」 and tag pills, and collapses >12 tags', async () => {
-    const prefs: TagPreference[] = [
-      { id: 1, tag: 'NTR', preference: 'blocked', sort_index: 0, reference_count: 2 },
-      { id: 2, tag: '奇幻', preference: 'favourite', sort_index: 2, reference_count: 10 },
-      { id: 3, tag: '百合', preference: 'favourite', sort_index: 0, reference_count: 20 },
-      { id: 4, tag: '短篇', preference: 'favourite', sort_index: 1, reference_count: 15 },
-    ]
-    const { wrapper, router } = await mountSidebar('/?exclude_tags=百合', THREE_SOURCES, prefs)
-
-    expect(wrapper.findAll('h3')).toHaveLength(0)
-    expect(wrapper.find('[data-testid="sidebar-fav-tags-section"]').exists()).toBe(true)
-
-    const pills = wrapper.findAll('[data-testid^="sidebar-fav-tag-"]')
-    expect(pills.map((p) => p.text())).toEqual(['百合', '短篇', '奇幻'])
-    expect(wrapper.find('[data-testid="sidebar-fav-tags-toggle"]').exists()).toBe(false)
-
-    // Toggle 「仅看喜爱」 on
-    const onlyFavBtn = wrapper.get('[data-testid="filter-only-fav-tags"]')
-    expect(onlyFavBtn.attributes('aria-pressed')).toBe('false')
-    await onlyFavBtn.trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.query).toEqual({
-      exclude_tags: ['百合'],
-      only_favourite_tags: 'true',
-    })
-    expect(onlyFavBtn.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-testid="sidebar-fav-tags-section"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="filter-only-fav-tags"]').exists()).toBe(false)
     // Narrowing chip filter should not falsely enable sidebar reset button
     expect((wrapper.get('[data-testid="filter-reset-btn"]').element as HTMLButtonElement).disabled).toBe(true)
-
-    // Clicking 「百合」 moves it from exclude_tags into tags and highlights pill
-    await wrapper.get('[data-testid="sidebar-fav-tag-百合"]').trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.query).toEqual({
-      tags: ['百合'],
-      only_favourite_tags: 'true',
-    })
-    expect(wrapper.get('[data-testid="sidebar-fav-tag-百合"]').attributes('aria-pressed')).toBe('true')
-
-    // Clicking 「百合」 again toggles it off
-    await wrapper.get('[data-testid="sidebar-fav-tag-百合"]').trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.query).toEqual({
-      only_favourite_tags: 'true',
-    })
 
     // Sidebar reset preserves only_favourite_tags while clearing source
     await wrapper.get('[data-testid="filter-source-esj"]').trigger('click')
@@ -448,23 +392,7 @@ describe('Sidebar', () => {
     await wrapper.get('[data-testid="filter-reset-btn"]').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.query).toEqual({ only_favourite_tags: 'true' })
-    wrapper.unmount()
 
-    // >12 favourite tags show collapse/expand toggle
-    const manyPrefs: TagPreference[] = Array.from({ length: 15 }, (_, i) => ({
-      id: i + 1,
-      tag: `标签${i + 1}`,
-      preference: 'favourite',
-      sort_index: i,
-      reference_count: 15 - i,
-    }))
-    const { wrapper: manyWrapper } = await mountSidebar('/', THREE_SOURCES, manyPrefs)
-    expect(manyWrapper.findAll('[data-testid^="sidebar-fav-tag-"]')).toHaveLength(12)
-    const toggleBtn = manyWrapper.get('[data-testid="sidebar-fav-tags-toggle"]')
-    expect(toggleBtn.text()).toContain('展开全部 (15)')
-    await toggleBtn.trigger('click')
-    expect(manyWrapper.findAll('[data-testid^="sidebar-fav-tag-"]')).toHaveLength(15)
-    expect(toggleBtn.text()).toContain('收起')
-    manyWrapper.unmount()
+    wrapper.unmount()
   })
 })

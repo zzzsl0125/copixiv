@@ -35,6 +35,7 @@ function mountHeader(props: {
   filters: NovelFilters
   authorLabel?: string | null
   seriesLabel?: string | null
+  hasFavouriteTags?: boolean
 }) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -187,5 +188,35 @@ describe('NovelHeader unified tokenized search bar', () => {
     expect(wrapper.emitted('remove-chip')?.[2]).toEqual(['exclude_tag', 'NTR'])
 
     wrapper.unmount()
+  })
+
+  it('renders and toggles 「仅看喜爱」 button based on hasFavouriteTags and active filter', async () => {
+    const hidden = mountHeader({
+      filters: makeFilters(),
+      hasFavouriteTags: false,
+    })
+    expect(hidden.find('[data-testid="filter-only-fav-tags"]').exists()).toBe(false)
+    hidden.unmount()
+
+    const inactive = mountHeader({
+      filters: makeFilters(),
+      hasFavouriteTags: true,
+    })
+    const btn = inactive.get('[data-testid="filter-only-fav-tags"]')
+    expect(btn.attributes('aria-pressed')).toBe('false')
+    expect(btn.classes()).toContain('bg-white')
+    await btn.trigger('click')
+    expect(inactive.emitted('toggle-only-favourite-tags')).toHaveLength(1)
+    inactive.unmount()
+
+    const active = mountHeader({
+      filters: makeFilters({ only_favourite_tags: true }),
+      hasFavouriteTags: false,
+    })
+    const activeBtn = active.get('[data-testid="filter-only-fav-tags"]')
+    expect(activeBtn.attributes('aria-pressed')).toBe('true')
+    expect(activeBtn.classes()).toContain('bg-indigo-50')
+    expect(activeBtn.classes()).toContain('text-indigo-700')
+    active.unmount()
   })
 })

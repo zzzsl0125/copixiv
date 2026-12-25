@@ -1,15 +1,12 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useQuery } from '@tanstack/vue-query'
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
   CalendarClock,
-  ChevronDown,
-  ChevronUp,
   Clock,
   Compass,
   FileText,
@@ -22,7 +19,6 @@ import {
   Star,
   Tags,
 } from '@lucide/vue'
-import { queryKeys, tagPreferenceApi } from '../api'
 import type { SectionId } from '../config'
 import type { NovelFilters, OrderBy } from '../types'
 import { useNovelQueryState, useNovelShellState, useSystem } from '../composables'
@@ -48,8 +44,6 @@ const {
   navigateToSection,
   updateFilters,
   resetSidebarFilters,
-  toggleTagFilter,
-  toggleOnlyFavouriteTags,
   hasCustomSidebarFilters,
 } = useNovelQueryState()
 const { isBatchMode, isInCollectionView, enterBatchMode, toggleBatchMode } = useNovelShellState()
@@ -61,35 +55,6 @@ const configExpanded = ref(true)
 const otherExpanded = ref(true)
 
 const isNovelsRoute = computed(() => route.path === '/')
-
-const FAV_TAGS_COLLAPSED_LIMIT = 12
-const favTagsExpanded = ref(false)
-
-const tagPrefsQuery = useQuery({
-  queryKey: queryKeys.tagPreferences(),
-  queryFn: ({ signal }) => tagPreferenceApi.getTagPreferences(signal),
-  staleTime: 60_000,
-  enabled: isNovelsRoute,
-})
-
-const favouriteTags = computed(() =>
-  (tagPrefsQuery.data.value ?? [])
-    .filter((p) => p.preference === 'favourite')
-    .slice()
-    .sort((a, b) => a.sort_index - b.sort_index || a.id - b.id),
-)
-
-const visibleFavouriteTags = computed(() =>
-  favTagsExpanded.value
-    ? favouriteTags.value
-    : favouriteTags.value.slice(0, FAV_TAGS_COLLAPSED_LIMIT),
-)
-
-const activeTagLowerSet = computed(
-  () => new Set(filters.value.tags.map((t) => t.toLowerCase())),
-)
-
-const isFavTagActive = (tag: string) => activeTagLowerSet.value.has(tag.toLowerCase())
 
 const isBrowseRouteActive = computed(
   () =>
@@ -383,63 +348,6 @@ const navIconClass = 'mr-3 h-4.5 w-4.5 text-gray-400 group-hover:text-gray-500 s
               test-id="filter-source"
               @update:model-value="handleSourceChange"
             />
-          </div>
-
-          <!-- 喜爱标签 -->
-          <div v-if="favouriteTags.length > 0" class="space-y-1.5" data-testid="sidebar-fav-tags-section">
-            <div class="flex items-center justify-between gap-2 text-xs">
-              <span class="inline-flex items-center gap-1.5 font-medium text-gray-700">
-                <Tags class="w-3.5 h-3.5 text-gray-400" />
-                <span>喜爱标签</span>
-              </span>
-              <button
-                type="button"
-                data-testid="filter-only-fav-tags"
-                :aria-pressed="Boolean(filters.only_favourite_tags)"
-                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-medium cursor-pointer transition-colors"
-                :class="
-                  filters.only_favourite_tags
-                    ? 'bg-blue-500 text-white border-blue-500 hover:bg-blue-600'
-                    : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100 hover:text-gray-900'
-                "
-                title="仅显示包含至少一个喜爱标签的小说"
-                @click="void toggleOnlyFavouriteTags()"
-              >
-                <span>仅看喜爱</span>
-              </button>
-            </div>
-
-            <div class="flex flex-wrap gap-1.5" data-testid="sidebar-fav-tags">
-              <button
-                v-for="pref in visibleFavouriteTags"
-                :key="pref.id"
-                type="button"
-                :data-testid="`sidebar-fav-tag-${pref.tag}`"
-                :aria-pressed="isFavTagActive(pref.tag)"
-                class="inline-flex items-center px-2 py-0.5 rounded-md border text-xs font-medium cursor-pointer transition-colors max-w-full truncate"
-                :class="
-                  isFavTagActive(pref.tag)
-                    ? 'bg-blue-500 text-white border-blue-500 hover:bg-blue-600'
-                    : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
-                "
-                :title="isFavTagActive(pref.tag) ? `取消标签筛选：${pref.tag}` : `按标签筛选：${pref.tag}`"
-                @click="void toggleTagFilter(pref.tag)"
-              >
-                <span class="truncate">{{ pref.tag }}</span>
-              </button>
-            </div>
-
-            <button
-              v-if="favouriteTags.length > FAV_TAGS_COLLAPSED_LIMIT"
-              type="button"
-              data-testid="sidebar-fav-tags-toggle"
-              class="inline-flex items-center gap-1 text-xs text-gray-500 hover:text-gray-800 cursor-pointer transition-colors"
-              @click="favTagsExpanded = !favTagsExpanded"
-            >
-              <ChevronUp v-if="favTagsExpanded" class="w-3.5 h-3.5" />
-              <ChevronDown v-else class="w-3.5 h-3.5" />
-              <span>{{ favTagsExpanded ? '收起' : `展开全部 (${favouriteTags.length})` }}</span>
-            </button>
           </div>
         </div>
 

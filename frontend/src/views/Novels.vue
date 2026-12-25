@@ -55,6 +55,7 @@ const {
   removeFilterChip,
   handleLoadMore: loadMoreNovels,
   handleCardSearch,
+  toggleOnlyFavouriteTags,
   resetFilters,
   invalidateNovels,
   patchNovelInCache,
@@ -127,6 +128,9 @@ watch(
 )
 
 const tagPreferences = computed<TagPreference[]>(() => tagPrefsQuery.data.value ?? [])
+const hasFavouriteTags = computed(() =>
+  tagPreferences.value.some((p) => p.preference === 'favourite'),
+)
 
 const tagPreferenceMap = computed<ReadonlyMap<string, TagPreference['preference']>>(() => {
   const map = new Map<string, TagPreference['preference']>()
@@ -426,9 +430,11 @@ const handleNovelDeleted = (payload: NovelDeletedPayload) => {
         :filters="filters"
         :author-label="activeAuthorLabel"
         :series-label="activeSeriesLabel"
+        :has-favourite-tags="hasFavouriteTags"
         @search="(q?: string) => void handleSearch(q)"
         @select-history="(item: SearchHistory) => void handleHistorySelect(item)"
         @remove-chip="(field, value) => void removeFilterChip(field, value)"
+        @toggle-only-favourite-tags="void toggleOnlyFavouriteTags()"
         @clear-all="void resetFilters()"
         @toggle-sidebar="emit('toggle-sidebar')"
         @logo-click="handleLogoClick"

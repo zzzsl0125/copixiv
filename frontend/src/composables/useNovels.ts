@@ -17,6 +17,7 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
     navigateHistoryItem,
     removeFilterChip,
     navigateCardSearch,
+    toggleOnlyFavouriteTags,
   } = useNovelQueryState()
   const { refreshNonce } = useNovelShellState()
   const { browseDefaults, isReady: isSystemReady } = useSystem()
@@ -198,6 +199,7 @@ export function useNovels(options?: { onlyBlocked?: MaybeRefOrGetter<boolean> })
     removeFilterChip,
     handleLoadMore,
     handleCardSearch: navigateCardSearch,
+    toggleOnlyFavouriteTags,
     resetFilters,
     invalidateNovels,
     patchNovelInCache,
