@@ -4,8 +4,8 @@ import sys
 from logging.config import fileConfig
 from pathlib import Path
 
-from sqlalchemy import engine_from_config, pool
 from alembic import context
+from sqlalchemy import engine_from_config, pool
 
 # Alembic Config object
 config = context.config
@@ -56,7 +56,7 @@ def _get_database_url() -> str:
         from copixiv.config import load_config
 
         return load_config().database_url
-    except Exception:
+    except FileNotFoundError:
         pass
 
     # 4. Fallback

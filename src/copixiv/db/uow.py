@@ -17,8 +17,7 @@ The rule this module encodes:
   (``asyncio.to_thread`` once around the whole transaction).
 
 Nothing in ``features/**`` / ``tasks/**`` should call ``asyncio.to_thread``
-for a database operation again: one hop per request is enough, and 62
-per-method hops were what made the old code both slower and unreadable.
+for a database operation directly; wrap the whole transaction in one hop.
 """
 
 from __future__ import annotations

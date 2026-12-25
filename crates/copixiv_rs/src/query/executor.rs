@@ -145,19 +145,6 @@ impl EngineState {
         self.count_novels(filter, 0).1
     }
 
-    pub fn list_matching_ids(&self, filter: &QueryFilter) -> Vec<i64> {
-        let (mask, matchers) = self.resolve_candidates(filter);
-        let min_like = filter.min_like.unwrap_or(0);
-        let min_text = filter.min_text.unwrap_or(0);
-        let bm = self.verify_all_matching(&mask, min_like, min_text, &matchers);
-        let mut ids: Vec<i64> = bm
-            .iter()
-            .map(|d| self.latest_novel_ids[d as usize])
-            .collect();
-        ids.par_sort_unstable();
-        ids
-    }
-
     pub fn list_matching_keys(&self, filter: &QueryFilter) -> (Vec<i64>, Vec<i64>) {
         let (mask, matchers) = self.resolve_candidates(filter);
         let min_like = filter.min_like.unwrap_or(0);
@@ -224,35 +211,6 @@ impl EngineState {
         matched_novels.sort_unstable();
         matched_series.sort_unstable();
         (matched_novels, matched_series)
-    }
-
-    pub fn sort_ids(&self, novel_ids: &[i64], axis: SortAxis, descending: bool) -> Vec<i64> {
-        if novel_ids.is_empty() {
-            return Vec::new();
-        }
-        let mut docs: Vec<u32> = Vec::with_capacity(novel_ids.len());
-        let mut seen = FxHashSet::with_capacity_and_hasher(novel_ids.len(), Default::default());
-        for &nid in novel_ids {
-            if let Some(&doc) = self.rep_id_to_doc.get(&nid) {
-                if self.alive.contains(doc) && seen.insert(doc) {
-                    docs.push(doc);
-                }
-            }
-        }
-        if let SortAxis::Numeric(field) = axis {
-            docs.sort_unstable_by(|&a, &b| {
-                let ka = self.numeric_key(field, a);
-                let kb = self.numeric_key(field, b);
-                if descending {
-                    ka.cmp(&kb)
-                } else {
-                    kb.cmp(&ka)
-                }
-            });
-        }
-        docs.into_iter()
-            .map(|d| self.latest_novel_ids[d as usize])
-            .collect()
     }
 
     pub fn sort_keys(

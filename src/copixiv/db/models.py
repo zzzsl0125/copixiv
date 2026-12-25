@@ -39,8 +39,7 @@ class Base(DeclarativeBase):
 
 
 # ---------------------------------------------------------------------------
-# Enums (kept for repository-layer backward compatibility; columns store the
-# plain string values, matching the design's TEXT + CHECK constraint).
+# Enums (columns store plain string values matching the TEXT + CHECK constraint).
 # ---------------------------------------------------------------------------
 
 
@@ -63,12 +62,7 @@ class Author(Base):
     is_special_follow: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=sa_text("false"), nullable=False
     )
-    source: Mapped[str] = mapped_column(
-        Text,
-        nullable=False,
-        default="pixiv",
-        server_default=sa_text("'pixiv'::text"),
-    )
+    source: Mapped[str] = mapped_column(Text, nullable=False)
     source_key: Mapped[str] = mapped_column(Text, nullable=False)
 
     __table_args__ = (
@@ -93,12 +87,7 @@ class Series(Base):
     author_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("author.author_id", ondelete="SET NULL")
     )
-    source: Mapped[str] = mapped_column(
-        Text,
-        nullable=False,
-        default="pixiv",
-        server_default=sa_text("'pixiv'::text"),
-    )
+    source: Mapped[str] = mapped_column(Text, nullable=False)
     source_key: Mapped[str] = mapped_column(Text, nullable=False)
     index_sync_failures: Mapped[int] = mapped_column(
         Integer, default=0, server_default=sa_text("0"), nullable=False
@@ -156,12 +145,7 @@ class Novel(Base):
     is_favourite: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=sa_text("false"), nullable=False
     )
-    source: Mapped[str] = mapped_column(
-        Text,
-        nullable=False,
-        default="pixiv",
-        server_default=sa_text("'pixiv'::text"),
-    )
+    source: Mapped[str] = mapped_column(Text, nullable=False)
     source_key: Mapped[str] = mapped_column(Text, nullable=False)
 
     __table_args__ = (
@@ -325,12 +309,7 @@ class FailedNovel(Base):
     # a novel cleans its ledger rows explicitly in the repository layer
     # (``SQLAlchemyNovelWriteRepository.delete`` / ``delete_many``).
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
-    source: Mapped[str] = mapped_column(
-        Text,
-        nullable=False,
-        default="pixiv",
-        server_default=sa_text("'pixiv'::text"),
-    )
+    source: Mapped[str] = mapped_column(Text, nullable=False)
     source_key: Mapped[str] = mapped_column(Text, nullable=False)
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text)

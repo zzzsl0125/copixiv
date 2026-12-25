@@ -1,8 +1,7 @@
 """Database backup using ``pg_dump -Fc`` (PostgreSQL custom format).
 
-postgres-migration: SQLite's ``VACUUM INTO`` is gone.  Weekly backups are
-now ``pg_dump`` custom-format dumps named after the current ISO week (e.g.
-``2026-W27.dump``), with the same retention policy via
+Weekly backups are ``pg_dump`` custom-format dumps named after the current
+ISO week (e.g. ``2026-W27.dump``), with retention managed by
 :func:`cleanup_old_backups` (which globs ``*.dump``).
 """
 
@@ -13,7 +12,6 @@ import logging
 import os
 import shutil
 import subprocess
-import sys
 import uuid
 from datetime import date
 from pathlib import Path
@@ -40,19 +38,6 @@ def _pg_bin(name: str) -> str:
         candidate = Path(spec.origin).resolve().parent / "pginstall" / "bin" / name
         if candidate.exists():
             return str(candidate)
-    venv_bin = (
-        Path(__file__).resolve().parent.parent.parent.parent
-        / ".venv"
-        / "lib"
-        / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        / "site-packages"
-        / "pgserver"
-        / "pginstall"
-        / "bin"
-    )
-    candidate = venv_bin / name
-    if candidate.exists():
-        return str(candidate)
     resolved = shutil.which(name)
     if resolved:
         return resolved

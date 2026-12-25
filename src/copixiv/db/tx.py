@@ -100,7 +100,6 @@ async def read_transaction(uow, fn: Callable[[Any], Any]) -> Any:
 
 
 __all__ = [
-    "_is_retryable_db_error",
     "read_transaction",
     "run_write_transaction",
     "run_write_transaction_sync",

@@ -120,11 +120,11 @@ def _series_slim_select():
             func.coalesce(models.Author.is_special_follow, False),
             models.Novel.tags,
             models.Novel.body_locked,
-            models.Series.series_name,
             models.Series.author_id,
             series_author.author_name,
             func.coalesce(series_author.is_special_follow, False),
             models.Series.source_key,
+            func.coalesce(models.Series.source, models.Novel.source),
         )
         .select_from(models.Novel)
         .outerjoin(
@@ -177,6 +177,7 @@ def fold_series_rows(
     series_author_id: int | None = None,
     series_author_name: str | None = None,
     series_author_sf: bool | None = None,
+    series_source: str | None = None,
     series_source_key: str | None = None,
 ) -> SlimNovelRecord:
     """Fold ordered/unordered chapter records of *series_id* into one logical series record."""
@@ -231,7 +232,7 @@ def fold_series_rows(
         file_missing=agg_file_missing,
         body_locked=agg_body_locked,
         create_time_us=max_create_time_us,
-        source=rep.source,
+        source=(series_source or "").strip() or rep.source,
         source_key=(series_source_key or "").strip(),
         is_favourite=any_fav,
         is_special_follow=is_sf,
@@ -272,11 +273,12 @@ def _iter_folded_series_rows(rows: Iterable[Any]) -> Iterator[SlimNovelRecord]:
     """Group pre-ordered ``_series_slim_select`` rows by ``series_id`` and yield folded records."""
     current_sid: int | None = None
     group_rows: list[SlimNovelRecord] = []
-    group_meta: tuple[str | None, int | None, str | None, bool, str | None] = (
+    group_meta: tuple[str | None, int | None, str | None, bool, str | None, str | None] = (
         None,
         None,
         None,
         False,
+        None,
         None,
     )
 
@@ -291,15 +293,17 @@ def _iter_folded_series_rows(rows: Iterable[Any]) -> Iterator[SlimNovelRecord]:
                 series_author_name=group_meta[2],
                 series_author_sf=group_meta[3],
                 series_source_key=group_meta[4],
+                series_source=group_meta[5],
             )
             group_rows.clear()
         if not group_rows:
             current_sid = sid
             group_meta = (
+                row[5],
                 row[19],
                 row[20],
-                row[21],
-                bool(row[22]),
+                bool(row[21]),
+                str(row[22]) if row[22] else None,
                 str(row[23]) if row[23] else None,
             )
         group_rows.append(_row_to_record(row))
@@ -313,6 +317,7 @@ def _iter_folded_series_rows(rows: Iterable[Any]) -> Iterator[SlimNovelRecord]:
             series_author_name=group_meta[2],
             series_author_sf=group_meta[3],
             series_source_key=group_meta[4],
+            series_source=group_meta[5],
         )
 
 

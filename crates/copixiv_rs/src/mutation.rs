@@ -663,7 +663,10 @@ mod tests {
         ];
 
         for f in &filters {
-            assert_eq!(mutated.list_matching_ids(f), reference.list_matching_ids(f));
+            assert_eq!(
+                mutated.list_matching_keys(f),
+                reference.list_matching_keys(f)
+            );
             assert_eq!(mutated.count_novels(f, 100), reference.count_novels(f, 100));
             assert_eq!(mutated.has_match(f), reference.has_match(f));
             assert_eq!(
@@ -702,7 +705,7 @@ mod tests {
             tags: vec!["r-18".into(), "NORMAL".into()],
             ..Default::default()
         };
-        assert_eq!(engine.list_matching_ids(&f_ci), vec![4]);
+        assert_eq!(engine.list_matching_keys(&f_ci).0, vec![4]);
 
         engine.apply_delta(
             &[],
@@ -714,10 +717,12 @@ mod tests {
         );
         assert_eq!(engine.count_novels(&f, 100), (2, false));
         assert_eq!(
-            engine.list_matching_ids(&QueryFilter {
-                tags: vec!["R-18".into()],
-                ..Default::default()
-            }),
+            engine
+                .list_matching_keys(&QueryFilter {
+                    tags: vec!["R-18".into()],
+                    ..Default::default()
+                })
+                .0,
             vec![4, 6]
         );
 
@@ -744,17 +749,21 @@ mod tests {
         let r_ao3 = sourced_novel(102, "ao3", Some(10), Some(30), vec!["ao3_tag"]);
         state.upsert_batch(vec![r_ao3]);
         assert_eq!(
-            state.list_matching_ids(&QueryFilter {
-                str_filters: vec![(StrFilterField::Source, "ao3".into())],
-                ..Default::default()
-            }),
+            state
+                .list_matching_keys(&QueryFilter {
+                    str_filters: vec![(StrFilterField::Source, "ao3".into())],
+                    ..Default::default()
+                })
+                .0,
             vec![102]
         );
         assert_eq!(
-            state.list_matching_ids(&QueryFilter {
-                str_filters: vec![(StrFilterField::SourceKey, "ao3:102".into())],
-                ..Default::default()
-            }),
+            state
+                .list_matching_keys(&QueryFilter {
+                    str_filters: vec![(StrFilterField::SourceKey, "ao3:102".into())],
+                    ..Default::default()
+                })
+                .0,
             vec![102]
         );
 
@@ -763,22 +772,26 @@ mod tests {
         r_reassigned.source_key = "ao3:101-renamed".into();
         state.upsert_batch(vec![r_reassigned]);
         assert!(state
-            .list_matching_ids(&QueryFilter {
+            .list_matching_keys(&QueryFilter {
                 str_filters: vec![(StrFilterField::Source, "esj".into())],
                 ..Default::default()
             })
+            .0
             .is_empty());
         assert!(state
-            .list_matching_ids(&QueryFilter {
+            .list_matching_keys(&QueryFilter {
                 str_filters: vec![(StrFilterField::SourceKey, "esj:101".into())],
                 ..Default::default()
             })
+            .0
             .is_empty());
         assert_eq!(
-            state.list_matching_ids(&QueryFilter {
-                str_filters: vec![(StrFilterField::SourceKey, "ao3:101-renamed".into())],
-                ..Default::default()
-            }),
+            state
+                .list_matching_keys(&QueryFilter {
+                    str_filters: vec![(StrFilterField::SourceKey, "ao3:101-renamed".into())],
+                    ..Default::default()
+                })
+                .0,
             vec![101]
         );
 
@@ -786,10 +799,11 @@ mod tests {
         state.delete_ids(&[101, 101, 999_999]);
         assert_eq!(state.free_docs.len(), 1);
         assert!(state
-            .list_matching_ids(&QueryFilter {
+            .list_matching_keys(&QueryFilter {
                 str_filters: vec![(StrFilterField::SourceKey, "ao3:101-renamed".into())],
                 ..Default::default()
             })
+            .0
             .is_empty());
     }
 
@@ -897,7 +911,8 @@ mod tests {
         assert_eq!(engine.stats().0, 2);
         assert_eq!(engine.stats().1, 2);
         assert_eq!(engine.get_novel_rows_by_ids(&[10]).len(), 0);
-        assert_eq!(engine.get_novel_rows_by_ids(&[11]).len(), 1);
+        // Folded series 100's representative novel_id 11 must NOT appear under DocKey::Novel lookup.
+        assert_eq!(engine.get_novel_rows_by_ids(&[11]).len(), 0);
         assert_eq!(engine.get_series_rows_by_ids(&[100])[0].id, 11);
         assert_eq!(engine.get_series_rows_by_ids(&[100])[0].chapter_count, 3);
         // Unfolded chapter 201 with series_id=500 survived delete_series_ids=[500]!

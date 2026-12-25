@@ -1,12 +1,11 @@
-"""Squashed PostgreSQL 16 baseline schema (consolidating 0001–0017).
+"""Baseline PostgreSQL 16 schema (superseded progressively by 0002..head).
 
 Revision ID: 0001_baseline
 Revises:
 Create Date: 2026-11-20 00:00:00.000000
 
-Matches ``src/copixiv/db/models.py`` and ``src/copixiv/db/pg_objects.py`` on a
-standard PostgreSQL 16 instance without ``pg_bigm`` or legacy SQL query
-indexes (all search/sort queries run inside ``copixiv_rs``).
+Initial baseline on standard PostgreSQL 16 without ``pg_bigm`` or legacy SQL
+query indexes (all search/sort queries run inside ``copixiv_rs``).
 """
 
 from collections.abc import Sequence

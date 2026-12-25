@@ -1,12 +1,8 @@
-"""SQLAlchemy engine and session factory — created once at startup.
+"""SQLAlchemy engine and session factory for PostgreSQL — created once at startup.
 
-postgres-migration: the engine now targets PostgreSQL only (SQLite support
-is removed).  The old SQLite PRAGMA kitchen sink (``journal_mode``,
-``synchronous``, ``temp_store``, ``busy_timeout``, ``foreign_keys``,
-``mmap_size``, ``cache_size``) is gone — those are SQLite-specific.  PG uses
-WAL by default; the only per-connection tuning is a ``lock_timeout`` so a
-stuck lock doesn't hang a request thread forever.  Database migrations are
-still run via Alembic on init (replacing ``Base.metadata.create_all()``).
+Sets a per-connection ``lock_timeout`` so a stuck lock fails fast instead of
+wedging a request thread (and persists across ``ROLLBACK``). Schema migrations
+are run via Alembic on startup.
 """
 
 from pathlib import Path
@@ -86,8 +82,7 @@ def run_migrations(
 ) -> None:
     """Run Alembic migrations to bring the database schema up to date.
 
-    Replaces the old ``Base.metadata.create_all()`` approach. Safe to call
-    on an existing database — Alembic only applies unapplied migrations.
+    Safe to call on an existing database — Alembic only applies unapplied migrations.
 
     Args:
         database_url: PostgreSQL SQLAlchemy URL.

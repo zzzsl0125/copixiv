@@ -28,7 +28,7 @@ impl EngineState {
         let source = if src_sid != StringInterner::NONE {
             self.source_interner.get_str(src_sid).to_owned()
         } else {
-            "pixiv".to_string()
+            String::new()
         };
         let source_key = self.source_key_arena.get_str(doc).to_owned();
         let is_favourite = self.fav_bitmap.contains(doc);
@@ -69,7 +69,7 @@ impl EngineState {
     pub fn get_novel_rows_by_ids(&self, novel_ids: &[i64]) -> Vec<NovelRecord> {
         let mut out = Vec::with_capacity(novel_ids.len());
         for &nid in novel_ids {
-            if let Some(&doc) = self.rep_id_to_doc.get(&nid) {
+            if let Some(&doc) = self.key_to_doc.get(&DocKey::Novel(nid)) {
                 if self.alive.contains(doc) {
                     out.push(self.materialize_doc(doc));
                 }

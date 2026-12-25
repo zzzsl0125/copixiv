@@ -27,9 +27,9 @@ pub fn push_str_bigrams(s: &str, out: &mut Vec<u64>) {
     }
 }
 
-/// Collect sorted, deduplicated non-whitespace char 2-grams from a single text field
-/// (novel title or tag name). Authors, series, and tags are matched directly via their
-/// compact interners instead of bloating the main char-bigram index.
+/// Collect sorted, deduplicated non-whitespace char 2-grams from a novel title.
+/// Authors, series, and tags are matched directly via their compact interners instead
+/// of bloating the main char-bigram index.
 pub fn collect_str_char_bigrams(text: &str, scratch: &mut Vec<u64>) {
     scratch.clear();
     push_str_bigrams(text, scratch);

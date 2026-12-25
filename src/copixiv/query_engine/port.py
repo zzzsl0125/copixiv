@@ -33,7 +33,6 @@ class EngineCursor:
 
     cursor_id: int
     cursor_int: int | None = None
-    cursor_str: str | None = None
     random_seed_hex: str | None = None
     random_h_hex: str | None = None
 

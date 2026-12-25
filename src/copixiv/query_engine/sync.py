@@ -54,6 +54,9 @@ def build_engine_from_store(
 class BackgroundRebuilder:
     """Single-flight background ``StagingEngine`` builder so HTTP ``commit()`` never blocks."""
 
+    _BASE_BACKOFF_SEC = 0.5
+    _MAX_BACKOFF_SEC = 30.0
+
     def __init__(self, store: Any, engine: RustNovelQueryEngine) -> None:
         self._store = store
         self._engine = engine
@@ -64,13 +67,24 @@ class BackgroundRebuilder:
         self._dirty_during_build = False
         self._stopped = False
         self._thread: threading.Thread | None = None
+        self._last_error: BaseException | None = None
+        self._consecutive_failures = 0
+        self._next_retry_at = 0.0
 
-    def schedule(self) -> None:
+    @property
+    def last_error(self) -> BaseException | None:
+        """Most recent background rebuild exception, cleared on success."""
+        with self._cond:
+            return self._last_error
+
+    def schedule(self, *, force: bool = False) -> None:
         """Request a background snapshot rebuild + atomic swap without blocking the caller."""
         with self._cond:
             if self._stopped:
                 return
             self._engine.mark_needs_rebuild()
+            if not force and not self._in_flight and time.monotonic() < self._next_retry_at:
+                return
             self._requested_gen += 1
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
@@ -125,16 +139,31 @@ class BackgroundRebuilder:
 
             try:
                 build_engine_from_store(self._store, engine=self._engine)
-            except Exception:
-                logger.exception("Background Rust engine rebuild failed; engine remains marked needs_rebuild")
+            except Exception as exc:
                 self._engine.mark_needs_rebuild()
                 with self._cond:
+                    self._consecutive_failures += 1
+                    delay = min(
+                        self._BASE_BACKOFF_SEC * (2 ** (self._consecutive_failures - 1)),
+                        self._MAX_BACKOFF_SEC,
+                    )
+                    self._last_error = exc
+                    self._next_retry_at = time.monotonic() + delay
                     self._in_flight = False
                     self._completed_gen = target_gen
+                    self._dirty_during_build = False
                     self._cond.notify_all()
+                logger.exception(
+                    "Background Rust engine rebuild failed (attempt {}); backing off {:.1f}s",
+                    self._consecutive_failures,
+                    delay,
+                )
                 continue
 
             with self._cond:
+                self._last_error = None
+                self._consecutive_failures = 0
+                self._next_retry_at = 0.0
                 self._in_flight = False
                 if self._dirty_during_build and not self._stopped:
                     # A concurrent delta committed while the snapshot was streaming;

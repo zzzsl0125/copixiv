@@ -87,7 +87,7 @@ impl NovelRecord {
         file_missing = false,
         body_locked = false,
         create_time_us = 0,
-        source = "pixiv".to_string(),
+        source = String::new(),
         source_key = String::new(),
         is_favourite = false,
         is_special_follow = false,

@@ -167,10 +167,6 @@ impl NovelIndex {
         self.inner.read().has_match(filter)
     }
 
-    pub fn list_matching_ids(&self, filter: &QueryFilter) -> Vec<i64> {
-        self.inner.read().list_matching_ids(filter)
-    }
-
     pub fn list_matching_keys(&self, filter: &QueryFilter) -> (Vec<i64>, Vec<i64>) {
         self.inner.read().list_matching_keys(filter)
     }
@@ -184,10 +180,6 @@ impl NovelIndex {
         self.inner
             .read()
             .filter_matching_keys(novel_ids, series_ids, filter)
-    }
-
-    pub fn sort_ids(&self, novel_ids: &[i64], axis: SortAxis, descending: bool) -> Vec<i64> {
-        self.inner.read().sort_ids(novel_ids, axis, descending)
     }
 
     pub fn sort_keys(
@@ -308,13 +300,13 @@ mod tests {
             keyword_segments: vec!["hello".into(), "Ñ".into()],
             ..Default::default()
         };
-        assert_eq!(engine.list_matching_ids(&f), vec![1]);
+        assert_eq!(engine.list_matching_keys(&f).0, vec![1]);
 
         let f_1char = QueryFilter {
             keyword_segments: vec!["原".into()],
             ..Default::default()
         };
-        assert_eq!(engine.list_matching_ids(&f_1char), vec![1, 2]);
+        assert_eq!(engine.list_matching_keys(&f_1char).0, vec![1, 2]);
     }
 
     #[test]
@@ -518,17 +510,21 @@ mod tests {
 
         // HasEpub boolean bitmap filter
         assert_eq!(
-            engine.list_matching_ids(&QueryFilter {
-                int_filters: vec![(IntFilterField::HasEpub, 1)],
-                ..Default::default()
-            }),
+            engine
+                .list_matching_keys(&QueryFilter {
+                    int_filters: vec![(IntFilterField::HasEpub, 1)],
+                    ..Default::default()
+                })
+                .0,
             vec![1]
         );
         assert_eq!(
-            engine.list_matching_ids(&QueryFilter {
-                int_filters: vec![(IntFilterField::HasEpub, 0)],
-                ..Default::default()
-            }),
+            engine
+                .list_matching_keys(&QueryFilter {
+                    int_filters: vec![(IntFilterField::HasEpub, 0)],
+                    ..Default::default()
+                })
+                .0,
             vec![2, 3]
         );
 
@@ -579,7 +575,7 @@ mod tests {
                 str_filters: vec![(StrFilterField::Source, src.into())],
                 ..Default::default()
             };
-            assert_eq!(engine.list_matching_ids(&f), expected);
+            assert_eq!(engine.list_matching_keys(&f).0, expected);
         }
 
         let f_sk = QueryFilter {

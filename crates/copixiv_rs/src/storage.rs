@@ -41,7 +41,7 @@ pub struct EngineState {
     pub alive: RoaringBitmap,
     pub free_docs: Vec<u32>,
 
-    // Narrowed numeric columns (non-null in v3).
+    // Narrowed numeric columns (nullable author/series fields tracked via null_* bitmaps).
     pub likes: Vec<i32>,
     pub views: Vec<i32>,
     pub texts: Vec<i32>,

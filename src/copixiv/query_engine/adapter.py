@@ -61,6 +61,11 @@ class RustNovelQueryEngine:
     def is_rebuilding(self) -> bool:
         return bool(self._rebuilder is not None and self._rebuilder.is_busy())
 
+    def schedule_rebuild(self, *, force: bool = False) -> None:
+        """Schedule a background rebuild if a rebuilder is attached."""
+        if self._rebuilder is not None:
+            self._rebuilder.schedule(force=force)
+
     def wait_for_rebuild(self, timeout: float = 60.0) -> bool:
         """Block until any scheduled/in-flight background rebuild completes."""
         if self._rebuilder is None:
@@ -168,9 +173,6 @@ class RustNovelQueryEngine:
     def has_match(self, query: EngineQuery) -> bool:
         return self._rs.has_match(_to_rust_filter(self._ext, query))
 
-    def list_matching_ids(self, query: EngineQuery) -> list[int]:
-        return self._rs.list_matching_ids(_to_rust_filter(self._ext, query))
-
     def list_matching_keys(self, query: EngineQuery) -> tuple[list[int], list[int]]:
         """Return ``(novel_ids, series_ids)`` matching *query* using typed DocKeys."""
         nids, sids = self._rs.list_matching_keys(_to_rust_filter(self._ext, query))
@@ -189,18 +191,6 @@ class RustNovelQueryEngine:
             _to_rust_filter(self._ext, query),
         )
         return list(nids), list(sids)
-
-    def sort_ids(
-        self,
-        novel_ids: list[int],
-        *,
-        order_by: str,
-        descending: bool,
-    ) -> list[int]:
-        try:
-            return self._rs.sort_ids(novel_ids, order_by=order_by, descending=descending)
-        except ValueError as exc:
-            raise ValidationError(str(exc)) from exc
 
     def sort_keys(
         self,

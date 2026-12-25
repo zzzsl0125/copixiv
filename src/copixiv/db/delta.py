@@ -22,15 +22,7 @@ SESSION_ENGINE_KEY = "query_engine"
 SESSION_DELTA_KEY = "pending_engine_delta"
 _SESSION_COMMITTED_KEY = "_engine_tx_committed"
 _SESSION_HOOK_KEY = "_query_engine_sync_hook"
-
-_REGISTERED_RUNTIME: dict[
-    int,
-    tuple[
-        Callable[[PendingEngineDelta], None],
-        list[tuple[str, Callable[..., Any]]],
-        Callable[[], None] | None,
-    ],
-] = {}
+_RUNTIME_ATTR = "_copixiv_engine_runtime"
 
 
 @dataclass
@@ -111,7 +103,7 @@ def attach_engine_runtime(
     ]
     for event_name, fn in listeners:
         event.listen(session_factory, event_name, fn)
-    _REGISTERED_RUNTIME[id(session_factory)] = (post_commit_hook, listeners, on_detach)
+    setattr(session_factory, _RUNTIME_ATTR, (listeners, on_detach))
 
 
 def detach_engine_runtime(session_factory: sessionmaker) -> None:
@@ -121,9 +113,10 @@ def detach_engine_runtime(session_factory: sessionmaker) -> None:
         existing_info.pop(SESSION_ENGINE_KEY, None)
         existing_info.pop(_SESSION_HOOK_KEY, None)
         session_factory.configure(info=existing_info)
-    registered = _REGISTERED_RUNTIME.pop(id(session_factory), None)
+    registered = getattr(session_factory, _RUNTIME_ATTR, None)
     if registered is not None:
-        _, listeners, on_detach = registered
+        delattr(session_factory, _RUNTIME_ATTR)
+        listeners, on_detach = registered
         for event_name, fn in listeners:
             if event.contains(session_factory, event_name, fn):
                 event.remove(session_factory, event_name, fn)
@@ -269,12 +262,6 @@ def record_authors_dirty(session: Session | None, author_ids: Iterable[int]) -> 
         pending.author_ids.update(int(aid) for aid in author_ids)
 
 
-def record_author_names_dirty(session: Session | None, author_ids: Iterable[int]) -> None:
-    pending = get_or_create_pending_delta(session)
-    if pending is not None:
-        pending.author_name_changed_ids.update(int(aid) for aid in author_ids)
-
-
 def record_exclude_setting_dirty(session: Session | None) -> None:
     pending = get_or_create_pending_delta(session)
     if pending is not None:
@@ -291,7 +278,8 @@ def sync_engine_if_needed(session: Session | None, engine: Any | None = None) ->
     """Ensure any scheduled or pending background rebuild has completed before reading."""
     if session is None:
         return
-    eng = engine if engine is not None else session.info.get(SESSION_ENGINE_KEY)
+    session_eng = session.info.get(SESSION_ENGINE_KEY)
+    eng = engine if engine is not None else session_eng
     if eng is None:
         return
     is_rebuilding = bool(getattr(eng, "is_rebuilding", lambda: False)())
@@ -299,9 +287,14 @@ def sync_engine_if_needed(session: Session | None, engine: Any | None = None) ->
     if not needs_rebuild and not is_rebuilding:
         return
     if needs_rebuild and not is_rebuilding:
-        hook = session.info.get(_SESSION_HOOK_KEY)
-        if callable(hook):
-            hook(PendingEngineDelta())
+        if eng is session_eng:
+            hook = session.info.get(_SESSION_HOOK_KEY)
+            if callable(hook):
+                hook(PendingEngineDelta())
+        else:
+            schedule_fn = getattr(eng, "schedule_rebuild", None)
+            if callable(schedule_fn):
+                schedule_fn()
     wait_fn = getattr(eng, "wait_for_rebuild", None)
     if callable(wait_fn):
         wait_fn()
@@ -317,7 +310,6 @@ __all__ = [
     "get_attached_engine",
     "get_or_create_pending_delta",
     "pop_pending_delta",
-    "record_author_names_dirty",
     "record_authors_dirty",
     "record_exclude_setting_dirty",
     "record_novel_deletes",
